@@ -61,8 +61,8 @@ Inspired by **Zed**, **Linear**, and **TablePlus** — calm surfaces, crisp typo
 All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable` split containers with smooth drag handles (double-click any handle to reset to its default size; custom sizes persist locally per workspace):
 
 1. **Left Sidebar (`240px` default, resizable `180px–420px`, collapsible)**
-   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with driver toggle (`PostgreSQL` / `MongoDB`), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables Read-Only), **Test Connection**, and OS keychain secret storage.
-   - **Connection Switcher Pill:** Displays active connection name, driver badge (`PG` / `Mongo`), environment dot (`green` local, `amber` staging, `red` prod), and an instant **Read-Only Lock** toggle.
+   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with a **searchable Driver Selector dropdown** displaying each database's **official SVG logo** and category (`PostgreSQL` & `MongoDB` active in v0.1, plus extensible `DatabaseDriver` slots for `SQLite`, `MySQL`, `MariaDB`, `Redis`, `ClickHouse`, and `DuckDB`), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables Read-Only), **Test Connection**, and OS keychain secret storage.
+   - **Connection Switcher Pill:** Displays active connection name, official driver logo & version label, environment dot (`green` local, `amber` staging, `red` prod), and an instant **Read-Only Lock** toggle.
    - **Quick Filter Input:** Filters schemas, tables, views, or collections live as you type.
    - **Unified Schema Tree:**
      - *PostgreSQL:* Schemas (`public`, `analytics`) -> Tables, Views, Materialized Views.
