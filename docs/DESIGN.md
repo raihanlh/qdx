@@ -69,10 +69,12 @@ All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable
      - *MongoDB:* Databases -> Collections (with estimated doc count badge).
 
 2. **Main Workbench**
-   - **Tab Strip:** Minimal horizontal tabs for open tables, collections, and query scratchpads.
-   - **Compact Query / Filter Bar:**
-     - When browsing an object: single-line inline filter (`status = 'active' ORDER BY created_at DESC` for PG, or `{ "event": "checkout" }` for MongoDB) + `Limit` selector + `Run`.
-     - Expandable **SQL / MQL Editor Split Pane** (`150px` default, vertically resizable `96px–420px`) for multi-line queries, syntax highlighting, and `EXPLAIN` output.
+   - **Unified Tab Strip:** Minimal horizontal tabs mixing **Object Browse Tabs** (`⊞` / `{}`) and **Query Tabs** (`>_`), with a **`+`** button on the strip (`⌘T`) to open a new query tab and an **Open in Query ↗** handoff from any browse tab.
+   - **Object Browse Mode:** Single-line inline filter (`status = 'active' ORDER BY created_at DESC` for PG, or `{ "event": "checkout" }` for MongoDB) + expandable scratchpad (`150px` default, vertically resizable `96px–420px`) + `Table` / `JSON` toggle.
+   - **Multi-Table Query Panel (SQL JOINs / CTEs & MongoDB `$lookup`):**
+     - *Action Toolbar:* Connection/schema badge, quick templates (multi-table `JOIN`, `CTE`, multi-statement scripts, Mongo `$lookup` aggregation pipelines), **Format**, **Explain**, and **Run (`⌘↵` / Run Selection)**.
+     - *Smart Editor (`210px` default, vertically resizable `110px–460px` via `v_resizable`):* Synced line-number gutter, **FK-aware Join / `$lookup` Hint Bar** (introspected from `pg_catalog` foreign keys or Mongo collections — click a chip to insert a `JOIN` or `$lookup` stage), and an auto-detected **Named Parameters Strip** (`:param` pills for tweaking filters without editing code).
+     - *Multi-Result & Plan Sub-Tabs:* Supports multiple result sets from multi-statement scripts (`Result 1`, `Result 2`), a structured **Explain Plan** tree (`EXPLAIN FORMAT JSON` / Mongo `.explain()`), and per-tab **History** with one-click restore, plus in-result search and CSV/JSON export.
    - **Data Viewport:**
      - **Virtualized 120fps Data Grid:** Typed column headers, subtle alternating or hairline row dividers, sticky primary key column, keyboard cell navigation.
      - **Document / Tree Toggle (MongoDB & JSONB):** Instant switch between inferred **Table View** and formatted **JSON/Document View**.
