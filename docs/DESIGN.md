@@ -56,9 +56,12 @@ flowchart TB
 
 Inspired by **Zed**, **Linear**, and **TablePlus** — calm surfaces, crisp typography, clear status indicators, and zero DBeaver-style toolbar clutter.
 
-### 3-Zone Desktop Layout
+### 3-Zone Desktop Layout & Resizable Panels
 
-1. **Left Sidebar (240px, collapsible)**
+All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable` split containers with smooth drag handles (double-click any handle to reset to its default size; custom sizes persist locally per workspace):
+
+1. **Left Sidebar (`240px` default, resizable `180px–420px`, collapsible)**
+   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with driver toggle (`PostgreSQL` / `MongoDB`), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables Read-Only), **Test Connection**, and OS keychain secret storage.
    - **Connection Switcher Pill:** Displays active connection name, driver badge (`PG` / `Mongo`), environment dot (`green` local, `amber` staging, `red` prod), and an instant **Read-Only Lock** toggle.
    - **Quick Filter Input:** Filters schemas, tables, views, or collections live as you type.
    - **Unified Schema Tree:**
@@ -69,18 +72,18 @@ Inspired by **Zed**, **Linear**, and **TablePlus** — calm surfaces, crisp typo
    - **Tab Strip:** Minimal horizontal tabs for open tables, collections, and query scratchpads.
    - **Compact Query / Filter Bar:**
      - When browsing an object: single-line inline filter (`status = 'active' ORDER BY created_at DESC` for PG, or `{ "event": "checkout" }` for MongoDB) + `Limit` selector + `Run`.
-     - Expandable **SQL / MQL Editor Split Pane** for multi-line queries, syntax highlighting, and `EXPLAIN` output.
+     - Expandable **SQL / MQL Editor Split Pane** (`150px` default, vertically resizable `96px–420px`) for multi-line queries, syntax highlighting, and `EXPLAIN` output.
    - **Data Viewport:**
      - **Virtualized 120fps Data Grid:** Typed column headers, subtle alternating or hairline row dividers, sticky primary key column, keyboard cell navigation.
      - **Document / Tree Toggle (MongoDB & JSONB):** Instant switch between inferred **Table View** and formatted **JSON/Document View**.
    - **Single-Line Status Bar:** Connection & environment, query duration (`14 ms`), returned/total rows, pagination controls, and read-only indicator.
 
-3. **Right Inspector Drawer (320px, toggleable)**
+3. **Right Inspector Drawer (`320px` default, resizable `240px–520px`, toggleable)**
    - Inspects the selected row or full JSON/BSON document cleanly without horizontal table scrolling.
    - Shows column/field metadata (data type, nullability, indexes, foreign keys) and supports cell-level editing when unlocked.
 
 4. **Command Palette (`⌘K`) & Staged Edit Bar**
-   - **`⌘K` Palette:** Jump to any table/collection, switch connections, toggle read-only mode, run saved queries, or **Copy MCP Server Config** for Claude/Cursor/Antigravity.
+   - **`⌘K` Palette:** Jump to any table/collection, create a **New Connection**, switch connections, toggle read-only mode, run saved queries, or **Copy MCP Server Config** for Claude/Cursor/Antigravity.
    - **Staged Edit Bar:** Inline edits accumulate locally in a compact floating pill (`2 staged edits · Preview SQL · Discard · Apply`) instead of mutating live data immediately.
 
 ---
