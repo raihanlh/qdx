@@ -42,12 +42,12 @@ flowchart TB
 
 | Crate | Purpose | Key Dependencies |
 | --- | --- | --- |
-| `crates/qdx-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, and read-only safety policy. | `tokio`, `serde`, `toml`, `keyring`, `thiserror` |
+| `crates/qdx-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, in-memory `SecretString`/`RedactedUri` hygiene, and `readonly`/danger policy. | `tokio`, `serde`, `toml`, `keyring`, `secrecy`, `zeroize`, `thiserror` |
 | `crates/qdx-pg` | PostgreSQL driver: connection pooling, TLS, `pg_catalog` / `information_schema` introspection, typed column decoding, `EXPLAIN (ANALYZE, FORMAT JSON)`, and `SET TRANSACTION READ ONLY` enforcement. | `tokio-postgres`, `deadpool-postgres`, `rustls` |
 | `crates/qdx-mongo` | MongoDB driver: SRV/TLS URI connections, database/collection/index introspection, `find` and `aggregate` execution, schema sampling for tabular view + native BSON/JSON document view, and read-only operation allowlisting. | `mongodb`, `bson`, `futures` |
-| `crates/qdx-ui` | Native desktop UI built with GPUI and `gpui-component`. Uses a clean Tokio async runtime bridge so network/DB I/O stays off GPUI's foreground render thread. | `gpui`, `gpui-component` |
+| `crates/qdx-ui` | Native desktop UI built with `gpui-kit` (GPUI + `gpui_kit::component`). Uses a clean Tokio async runtime bridge so network/DB I/O stays off GPUI's foreground render thread. | `gpui-kit` |
 | `crates/qdx-cli` | Scriptable CLI (`connections`, `schema`, `query`, `export`) with `--format table\|json\|jsonl\|csv`, stdin query piping, and predictable exit codes. | `clap` (v4), `comfy-table`, `csv` |
-| `crates/qdx-mcp` | Official Rust MCP SDK server over `stdio` (and optional Streamable HTTP). **Read-only by default** (`--allow-write` explicit opt-in), with bounded row caps and query timeouts. | `rmcp`, `rmcp-macros`, `schemars` |
+| `crates/qdx-mcp` | Official Rust MCP SDK server over `stdio` (and optional Streamable HTTP). **Safe-tools-only by design** (exposes all non-dangerous `qdx` tools; structurally excludes mutating/destructive, credential, and host-filesystem tools), with bounded row caps and query timeouts. | `rmcp`, `rmcp-macros`, `schemars` |
 | `crates/qdx` | Root binary router: `qdx` launches GPUI; `qdx <subcommand>` runs CLI; `qdx mcp` starts the MCP server. | — |
 
 ---
@@ -61,7 +61,7 @@ Inspired by **Zed**, **Linear**, and **TablePlus** — calm surfaces, crisp typo
 All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable` split containers with smooth drag handles (double-click any handle to reset to its default size; custom sizes persist locally per workspace):
 
 1. **Left Sidebar (`240px` default, resizable `180px–420px`, collapsible)**
-   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with a **searchable Driver Selector dropdown** displaying each database's **official SVG logo** and category (`PostgreSQL` & `MongoDB` active in v0.1, plus extensible `DatabaseDriver` slots for `SQLite`, `MySQL`, `MariaDB`, `Redis`, `ClickHouse`, and `DuckDB`), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables Read-Only), **Test Connection**, and OS keychain secret storage.
+   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with a **searchable Driver Selector dropdown** displaying each database's **official SVG logo** and category (`PostgreSQL` & `MongoDB` active in v0.1; planned drivers `SQLite`, `MySQL`, `MariaDB`, `Redis`, `ClickHouse`, and `DuckDB` display `Coming soon` badges), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables `readonly`), **Test Connection**, OS keychain secret storage, and an **`Import from DBeaver…`** flow (selectable checklist with official logos, detected env tags, `Coming soon` badges on unsupported drivers, and an opt-in **"Import saved passwords to OS Keychain"** checkbox).
    - **Connection Switcher Pill:** Displays active connection name, official driver logo & version label, environment dot (`green` local, `amber` staging, `red` prod), and an instant **Read-Only Lock** toggle.
    - **Quick Filter Input:** Filters schemas, tables, views, or collections live as you type.
    - **Unified Schema Tree:**
@@ -72,9 +72,11 @@ All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable
    - **Unified Tab Strip:** Minimal horizontal tabs mixing **Object Browse Tabs** (`⊞` / `{}`) and **Query Tabs** (`>_`), with a **`+`** button on the strip (`⌘T`) to open a new query tab and an **Open in Query ↗** handoff from any browse tab.
    - **Object Browse Mode:** Single-line inline filter (`status = 'active' ORDER BY created_at DESC` for PG, or `{ "event": "checkout" }` for MongoDB) + expandable scratchpad (`150px` default, vertically resizable `96px–420px`) + `Table` / `JSON` toggle.
    - **Multi-Table Query Panel (SQL JOINs / CTEs & MongoDB `$lookup`):**
-     - *Action Toolbar:* Connection/schema badge, quick templates (multi-table `JOIN`, `CTE`, multi-statement scripts, Mongo `$lookup` aggregation pipelines), **Format**, **Explain**, and **Run (`⌘↵` / Run Selection)**.
+     - *Action Toolbar:* Connection/schema badge, live query risk badge (`Safe Read` / `Mutating` / `⚠ Destructive`), quick templates (multi-table `JOIN`, `CTE`, multi-statement scripts, Mongo `$lookup` aggregation pipelines), **Format**, **Explain**, and **Run (`⌘↵` / Run Selection)**.
+     - *MCP Draft Tabs (`✦`):* Queries created by an AI agent via MCP's `draft_query` tool open in the Query Panel with an **`MCP Draft`** badge and agent rationale banner so the user can inspect, edit, and choose whether to execute them manually (MCP never auto-executes drafts).
      - *Smart Editor (`210px` default, vertically resizable `110px–460px` via `v_resizable`):* Synced line-number gutter, **FK-aware Join / `$lookup` Hint Bar** (introspected from `pg_catalog` foreign keys or Mongo collections — click a chip to insert a `JOIN` or `$lookup` stage), and an auto-detected **Named Parameters Strip** (`:param` pills for tweaking filters without editing code).
      - *Multi-Result & Plan Sub-Tabs:* Supports multiple result sets from multi-statement scripts (`Result 1`, `Result 2`), a structured **Explain Plan** tree (`EXPLAIN FORMAT JSON` / Mongo `.explain()`), and per-tab **History** with one-click restore, plus in-result search and CSV/JSON export.
+     - *Dangerous Query Detection & Warning `AlertDialog`:* `qdx-core` classifies every query into `SafeRead`, `Mutating`, or `Destructive` before execution (flagging `DROP`, `TRUNCATE`, `DELETE`/`UPDATE` without `WHERE`, `ALTER ... DROP`, `GRANT`/`REVOKE`, `COPY ... PROGRAM`, Mongo `drop*`, `deleteMany({})`, `$out`/`$merge`, or any mutation on `prod`). If the profile is `readonly`, execution is blocked with a clear explanation; otherwise, triggering a dangerous query opens a non-overlay-closable `gpui-kit` **`AlertDialog`** naming the connection and verb (e.g., `Run destructive query on "prod-app"?`), listing each detected hazard, previewing the exact query, and requiring typed confirmation of the connection name (`prod-app`) for `Destructive` or `prod` mutations.
    - **Data Viewport:**
      - **Virtualized 120fps Data Grid:** Typed column headers, subtle alternating or hairline row dividers, sticky primary key column, keyboard cell navigation.
      - **Document / Tree Toggle (MongoDB & JSONB):** Instant switch between inferred **Table View** and formatted **JSON/Document View**.
@@ -85,8 +87,15 @@ All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable
    - Shows column/field metadata (data type, nullability, indexes, foreign keys) and supports cell-level editing when unlocked.
 
 4. **Command Palette (`⌘K`) & Staged Edit Bar**
-   - **`⌘K` Palette:** Jump to any table/collection, create a **New Connection**, switch connections, toggle read-only mode, run saved queries, or **Copy MCP Server Config** for Claude/Cursor/Antigravity.
+   - **`⌘K` Palette:** Jump to any table/collection, create a **New Connection**, **Import Connections from DBeaver**, open **Settings (`⌘,`)**, switch connections, toggle `readonly` mode, run saved queries, or **Copy MCP Server Config** for Claude/Cursor/Antigravity.
    - **Staged Edit Bar:** Inline edits accumulate locally in a compact floating pill (`2 staged edits · Preview SQL · Discard · Apply`) instead of mutating live data immediately.
+
+5. **Settings Window (`⌘,`)**
+   - Built with `gpui_kit::component::setting::Settings`: searchable left category sidebar (`General`, `Table`, `Editor`, `Fonts & Themes`, `Security`, `Connections`, `Keymap`, **`MCP`**, `About`) and grouped right-hand panels.
+   - **MCP Settings Page:**
+     - *MCP Server:* `Enable MCP Server` toggle, live status row (`MCP Server is Running on 127.0.0.1:28430`, connected client count, **`Activity`** log drawer), and `Preferred Port` numeric input (`28430`, unassigned by IANA and outside OS ephemeral ranges, with automatic next-port fallback if already bound).
+     - *Security:* `Allow remote access (TLS)` toggle (OFF by default — binds strictly to `127.0.0.1`; enabling unlocks **`Export Certificate…`** for self-signed TLS on remote clients) and `Approval needed for unsafe query` toggle (ON by default — enforces human review / `AlertDialog` approval for unsafe queries).
+     - *Client Setup:* `Auto-generate Access Token for qdx-mcp` toggle (rotates a local bearer token on startup stored in the **OS Keychain**; disabling uses `QDX_MCP_ACCESS_TOKEN`), one-click **Add / Remove** buttons for local coding agents (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Others…**), and **`Manual Setup…`** for copying JSON/CLI snippets.
 
 ---
 
@@ -96,9 +105,17 @@ The CLI shares the same TOML profiles and keychain credentials as the GUI:
 
 ```bash
 # Manage connection profiles (secrets stored in OS keychain, never plaintext TOML)
-qdx connections add prod-pg --driver postgres --uri "postgres://readonly@db.internal:5432/app" --read-only --env prod
+qdx connections add prod-pg --driver postgres --uri "postgres://readonly@db.example.com:5432/app" --read-only --env prod
 qdx connections add local-mongo --driver mongo --uri "mongodb://localhost:27017/events" --env local
 qdx connections list
+
+# Import connections from a local DBeaver workspace (reads data-sources.json;
+# optionally decrypts Community credentials-config.json strictly in memory with
+# zeroize into the OS Keychain, falling back to metadata-only if master-password/Enterprise)
+qdx connections import dbeaver --dry-run
+qdx connections import dbeaver
+qdx connections import dbeaver --no-passwords
+qdx connections import dbeaver --path ~/Library/DBeaverData/workspace6/General/.dbeaver
 
 # Inspect schema (PG tables/columns or Mongo collections/sampled fields)
 qdx schema prod-pg
@@ -112,6 +129,10 @@ cat report.sql | qdx query prod-pg --format csv > report.csv
 
 # Direct export
 qdx export prod-pg users --where "created_at >= now() - interval '7 days'" --format csv -o users.csv
+
+# Inspect & run user-reviewed drafts created by MCP (`draft_query`)
+qdx draft list
+qdx draft run <draft-id>   # prompts for confirmation on dangerous queries; fails (exit 3) non-interactively
 ```
 
 Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` blocked by read-only policy.
@@ -120,23 +141,46 @@ Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` bl
 
 ## 5. MCP Server Design (`qdx mcp`)
 
-`qdx mcp` exposes database context safely to AI coding agents via `rmcp` over `stdio` (default) or Streamable HTTP.
+`qdx mcp` exposes database context to AI coding agents via `rmcp` over `stdio` (default) or a local Streamable HTTP daemon (`127.0.0.1:28430`, unassigned by IANA and outside macOS/Linux ephemeral ranges, configurable in **Settings → MCP** with automatic next-port fallback if bound):
 
-### Tools
+- **Local-First Auth & TLS:** When the local HTTP daemon is enabled, `qdx` binds strictly to `127.0.0.1` by default and auto-rotates a bearer token stored in the **OS Keychain** (`QDX_MCP_ACCESS_TOKEN` env fallback when auto-generation is off). Remote access is opt-in via **Allow remote access (TLS)** (`--tls`) with an exportable self-signed certificate.
+- **One-Click Client Setup & Activity Log:** `qdx mcp install <claude-code|codex|cursor|antigravity>` (and the **Settings → MCP** buttons) writes/removes local MCP entries safely, while the **Activity** log records timestamped tool calls, targets, and latencies.
+
+**Policy:** Every non-dangerous `qdx` capability is exposed through `qdx mcp`, while dangerous tools are never registered and cannot be invoked over MCP.
+
+### Exposed Safe Tools
 
 | Tool | Description | Safety / Guardrails |
 | --- | --- | --- |
-| `list_connections` | Lists configured profile names, driver types, env tags, and read-only flags. | Never returns passwords, tokens, or raw connection URIs. |
+| `list_connections` | Lists configured profile names, driver types, env tags, and `readonly` flags. | Never returns passwords, tokens, Keychain items, or raw connection URIs. |
+| `test_connection` | Pings a configured profile and returns server version and latency ms. | Configured profiles only (no arbitrary URI probing). |
 | `list_schemas` | Lists databases/schemas and their tables, views, or collections. | Metadata only. |
 | `describe_object` | Returns columns, types, primary/foreign keys, and indexes (PG) or sampled schema + indexes (Mongo). | Bounded sample size for schemaless collections. |
-| `run_query` | Executes a SQL query (PG) or read-only `find`/`aggregate` (Mongo). | **Read-only by default**; enforces row limit (default 100, max 1000) and timeout (default 10s). Write statements require `--allow-write` and a non-read-only profile. |
-| `explain_query` | Returns execution plan (`EXPLAIN FORMAT JSON` for PG, `.explain()` for Mongo). | Safe plan inspection (`ANALYZE` disabled unless explicitly requested on read-only tx). |
+| `suggest_joins` | Discovers foreign-key relationships across tables to assist multi-table `JOIN` / `$lookup` queries. | Read-only catalog metadata. |
+| `get_object_stats` | Returns estimated row/document counts and table/collection/index sizes. | Metadata only; avoids full-table scans. |
+| `run_query` | Executes read-only SQL (`SELECT` / `WITH ... SELECT`) or read-only Mongo `find`/`aggregate`, with named `:params`. | Enforces `SET TRANSACTION READ ONLY` (PG) and allowlisted read-only stages (Mongo); bounded row limit (default 100, max 1000) and timeout (default 10s). |
+| `explain_query` | Returns execution plan (`EXPLAIN (FORMAT JSON)` for PG, `.explain()` for Mongo). | Safe plan inspection (`ANALYZE` disabled so no side-effect execution). |
 | `sample_rows` | Quickly fetches N sample rows/documents from a target table or collection. | Hard-capped at 50 rows. |
+| `count_rows` | Returns a filtered row/document count for a table or collection. | Read-only + query timeout enforced. |
+| `format_query` | Formats SQL or MQL query text cleanly. | Pure in-memory formatter; no DB or FS side effects. |
+| `export_query_result` | Returns bounded query results formatted as `json`, `jsonl`, `csv`, or `markdown`. | Returns formatted text in-memory only; never writes to arbitrary host paths. |
+| `list_saved_queries` | Lists user-saved query snippets and named parameter templates. | Read-only; omits any sensitive notes if marked private. |
+| `list_query_history` | Lists recent query history entries for configured connections. | Read-only; bounded recent window. |
+| `draft_query` | Creates a local, user-reviewable query draft (title, SQL/MQL, named `:params`, agent rationale, and risk classification/hazards) that opens in the `qdx` UI / CLI for the user to inspect and run manually. | **Never executes the query**; all mutations/DDL still require explicit user execution and pass dangerous-query detection + `AlertDialog` confirmation. |
+
+### Excluded Dangerous Tools (Blocked from MCP — GUI/CLI Only)
+
+The following operations are **never exposed as MCP tools** and are rejected by `qdx-core` policy whenever invoked from the MCP layer (note: MCP may *draft* a query for human review via `draft_query`, but can **never** execute mutating or destructive statements directly):
+
+- **Mutating & Destructive DB Ops:** `INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`, `CREATE`, `GRANT`, `REVOKE`, `VACUUM`, `COPY ... PROGRAM` (PostgreSQL, enforced by statement AST/policy + `SET TRANSACTION READ ONLY`); `insert*`, `update*`, `delete*`, `drop*`, `createIndex`/`dropIndex`, `renameCollection`, `$out`, `$merge`, `$function`, `$where`, and admin `runCommand` (MongoDB, enforced by strict allowlist).
+- **Credentials & Profile Mutations:** Adding, editing, or deleting connection profiles; reading Keychain secrets or raw URIs; importing DBeaver workspaces or decrypting `credentials-config.json`.
+- **Host & Network Escapes:** Writing arbitrary local files to disk, running shell/SSH commands, or connecting to unconfigured ad-hoc URIs (MCP can only target user-configured profiles).
 
 ### Resources
 
 - `qdx://connections` — JSON summary of available profiles (sanitized).
 - `qdx://schema/{connection}/{object}` — Cached or live DDL/schema summary for an object.
+- `qdx://drafts` — Pending MCP-created query drafts awaiting user review.
 
 ### Client Integration Example
 
@@ -155,7 +199,26 @@ Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` bl
 
 ## 6. Build Phases
 
-1. **Phase 1 — Core + Drivers + CLI:** Workspace setup, `qdx-core` traits & keychain profile store, `qdx-pg`, `qdx-mongo`, and `qdx-cli` with integration tests against Postgres & Mongo.
+1. **Phase 1 — Core + Drivers + CLI:** Workspace setup, `qdx-core` traits, OS keychain profile store & DBeaver workspace importer (`data-sources.json` + opt-in Keychain password migration), `qdx-pg`, `qdx-mongo`, and `qdx-cli` with integration tests against Postgres & Mongo.
 2. **Phase 2 — MCP Server:** `qdx-mcp` using `rmcp`, read-only policy enforcement, tool/resource schemas, and inspector verification.
-3. **Phase 3 — GPUI Desktop App:** `qdx-ui` with Tokio bridge, 3-zone workbench, virtualized table + document JSON viewer, inspector drawer, `⌘K` palette, and staged edits.
+3. **Phase 3 — GPUI Desktop App:** `qdx-ui` (single `gpui-kit` dependency following `gpui-kit` coding & design guides) with Tokio bridge, 3-zone resizable workbench, virtualized `DataTable` + document JSON viewer, Multi-Table Query Panel, **Import from DBeaver** checklist dialog, **Settings (`⌘,`)** window (with MCP Server / Security / Client Setup & Activity log), inspector drawer, `⌘K` palette, and staged edits.
 4. **Phase 4 — Polish & More Drivers:** SSH tunneling, saved query snippets, import/export flows, and additional drivers (SQLite, MySQL, Redis).
+
+---
+
+## 7. Open-Source, Privacy & Secret Hygiene
+
+`qdx` is MIT-licensed open-source software designed so **no sensitive data can leave the user's machine or leak into logs, errors, MCP responses, or git history**:
+
+1. **Zero Telemetry & Offline-First Defaults:**
+   - No analytics, crash uploads, update beacons, or external license servers.
+   - Network traffic occurs strictly to configured databases (and optional localhost `127.0.0.1` / opt-in TLS MCP daemon).
+2. **In-Memory & On-Disk Secret Pipeline:**
+   - Passwords, SSH passphrases, and MCP tokens live exclusively in the **OS Keychain** (`keyring`), never in `connections.toml` or `settings.toml`.
+   - Local config directories enforce `0700` and files enforce `0600` on Unix.
+   - All secrets are wrapped in `secrecy::SecretString` (`zeroize` on drop) with redacted `Debug`/`Display` implementations.
+   - Connection URIs pass through `RedactedUri`, scrubbing `user:password@` and query-parameter tokens before entering `tracing` logs, CLI stderr, UI status bars, or error messages.
+3. **Repository & CI Guardrails:**
+   - `.gitignore` blocks `.env*`, private keys/certs (`*.pem`, `*.key`, `*.crt`, `*.p12`), local config files (`connections.toml`, `settings.toml`), DBeaver workspace files (`data-sources.json`, `credentials-config.json`), and local DB/dump files.
+   - Tests and docs use `localhost` or RFC 2606 domains (`example.com`) and synthetic fixtures only; CI will enforce `gitleaks` secret scanning and GitHub Secret Scanning.
+   - See [SECURITY.md](../SECURITY.md) for private vulnerability disclosure and [CONTRIBUTING.md](../CONTRIBUTING.md) for contributor rules.

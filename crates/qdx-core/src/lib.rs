@@ -1,0 +1,61 @@
+pub mod activity;
+pub mod dbeaver;
+pub mod drafts;
+pub mod driver;
+pub mod error;
+pub mod export;
+pub mod format_query;
+pub mod history;
+pub mod model;
+pub mod params;
+pub mod policy;
+pub mod profile;
+pub mod saved_queries;
+pub mod secret;
+pub mod settings;
+pub mod staged_edit;
+
+pub use activity::{ActivityLogStore, McpActivityEntry};
+pub use dbeaver::{
+    DbeaverConnectionCandidate, DbeaverDiscoveryResult, DbeaverImportReport,
+    default_dbeaver_workspace_paths, discover_dbeaver_workspace, import_dbeaver_candidates,
+};
+pub use drafts::{CreateDraftRequest, DraftStatus, DraftStore, QueryDraft};
+pub use driver::{ConnectionManager, DatabaseDriver, DriverFactory, DriverRegistry};
+pub use error::{QdxError, Result};
+pub use export::{
+    CsvDelimiter, CsvQuoteStyle, ExportFileSummary, ExportFormat, ExportOptions, LineEnding,
+    NullRepresentation, export_result_preview, export_result_to_string, sanitize_export_filename,
+    write_export_file,
+};
+pub use format_query::format_query;
+pub use history::{HistoryStore, QueryHistoryRecord};
+pub use model::{
+    BrowseRequest, ColumnMeta, ConnectionHealth, ContainerKind, ContainerNode, DataValue,
+    DocumentResult, DriverCapabilities, ExplainNode, ExplainPlan, FieldInfo, ForeignKeyInfo,
+    IndexInfo, JoinSuggestion, MutationResult, NamespaceKind, NamespaceNode, ObjectSchema,
+    ObjectStats, QueryResult, QueryResultKind, SchemaTree, TabularResult,
+};
+pub use params::{extract_named_params, substitute_named_params};
+pub use policy::{
+    DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT_MS, ExecutionPolicy, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS,
+    MCP_SAMPLE_HARD_MAX_ROWS, MongoCommand, QueryClassification, QueryHazard, QueryRiskLevel,
+    classify_query, parse_and_validate_mongo_command, validate_mongo_filter_readonly,
+    validate_sql_statements, validate_sql_where_clause,
+};
+pub use profile::{
+    AddProfileRequest, ConnectionProfile, DriverCatalogEntry, DriverKind, EnvironmentTag,
+    ParsedUriMetadata, ProfileStore, SanitizedProfile, TlsMode, build_uri_from_fields,
+    default_config_dir, driver_catalog, parse_connection_uri, update_uri_preserving_password,
+    validate_profile_name, with_uri_database,
+};
+pub use saved_queries::{SaveQueryRequest, SavedQuery, SavedQueryStore};
+pub use secret::{
+    KEYCHAIN_SERVICE, MemorySecretStore, OsKeychainStore, RedactedUri, SecretStore, SecretString,
+    VAULT_MASTER_KEY_ACCOUNT, VaultSecretStore, redact_secrets, sanitize_uri, write_private_file,
+};
+pub use settings::{
+    AppSettings, AppearanceSettings, DEFAULT_MCP_PORT, EditorSettings, GeneralSettings,
+    McpSettings, SecuritySettings, SettingsStore, TableSettings,
+};
+pub use staged_edit::{StagedEdit, StagedEditBatch};

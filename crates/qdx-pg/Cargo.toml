@@ -1,0 +1,22 @@
+[package]
+name = "qdx-pg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+futures.workspace = true
+qdx-core = { path = "../qdx-core" }
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true

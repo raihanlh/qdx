@@ -1,0 +1,2277 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    command::CommandState,
+    dialog::DialogFooter,
+    h_flex,
+    input::{Input, InputState},
+    resizable::{ResizableState, h_resizable, resizable_panel},
+    status_bar::StatusBar,
+    v_flex,
+};
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+};
+use qdx_core::{
+    AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue, DraftStatus,
+    DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore,
+    QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore, SchemaTree,
+    SettingsStore, StagedEditBatch, classify_query, substitute_named_params,
+};
+use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
+
+use crate::actions::{
+    CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, KEY_CONTEXT, NewConnection,
+    NewQueryTab, OpenCommandPalette, OpenSettings, Quit, RefreshSchema, RunQuery, RunSelection,
+    SaveQuery, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
+};
+use crate::command_palette::{PaletteCommand, open_command_palette};
+use crate::connection_sheet::{ConnectionFormEvent, ConnectionFormView};
+use crate::dbeaver_import::{DbeaverImportEvent, DbeaverImportView};
+use crate::export_sheet::{ExportSheetEvent, ExportSheetView};
+use crate::inspector::{InspectorEvent, InspectorView};
+use crate::model::{
+    AsyncState, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab, build_mcp_config_snippet,
+};
+use crate::query_pane::{QueryPaneEvent, QueryPaneView, TabsSnapshot};
+use crate::runtime::{TokioBridge, WorkspaceLayoutPrefs};
+use crate::settings_view::{SettingsController, SettingsControllerEvent, SettingsDialogView};
+use crate::sidebar::{SidebarEvent, SidebarView};
+use crate::staged_bar::render_staged_bar;
+
+/// Root desktop workbench view owning workspace state, async DB bridge, and 3-zone layout.
+pub struct WorkbenchView {
+    focus_handle: FocusHandle,
+    store: Arc<ProfileStore>,
+    manager: Arc<ConnectionManager>,
+    tokio: TokioBridge,
+    layout_prefs: WorkspaceLayoutPrefs,
+    settings: AppSettings,
+    draft_store: Arc<DraftStore>,
+    saved_query_store: Arc<SavedQueryStore>,
+    history_store: Arc<HistoryStore>,
+    mcp_daemon: Option<McpDaemonHandle>,
+
+    profiles: Vec<ConnectionProfile>,
+    active_profile: Option<String>,
+    active_database: Option<String>,
+    available_databases: Vec<String>,
+    active_schema: AsyncState<SchemaTree>,
+    active_schema_arc: Option<Arc<SchemaTree>>,
+    tabs: Vec<WorkspaceTab>,
+    active_tab_ix: usize,
+    staged_edits: StagedEditBatch,
+
+    main_split: Entity<ResizableState>,
+    command_state: Entity<CommandState>,
+    danger_confirm_input: Entity<InputState>,
+    settings_controller: Entity<SettingsController>,
+    sidebar: Entity<SidebarView>,
+    query_pane: Entity<QueryPaneView>,
+    inspector: Entity<InspectorView>,
+    request_revision: u64,
+    settings_open_nonce: u64,
+    modal_subscription: Option<Subscription>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for WorkbenchView {
+    fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl WorkbenchView {
+    pub fn new(
+        store: Arc<ProfileStore>,
+        manager: Arc<ConnectionManager>,
+        tokio: TokioBridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let layout_prefs = WorkspaceLayoutPrefs::load();
+        let config_dir = store.config_dir().to_path_buf();
+        let settings_store = Arc::new(SettingsStore::with_dir(&config_dir));
+        let settings = settings_store.load().unwrap_or_default();
+        let initial_theme = if settings.appearance.dark_mode {
+            gpui_kit::component::ThemeMode::Dark
+        } else {
+            gpui_kit::component::ThemeMode::Light
+        };
+        gpui_kit::component::Theme::change(initial_theme, Some(window), cx);
+        let draft_store = Arc::new(DraftStore::with_dir(&config_dir));
+        let saved_query_store = Arc::new(SavedQueryStore::with_dir(&config_dir));
+        let history_store = Arc::new(HistoryStore::with_dir(&config_dir));
+        let profiles = store.list_profiles().unwrap_or_default();
+        let active_profile = profiles
+            .iter()
+            .find(|p| p.env == EnvironmentTag::Local)
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|p| p.env == EnvironmentTag::Development)
+            })
+            .or_else(|| profiles.first())
+            .map(|p| p.name.clone());
+        let active_database = active_profile.as_deref().and_then(|name| {
+            profiles
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.database.clone())
+        });
+
+        let focus_handle = cx.focus_handle();
+        let main_split = cx.new(|_| ResizableState::default());
+        let command_state = cx.new(|cx| CommandState::new(window, cx));
+        let danger_confirm_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type connection name to confirm"));
+        let settings_controller = cx.new(|_| {
+            SettingsController::new(
+                settings.clone(),
+                settings_store.clone(),
+                store.clone(),
+                profiles.clone(),
+            )
+        });
+        let sidebar = cx.new(|cx| SidebarView::new(window, cx));
+        let query_pane = cx.new(|cx| {
+            QueryPaneView::new(
+                layout_prefs.editor_height,
+                layout_prefs.scratchpad_height,
+                window,
+                cx,
+            )
+        });
+        let inspector = cx.new(|cx| InspectorView::new(window, cx));
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &settings_controller,
+            window,
+            |this, _, event, window, cx| match event {
+                SettingsControllerEvent::SettingsChanged(next) => {
+                    this.settings = next.clone();
+                    cx.notify();
+                }
+                SettingsControllerEvent::ToggleMcpDaemon(enabled) => {
+                    this.toggle_mcp_daemon(*enabled, cx);
+                }
+                SettingsControllerEvent::OpenImportDbeaver => {
+                    this.open_dbeaver_import_dialog(window, cx);
+                }
+            },
+        ));
+        subs.push(
+            cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
+                SidebarEvent::SelectProfile(name) => {
+                    this.select_profile(name.clone(), window, cx);
+                }
+                SidebarEvent::SelectDatabase(db) => {
+                    this.select_database(db.clone(), window, cx);
+                }
+                SidebarEvent::ToggleShowAllDatabases(name) => {
+                    this.toggle_show_all_databases_for(name.clone(), window, cx);
+                }
+                SidebarEvent::EditProfile(name) => {
+                    this.open_edit_connection_sheet(name.clone(), window, cx);
+                }
+                SidebarEvent::TestProfile(name) => {
+                    this.test_profile_connection(name.clone(), window, cx);
+                }
+                SidebarEvent::DuplicateProfile(name) => {
+                    this.duplicate_profile(name.clone(), window, cx);
+                }
+                SidebarEvent::CopyProfileInfo(name) => {
+                    this.copy_profile_info(name.clone(), window, cx);
+                }
+                SidebarEvent::RemoveProfile(name) => {
+                    this.confirm_remove_profile(name.clone(), window, cx);
+                }
+                SidebarEvent::OpenNewConnection => {
+                    this.open_new_connection_sheet(window, cx);
+                }
+                SidebarEvent::ToggleReadOnly(name) => {
+                    this.toggle_readonly_for(name.clone(), window, cx);
+                }
+                SidebarEvent::OpenContainerBrowse {
+                    namespace,
+                    container,
+                } => {
+                    this.open_browse_tab(namespace.clone(), container.clone(), window, cx);
+                }
+                SidebarEvent::OpenContainerQuery {
+                    namespace,
+                    container,
+                } => {
+                    this.open_query_for_container(namespace.clone(), container.clone(), window, cx);
+                }
+                SidebarEvent::OpenDraft(draft_id) => {
+                    this.open_draft_tab(draft_id, window, cx);
+                }
+                SidebarEvent::OpenImportDbeaver => {
+                    this.open_dbeaver_import_dialog(window, cx);
+                }
+                SidebarEvent::RefreshSchema => {
+                    this.refresh_active_schema(window, cx);
+                }
+                SidebarEvent::ListPrefsChanged {
+                    group_by,
+                    sort_by,
+                    sort_desc,
+                } => {
+                    this.layout_prefs.connection_group_by = *group_by;
+                    this.layout_prefs.connection_sort_by = *sort_by;
+                    this.layout_prefs.connection_sort_desc = *sort_desc;
+                    this.layout_prefs.save();
+                }
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &query_pane,
+            window,
+            |this, _, event, window, cx| match event {
+                QueryPaneEvent::SelectTab(ix) => {
+                    this.active_tab_ix = *ix;
+                    this.push_tabs_to_pane(window, cx);
+                }
+                QueryPaneEvent::CloseTab(ix) => {
+                    this.close_tab(*ix, window, cx);
+                }
+                QueryPaneEvent::NewQueryTab => {
+                    this.open_new_query_tab(None, window, cx);
+                }
+                QueryPaneEvent::OpenInQuery {
+                    namespace,
+                    container,
+                } => {
+                    this.open_query_for_container(namespace.clone(), container.clone(), window, cx);
+                }
+                QueryPaneEvent::RunActiveQuery => {
+                    this.run_active_query(false, window, cx);
+                }
+                QueryPaneEvent::RunActiveSelection => {
+                    this.run_active_query(true, window, cx);
+                }
+                QueryPaneEvent::ExplainActiveQuery => {
+                    this.explain_active_query(window, cx);
+                }
+                QueryPaneEvent::SaveActiveQuery => {
+                    this.save_active_query(window, cx);
+                }
+                QueryPaneEvent::DismissDraft(draft_id) => {
+                    this.dismiss_draft(draft_id, window, cx);
+                }
+                QueryPaneEvent::RunBrowseFilter(filter) => {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
+                        tab.filter_text = filter.clone();
+                        tab.page = 0;
+                    }
+                    this.refresh_active_browse_tab(window, cx);
+                }
+                QueryPaneEvent::ToggleViewMode(mode) => {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
+                        tab.view_mode = *mode;
+                    }
+                    this.push_tabs_to_pane(window, cx);
+                }
+                QueryPaneEvent::ToggleScratchpad => {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
+                        tab.scratchpad_open = !tab.scratchpad_open;
+                    }
+                    this.push_tabs_to_pane(window, cx);
+                }
+                QueryPaneEvent::SelectedRow { row } => {
+                    this.on_row_selected(row.clone(), cx);
+                }
+                QueryPaneEvent::UpdateParam { name, value } => {
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
+                        tab.param_values.insert(name.clone(), value.clone());
+                    }
+                }
+                QueryPaneEvent::ExportActiveResult => {
+                    this.export_active_result(window, cx);
+                }
+                QueryPaneEvent::EditorHeightChanged(h) => {
+                    this.layout_prefs.editor_height = *h;
+                    this.layout_prefs.save();
+                }
+                QueryPaneEvent::ScratchpadHeightChanged(h) => {
+                    this.layout_prefs.scratchpad_height = *h;
+                    this.layout_prefs.save();
+                }
+            },
+        ));
+        subs.push(cx.subscribe(&inspector, |this, _, event, cx| match event {
+            InspectorEvent::StageCellEdit(edit) => {
+                this.staged_edits.stage(edit.clone());
+                cx.notify();
+            }
+        }));
+
+        let mut view = Self {
+            focus_handle,
+            store,
+            manager,
+            tokio,
+            layout_prefs,
+            settings,
+            draft_store,
+            saved_query_store,
+            history_store,
+            mcp_daemon: None,
+            profiles,
+            active_profile,
+            active_database,
+            available_databases: Vec::new(),
+            active_schema: AsyncState::Idle,
+            active_schema_arc: None,
+            tabs: Vec::new(),
+            active_tab_ix: 0,
+            staged_edits: StagedEditBatch::new(),
+            main_split,
+            command_state,
+            danger_confirm_input,
+            settings_controller,
+            sidebar,
+            query_pane,
+            inspector,
+            request_revision: 0,
+            settings_open_nonce: 0,
+            modal_subscription: None,
+            _subscriptions: subs,
+        };
+
+        view.sidebar.update(cx, |sb, cx| {
+            sb.set_list_prefs(
+                view.layout_prefs.connection_group_by,
+                view.layout_prefs.connection_sort_by,
+                view.layout_prefs.connection_sort_desc,
+                cx,
+            );
+        });
+        view.sync_sidebar(cx);
+        if view.settings.mcp.enabled {
+            view.toggle_mcp_daemon(true, cx);
+        }
+        if let Some(first) = view.active_profile.clone() {
+            view.select_profile(first, window, cx);
+        }
+        view
+    }
+
+    fn active_profile_obj(&self) -> Option<&ConnectionProfile> {
+        let name = self.active_profile.as_deref()?;
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let profiles = self.profiles.clone();
+        let active = self.active_profile.clone();
+        let active_db = self.active_database.clone();
+        let available_dbs = self.available_databases.clone();
+        let schema = self.active_schema.clone();
+        let drafts = self.draft_store.list(true).unwrap_or_default();
+        self.sidebar.update(cx, |sb, cx| {
+            sb.set_profiles(profiles.clone(), active, cx);
+            sb.set_database_state(active_db, available_dbs, cx);
+            sb.set_schema_state(schema, cx);
+            sb.set_pending_drafts(drafts, cx);
+        });
+        self.settings_controller.update(cx, |ctrl, _| {
+            ctrl.profiles = profiles;
+        });
+    }
+
+    fn push_tabs_to_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs.clone();
+        let active_ix = self.active_tab_ix;
+        let driver = self.active_profile_obj().map(|p| p.driver);
+        let env = self
+            .active_profile_obj()
+            .map_or(EnvironmentTag::Local, |p| p.env);
+        let readonly = self.active_profile_obj().is_none_or(|p| p.readonly);
+        let schema_tree = self.active_schema_arc.clone();
+
+        self.query_pane.update(cx, |pane, cx| {
+            pane.sync_tabs(
+                TabsSnapshot {
+                    tabs,
+                    active_ix,
+                    driver,
+                    env,
+                    readonly,
+                    schema_tree,
+                },
+                window,
+                cx,
+            );
+        });
+
+        if let Some(tab) = self.tabs.get(self.active_tab_ix) {
+            let (ns, cont) = match &tab.kind {
+                TabKind::Browse {
+                    namespace,
+                    container,
+                } => (namespace.clone(), container.clone()),
+                TabKind::Query | TabKind::Draft { .. } => (String::new(), String::new()),
+            };
+            let schema = tab.object_schema.clone();
+            self.inspector.update(cx, |insp, cx| {
+                insp.set_context(ns, cont, readonly, schema, cx);
+            });
+        } else {
+            self.inspector.update(cx, |insp, cx| {
+                insp.set_context(String::new(), String::new(), readonly, None, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn select_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_profile = Some(name.clone());
+        self.active_database = self
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.database.clone());
+        self.available_databases.clear();
+        self.active_schema = AsyncState::Loading;
+        self.active_schema_arc = None;
+        self.sync_sidebar(cx);
+        self.refresh_active_schema(window, cx);
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    pub fn select_database(&mut self, db: String, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = db.trim();
+        if trimmed.is_empty() || self.active_database.as_deref() == Some(trimmed) {
+            return;
+        }
+        self.active_database = Some(trimmed.to_string());
+        self.refresh_active_schema(window, cx);
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    pub fn refresh_active_schema(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile_name) = self.active_profile.clone() else {
+            return;
+        };
+        let target_db = self.active_database.clone();
+        let show_all = self
+            .active_profile_obj()
+            .is_some_and(|p| p.show_all_databases);
+        self.request_revision = self.request_revision.wrapping_add(1);
+        let rev = self.request_revision;
+        self.active_schema = AsyncState::Loading;
+        self.active_schema_arc = None;
+        self.sync_sidebar(cx);
+
+        let manager = self.manager.clone();
+        let task = self.tokio.spawn(cx, async move {
+            let driver = manager
+                .get_or_connect_for_database(&profile_name, target_db.as_deref())
+                .await?;
+            let health = driver.health_check().await.ok();
+            let dbs = if show_all {
+                driver.list_databases().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tree = driver.introspect_schema().await?;
+            Ok::<_, qdx_core::QdxError>((health, dbs, tree))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.request_revision != rev {
+                    return;
+                }
+                match res {
+                    Ok((health, dbs, tree)) => {
+                        if show_all {
+                            if !dbs.is_empty() {
+                                view.available_databases = dbs;
+                            } else if let Some(ref db) = view.active_database {
+                                view.available_databases = vec![db.clone()];
+                            }
+                            if view.active_database.is_none() {
+                                view.active_database = view.available_databases.first().cloned();
+                            }
+                        } else {
+                            view.available_databases.clear();
+                        }
+                        view.active_schema_arc = Some(Arc::new(tree.clone()));
+                        view.active_schema = AsyncState::Loaded(tree);
+                        view.sidebar.update(cx, |sb, cx| {
+                            sb.set_driver_version(health.map(|h| h.driver_version), cx);
+                        });
+                    }
+                    Err(err) => {
+                        view.active_schema_arc = None;
+                        view.active_schema = AsyncState::Failed(err.to_string());
+                    }
+                }
+                view.sidebar.update(cx, |sb, cx| {
+                    sb.set_list_prefs(
+                        view.layout_prefs.connection_group_by,
+                        view.layout_prefs.connection_sort_by,
+                        view.layout_prefs.connection_sort_desc,
+                        cx,
+                    );
+                });
+                view.sync_sidebar(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_browse_tab(
+        &mut self,
+        namespace: String,
+        container: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.active_profile_obj().cloned() else {
+            return;
+        };
+        let target_db = self
+            .active_database
+            .clone()
+            .or_else(|| profile.database.clone());
+        if let Some(existing_ix) = self.tabs.iter().position(|t| {
+            t.profile_name == profile.name
+                && t.database == target_db
+                && matches!(
+                    &t.kind,
+                    TabKind::Browse { namespace: n, container: c } if n == &namespace && c == &container
+                )
+        }) {
+            self.active_tab_ix = existing_ix;
+            self.push_tabs_to_pane(window, cx);
+            return;
+        }
+
+        let tab_title = match (profile.show_all_databases, target_db.as_deref()) {
+            (true, Some(db)) if profile.database.as_deref() != Some(db) => {
+                format!("{container} · {db}")
+            }
+            _ => container.clone(),
+        };
+        let tab = WorkspaceTab::new_browse(
+            profile.name,
+            target_db,
+            profile.driver,
+            namespace,
+            container,
+            tab_title,
+        );
+        self.tabs.push(tab);
+        self.active_tab_ix = self.tabs.len() - 1;
+        self.push_tabs_to_pane(window, cx);
+        self.refresh_active_browse_tab(window, cx);
+    }
+
+    fn refresh_active_browse_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab_ix) else {
+            return;
+        };
+        let TabKind::Browse {
+            namespace,
+            container,
+        } = tab.kind.clone()
+        else {
+            return;
+        };
+        let tab_id = tab.id;
+        let profile_name = tab.profile_name.clone();
+        let target_db = tab.database.clone();
+        let filter = (!tab.filter_text.trim().is_empty()).then(|| tab.filter_text.clone());
+        let limit = tab.page_size;
+        let offset = tab.page * tab.page_size;
+        tab.is_loading = true;
+        tab.last_error = None;
+        self.push_tabs_to_pane(window, cx);
+
+        let Ok(profile) = self.store.get_profile(&profile_name) else {
+            return;
+        };
+        let policy = ExecutionPolicy::for_profile(&profile, false, Some(limit), None);
+        let manager = self.manager.clone();
+
+        let task = self.tokio.spawn(cx, async move {
+            let driver = manager
+                .get_or_connect_for_database(&profile_name, target_db.as_deref())
+                .await?;
+            let schema = driver.describe_object(&namespace, &container).await.ok();
+            let res = driver
+                .browse_object(
+                    &BrowseRequest {
+                        namespace,
+                        container,
+                        filter,
+                        order_by: None,
+                        limit,
+                        offset,
+                    },
+                    &policy,
+                )
+                .await?;
+            Ok::<_, qdx_core::QdxError>((schema, res))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    target_tab.is_loading = false;
+                    match res {
+                        Ok((schema, qres)) => {
+                            target_tab.object_schema = schema.map(Arc::new);
+                            target_tab.results = Arc::new(vec![qres]);
+                            target_tab.active_sub_tab = ResultSubTab::Result(0);
+                        }
+                        Err(err) => {
+                            target_tab.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                view.push_tabs_to_pane(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_new_query_tab(
+        &mut self,
+        initial_sql: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.active_profile_obj().cloned() else {
+            self.open_new_connection_sheet(window, cx);
+            return;
+        };
+        let query_count = self
+            .tabs
+            .iter()
+            .filter(|t| matches!(t.kind, TabKind::Query))
+            .count()
+            + 1;
+        let initial = initial_sql.unwrap_or_else(|| match profile.driver {
+            DriverKind::Postgres => "SELECT 1 AS ok;".to_string(),
+            DriverKind::Mongo => {
+                "{\n  \"find\": \"\",\n  \"filter\": {},\n  \"limit\": 50\n}".to_string()
+            }
+        });
+        let target_db = self
+            .active_database
+            .clone()
+            .or_else(|| profile.database.clone());
+        let tab = WorkspaceTab::new_query(
+            profile.name,
+            target_db,
+            profile.driver,
+            format!("Query {query_count}"),
+            initial,
+        );
+        self.tabs.push(tab);
+        self.active_tab_ix = self.tabs.len() - 1;
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    fn open_query_for_container(
+        &mut self,
+        namespace: String,
+        container: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.active_profile_obj().cloned() else {
+            return;
+        };
+        let initial = match profile.driver {
+            DriverKind::Postgres => {
+                format!("SELECT *\nFROM \"{namespace}\".\"{container}\"\nLIMIT 100;")
+            }
+            DriverKind::Mongo => serde_json::to_string_pretty(&serde_json::json!({
+                "find": container,
+                "filter": {},
+                "limit": 100
+            }))
+            .unwrap_or_default(),
+        };
+        self.open_new_query_tab(Some(initial), window, cx);
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(ix);
+        if self.active_tab_ix >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab_ix = self.tabs.len() - 1;
+        }
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    pub fn run_active_query(
+        &mut self,
+        selection_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor_text = if selection_only {
+            self.query_pane.read(cx).current_selection_or_query(cx)
+        } else {
+            self.query_pane.read(cx).current_editor_text(cx)
+        };
+        let Some(tab) = self.tabs.get_mut(self.active_tab_ix) else {
+            return;
+        };
+        if !selection_only {
+            tab.query_text = editor_text.clone();
+        }
+        let resolved_query = substitute_named_params(&editor_text, &tab.param_values);
+        let tab_id = tab.id;
+        let profile_name = tab.profile_name.clone();
+        let draft_id = match &tab.kind {
+            TabKind::Draft { draft_id, .. } => Some(draft_id.clone()),
+            _ => None,
+        };
+
+        let Ok(profile) = self.store.get_profile(&profile_name) else {
+            return;
+        };
+        let classification: QueryClassification =
+            classify_query(profile.driver, &resolved_query, profile.env);
+
+        if profile.readonly && classification.risk != QueryRiskLevel::SafeRead {
+            if let Some(target_tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                target_tab.last_error = Some(format!(
+                    "Blocked by readonly mode on '{}' ({}): unlock the connection lock icon before running {} queries.",
+                    profile.name,
+                    profile.env,
+                    classification.risk.label()
+                ));
+            }
+            self.push_tabs_to_pane(window, cx);
+            return;
+        }
+
+        if self.settings.security.approval_needed_for_unsafe_query
+            && classification.risk != QueryRiskLevel::SafeRead
+        {
+            self.open_danger_confirmation_dialog(
+                tab_id,
+                profile,
+                classification,
+                editor_text,
+                resolved_query,
+                draft_id,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        self.dispatch_query_execution(
+            tab_id,
+            profile,
+            editor_text,
+            resolved_query,
+            draft_id,
+            window,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "AlertDialog modal confirmation requires tab, profile, classification, and query state"
+    )]
+    fn open_danger_confirmation_dialog(
+        &mut self,
+        tab_id: uuid::Uuid,
+        profile: ConnectionProfile,
+        classification: QueryClassification,
+        raw_query: String,
+        resolved_query: String,
+        draft_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.danger_confirm_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        let confirm_input = self.danger_confirm_input.clone();
+        let view_entity = cx.entity();
+        let expected_name = profile.name.clone();
+        let requires_typed = classification.requires_typed_confirmation;
+        let hazards = classification.hazards.clone();
+        let preview = resolved_query.chars().take(280).collect::<String>();
+        let title_text = format!("Run {} query on \"{}\"?", classification.verb, profile.name);
+        let desc_text = format!(
+            "Classified as {} on {} profile '{}'. Review detected hazards before running.",
+            classification.risk.label(),
+            profile.env,
+            profile.name
+        );
+
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let typed_ok =
+                !requires_typed || confirm_input.read(cx).value().trim() == expected_name.as_str();
+            let view_run = view_entity.clone();
+            let prof_clone = profile.clone();
+            let raw_q = raw_query.clone();
+            let res_q = resolved_query.clone();
+            let draft_clone = draft_id.clone();
+
+            let mut body = v_flex()
+                .gap_2()
+                .w_full()
+                .children(hazards.iter().map(|h| {
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .xsmall()
+                                .text_color(cx.theme().warning),
+                        )
+                        .child(div().text_xs().child(h.message.clone()))
+                }))
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(preview.clone()),
+                );
+
+            if requires_typed {
+                body = body
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!(
+                                "Type '{}' below to confirm execution:",
+                                expected_name
+                            )),
+                    )
+                    .child(
+                        Input::new(&confirm_input)
+                            .id("danger-confirm-name-input")
+                            .small(),
+                    );
+            }
+
+            alert
+                .width(px(500.0))
+                .icon(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .small()
+                        .text_color(cx.theme().danger),
+                )
+                .title(title_text.clone())
+                .description(desc_text.clone())
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("danger-cancel-btn")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("danger-confirm-run-btn")
+                                .danger()
+                                .label("Run Query")
+                                .disabled(!typed_ok)
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    view_run.update(cx, |this, cx| {
+                                        this.dispatch_query_execution(
+                                            tab_id,
+                                            prof_clone.clone(),
+                                            raw_q.clone(),
+                                            res_q.clone(),
+                                            draft_clone.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches async execution with resolved query, policy, and draft metadata"
+    )]
+    fn dispatch_query_execution(
+        &mut self,
+        tab_id: uuid::Uuid,
+        profile: ConnectionProfile,
+        raw_query: String,
+        resolved_query: String,
+        draft_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut target_db = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.is_loading = true;
+            tab.last_error = None;
+            target_db = tab.database.clone();
+        }
+        self.push_tabs_to_pane(window, cx);
+
+        let policy = ExecutionPolicy::for_profile(
+            &profile,
+            !profile.readonly,
+            Some(self.settings.general.default_row_limit),
+            Some(self.settings.general.default_timeout_ms),
+        );
+        let manager = self.manager.clone();
+        let profile_name = profile.name.clone();
+        let driver_kind = profile.driver;
+
+        let task = self.tokio.spawn(cx, async move {
+            let driver = manager
+                .get_or_connect_for_database(&profile_name, target_db.as_deref())
+                .await?;
+            driver.execute_query(&resolved_query, &policy).await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    target_tab.is_loading = false;
+                    match res {
+                        Ok(results) => {
+                            let elapsed_ms = results.first().map_or(0, |r| r.elapsed_ms);
+                            let row_count = results
+                                .first()
+                                .and_then(qdx_core::QueryResult::row_count_and_truncated)
+                                .map_or(0, |(rows, _)| rows);
+                            target_tab.history.push(QueryHistoryEntry {
+                                id: uuid::Uuid::new_v4(),
+                                query: raw_query.clone(),
+                                elapsed_ms,
+                                row_count,
+                            });
+                            if target_tab.history.len() > 100 {
+                                let drain = target_tab.history.len() - 100;
+                                target_tab.history.drain(..drain);
+                            }
+                            target_tab.results = Arc::new(results);
+                            target_tab.active_sub_tab = ResultSubTab::Result(0);
+                            let _ = view.history_store.record(
+                                &profile.name,
+                                driver_kind,
+                                &raw_query,
+                                row_count,
+                                elapsed_ms,
+                            );
+                            if let Some(did) = &draft_id {
+                                let _ = view.draft_store.set_status(did, DraftStatus::Executed);
+                                view.sidebar.update(cx, |sb, cx| {
+                                    sb.set_list_prefs(
+                                        view.layout_prefs.connection_group_by,
+                                        view.layout_prefs.connection_sort_by,
+                                        view.layout_prefs.connection_sort_desc,
+                                        cx,
+                                    );
+                                });
+                                view.sync_sidebar(cx);
+                            }
+                        }
+                        Err(err) => {
+                            target_tab.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                view.push_tabs_to_pane(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_draft_tab(&mut self, draft_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(draft) = self.draft_store.get(draft_id) else {
+            return;
+        };
+        if let Some(existing_ix) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(&t.kind, TabKind::Draft { draft_id: d, .. } if d == draft_id))
+        {
+            self.active_tab_ix = existing_ix;
+            self.push_tabs_to_pane(window, cx);
+            return;
+        }
+        let draft_profile = self.store.get_profile(&draft.connection).ok();
+        let driver = draft_profile
+            .as_ref()
+            .map_or(DriverKind::Postgres, |p| p.driver);
+        let draft_db = draft_profile.and_then(|p| p.database);
+        let tab = WorkspaceTab::new_draft(driver, draft_db, &draft);
+        self.tabs.push(tab);
+        self.active_tab_ix = self.tabs.len() - 1;
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    fn dismiss_draft(&mut self, draft_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self
+            .draft_store
+            .set_status(draft_id, DraftStatus::Dismissed);
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(&t.kind, TabKind::Draft { draft_id: d, .. } if d == draft_id))
+        {
+            self.tabs.remove(ix);
+            if self.active_tab_ix >= self.tabs.len() && !self.tabs.is_empty() {
+                self.active_tab_ix = self.tabs.len() - 1;
+            }
+        }
+        self.sync_sidebar(cx);
+        self.push_tabs_to_pane(window, cx);
+    }
+
+    fn save_active_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query_text = self.query_pane.read(cx).current_editor_text(cx);
+        let Some(tab) = self.tabs.get(self.active_tab_ix) else {
+            return;
+        };
+        if query_text.trim().is_empty() {
+            return;
+        }
+        let mut defaults = BTreeMap::new();
+        for (k, v) in &tab.param_values {
+            defaults.insert(k.clone(), v.clone());
+        }
+        if let Ok(saved) = self.saved_query_store.save_new(SaveQueryRequest {
+            title: tab.title.clone(),
+            connection: Some(tab.profile_name.clone()),
+            driver: tab.driver,
+            query: query_text,
+            default_params: defaults,
+            notes: None,
+            private_notes: false,
+        }) {
+            window.push_notification(format!("Saved query '{}'", saved.title), cx);
+        }
+    }
+
+    fn explain_active_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor_text = self.query_pane.read(cx).current_editor_text(cx);
+        let Some(tab) = self.tabs.get_mut(self.active_tab_ix) else {
+            return;
+        };
+        let resolved_query = substitute_named_params(&editor_text, &tab.param_values);
+        let tab_id = tab.id;
+        let profile_name = tab.profile_name.clone();
+        let target_db = tab.database.clone();
+        tab.is_loading = true;
+        tab.last_error = None;
+        self.push_tabs_to_pane(window, cx);
+
+        let Ok(profile) = self.store.get_profile(&profile_name) else {
+            return;
+        };
+        let policy = ExecutionPolicy::for_profile(&profile, false, None, None);
+        let manager = self.manager.clone();
+
+        let task = self.tokio.spawn(cx, async move {
+            let driver = manager
+                .get_or_connect_for_database(&profile_name, target_db.as_deref())
+                .await?;
+            driver.explain_query(&resolved_query, false, &policy).await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    target_tab.is_loading = false;
+                    match res {
+                        Ok(plan) => {
+                            target_tab.explain_plan = Some(plan);
+                            target_tab.active_sub_tab = ResultSubTab::Explain;
+                        }
+                        Err(err) => {
+                            target_tab.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                view.push_tabs_to_pane(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_show_all_databases_for(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(current) = self.store.get_profile(&name) else {
+            return;
+        };
+        if let Ok(updated) = self
+            .store
+            .set_show_all_databases(&name, !current.show_all_databases)
+        {
+            self.profiles = self.store.list_profiles().unwrap_or_default();
+            if self.active_profile.as_deref() == Some(name.as_str()) {
+                if !updated.show_all_databases {
+                    self.available_databases.clear();
+                    if self.active_database != updated.database {
+                        self.active_database = updated.database.clone();
+                        self.refresh_active_schema(window, cx);
+                    } else {
+                        self.sync_sidebar(cx);
+                    }
+                } else {
+                    self.refresh_active_schema(window, cx);
+                }
+            } else {
+                self.sync_sidebar(cx);
+            }
+            let msg = if updated.show_all_databases {
+                format!("Showing all databases on '{}'", updated.name)
+            } else {
+                format!("Showing default database on '{}'", updated.name)
+            };
+            window.push_notification(msg, cx);
+        }
+    }
+
+    fn toggle_readonly_for(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(current) = self.store.get_profile(&name) else {
+            return;
+        };
+        if let Ok(updated) = self.store.set_readonly(&name, !current.readonly) {
+            self.profiles = self.store.list_profiles().unwrap_or_default();
+            self.sync_sidebar(cx);
+            self.push_tabs_to_pane(window, cx);
+            let msg = if updated.readonly {
+                format!("{} locked to readonly", updated.name)
+            } else {
+                format!("{} unlocked for writes", updated.name)
+            };
+            window.push_notification(msg, cx);
+        }
+    }
+
+    fn on_row_selected(&mut self, row: Option<Vec<DataValue>>, cx: &mut Context<Self>) {
+        let cols = self
+            .tabs
+            .get(self.active_tab_ix)
+            .and_then(|t| t.results.first())
+            .and_then(qdx_core::QueryResult::tabular_columns)
+            .unwrap_or_default();
+        self.inspector.update(cx, |insp, cx| {
+            insp.set_selected_row(cols, row, cx);
+        });
+    }
+
+    fn apply_staged_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.active_profile_obj().cloned() else {
+            return;
+        };
+        let edits = self.staged_edits.edits.clone();
+        if edits.is_empty() {
+            return;
+        }
+        let policy = ExecutionPolicy::for_profile(&profile, !profile.readonly, None, None);
+        let manager = self.manager.clone();
+        let profile_name = profile.name.clone();
+        let target_db = self
+            .tabs
+            .get(self.active_tab_ix)
+            .and_then(|t| t.database.clone())
+            .or_else(|| self.active_database.clone());
+
+        let task = self.tokio.spawn(cx, async move {
+            let driver = manager
+                .get_or_connect_for_database(&profile_name, target_db.as_deref())
+                .await?;
+            driver.apply_staged_edits(&edits, &policy).await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, window, cx| match res {
+                Ok(m) => {
+                    view.staged_edits.discard_all();
+                    window.push_notification(m.summary, cx);
+                    view.refresh_active_browse_tab(window, cx);
+                }
+                Err(err) => {
+                    window.push_notification(err.to_string(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_active_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active_tab_ix) else {
+            return;
+        };
+        let active_res = match tab.active_sub_tab {
+            ResultSubTab::Result(ix) => tab.results.get(ix).or_else(|| tab.results.first()),
+            _ => tab.results.first(),
+        };
+        let Some(res) = active_res.cloned() else {
+            window.push_notification("No query results available to export", cx);
+            return;
+        };
+        if res.tabular_columns().is_none() {
+            window.push_notification("Mutation results have no table rows to export", cx);
+            return;
+        }
+
+        let (source_label, default_file_stem, default_sql_table) = match &tab.kind {
+            TabKind::Browse {
+                namespace,
+                container,
+            } => {
+                let qualified = if namespace.is_empty() {
+                    container.clone()
+                } else {
+                    format!("{namespace}.{container}")
+                };
+                (qualified.clone(), container.clone(), qualified)
+            }
+            TabKind::Query | TabKind::Draft { .. } => (
+                tab.title.clone(),
+                tab.title.clone(),
+                "query_result".to_string(),
+            ),
+        };
+
+        let sheet_view = cx.new(|cx| {
+            ExportSheetView::new(
+                res,
+                source_label,
+                default_file_stem,
+                default_sql_table,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &sheet_view,
+            window,
+            |this, _, event, window, cx| match event {
+                ExportSheetEvent::Exported(_) => {
+                    // ExportSheetView renders an inline summary banner with Reveal/Open actions
+                    // at the top of the open sheet, avoiding a top-right toast overlapping formats.
+                }
+                ExportSheetEvent::Copied { format, rows } => {
+                    window.push_notification(
+                        format!("Copied {rows} rows as {} to clipboard", format.label()),
+                        cx,
+                    );
+                }
+                ExportSheetEvent::Closed => {
+                    this.modal_subscription = None;
+                    window.close_sheet(cx);
+                }
+            },
+        );
+        self.modal_subscription = Some(sub);
+
+        window.open_sheet(cx, move |sheet, _, cx| {
+            let can_copy = sheet_view.read(cx).can_copy();
+            let can_export = sheet_view.read(cx).can_export(cx);
+            let close_view = sheet_view.clone();
+            let copy_view = sheet_view.clone();
+            let save_view = sheet_view.clone();
+            sheet
+                .title("Export Data")
+                .size(px(540.0))
+                .child(sheet_view.clone())
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            Button::new("export-cancel-btn")
+                                .ghost()
+                                .label("Close")
+                                .on_click(move |_, _, cx| {
+                                    close_view.update(cx, |view, cx| view.close(cx));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("export-copy-btn")
+                                        .outline()
+                                        .icon(Icon::new(LucideIcon::Copy).xsmall())
+                                        .label("Copy")
+                                        .disabled(!can_copy)
+                                        .on_click(move |_, _, cx| {
+                                            copy_view.update(cx, |view, cx| view.perform_copy(cx));
+                                        }),
+                                )
+                                .child(
+                                    Button::new("export-save-btn")
+                                        .primary()
+                                        .icon(Icon::new(LucideIcon::Download).xsmall())
+                                        .label("Export File")
+                                        .disabled(!can_export)
+                                        .on_click(move |_, _, cx| {
+                                            save_view
+                                                .update(cx, |view, cx| view.perform_export(cx));
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    pub fn open_new_connection_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let manager = self.manager.clone();
+        let tokio = self.tokio.clone();
+        let form = cx.new(|cx| ConnectionFormView::new(store, manager, tokio, window, cx));
+        let sub = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            ConnectionFormEvent::Saved(profile) => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+                this.profiles = this.store.list_profiles().unwrap_or_default();
+                this.select_profile(profile.name.clone(), window, cx);
+                window.push_notification(format!("Saved connection '{}'", profile.name), cx);
+            }
+            ConnectionFormEvent::Updated { .. } => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+            }
+            ConnectionFormEvent::OpenImportDbeaver => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+                this.open_dbeaver_import_dialog(window, cx);
+            }
+            ConnectionFormEvent::Cancelled => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+            }
+        });
+        self.modal_subscription = Some(sub);
+
+        window.open_sheet(cx, move |sheet, _, _| {
+            sheet
+                .title("New Connection")
+                .size(px(480.0))
+                .child(form.clone())
+        });
+    }
+
+    pub fn open_edit_connection_sheet(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(profile) = self.store.get_profile(&name) else {
+            window.push_notification(format!("Connection '{name}' not found"), cx);
+            return;
+        };
+        let store = self.store.clone();
+        let manager = self.manager.clone();
+        let tokio = self.tokio.clone();
+        let form =
+            cx.new(|cx| ConnectionFormView::new_edit(&profile, store, manager, tokio, window, cx));
+        let sub = cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            ConnectionFormEvent::Updated {
+                original_name,
+                profile,
+            } => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+
+                let orig = original_name.clone();
+                let updated = profile.clone();
+                for tab in &mut this.tabs {
+                    if tab.profile_name == orig {
+                        tab.profile_name = updated.name.clone();
+                        tab.driver = updated.driver;
+                    }
+                }
+                this.profiles = this.store.list_profiles().unwrap_or_default();
+                let was_active = this.active_profile.as_deref() == Some(orig.as_str());
+
+                let manager = this.manager.clone();
+                let disconnect_name = orig;
+                let new_name = updated.name.clone();
+                let task = this.tokio.spawn(cx, async move {
+                    manager.disconnect(&disconnect_name).await;
+                    if new_name != disconnect_name {
+                        manager.disconnect(&new_name).await;
+                    }
+                });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    task.await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if was_active {
+                            view.select_profile(updated.name.clone(), window, cx);
+                        } else {
+                            view.sync_sidebar(cx);
+                            view.push_tabs_to_pane(window, cx);
+                        }
+                        window.push_notification(
+                            format!("Updated connection '{}'", updated.name),
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            }
+            ConnectionFormEvent::Saved(_) | ConnectionFormEvent::Cancelled => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+            }
+            ConnectionFormEvent::OpenImportDbeaver => {
+                this.modal_subscription = None;
+                window.close_sheet(cx);
+                this.open_dbeaver_import_dialog(window, cx);
+            }
+        });
+        self.modal_subscription = Some(sub);
+
+        window.open_sheet(cx, move |sheet, _, _| {
+            sheet
+                .title(format!("Edit Connection — {name}"))
+                .size(px(480.0))
+                .child(form.clone())
+        });
+    }
+
+    fn test_profile_connection(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(profile) = self.store.get_profile(&name) else {
+            return;
+        };
+        let secret = match self.store.resolve_secret(&name) {
+            Ok(s) => s,
+            Err(err) => {
+                window.push_notification(err.to_string(), cx);
+                return;
+            }
+        };
+        let manager = self.manager.clone();
+        let prof_for_task = profile.clone();
+        let task = self.tokio.spawn(cx, async move {
+            manager.test_profile(&prof_for_task, &secret).await
+        });
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = task.await;
+            let _ = cx.update(|window, cx| {
+                let msg = match res {
+                    Ok(h) => format!(
+                        "Connected to '{}' ({}) in {} ms",
+                        profile.name, h.driver_version, h.latency_ms
+                    ),
+                    Err(err) => format!(
+                        "Connection failed for '{}': {}",
+                        profile.name,
+                        crate::sidebar::summarize_connection_error(
+                            &err.to_string(),
+                            Some(&profile),
+                        )
+                        .title
+                    ),
+                };
+                window.push_notification(msg, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn duplicate_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.store.duplicate_profile(&name) {
+            Ok(copy) => {
+                self.profiles = self.store.list_profiles().unwrap_or_default();
+                self.sync_sidebar(cx);
+                window.push_notification(format!("Duplicated '{}' as '{}'", name, copy.name), cx);
+            }
+            Err(err) => {
+                window.push_notification(format!("Failed to duplicate '{name}': {err}"), cx);
+            }
+        }
+    }
+
+    fn copy_profile_info(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(profile) = self.store.get_profile(&name) else {
+            return;
+        };
+        let info = qdx_core::build_uri_from_fields(
+            profile.driver,
+            &profile.host,
+            profile.port,
+            profile.database.as_deref(),
+            profile.username.as_deref(),
+            None,
+            profile.tls_mode,
+        )
+        .map_or_else(
+            |_| match profile.port {
+                Some(p) => format!("{}:{} ({})", profile.host, p, profile.driver.display_name()),
+                None => format!("{} ({})", profile.host, profile.driver.display_name()),
+            },
+            |s| s.expose().to_string(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(info));
+        window.push_notification(
+            format!("Copied connection info for '{name}' (without password)"),
+            cx,
+        );
+    }
+
+    fn confirm_remove_profile(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view_entity = cx.entity();
+        let name_title = name.clone();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let view_confirm = view_entity.clone();
+            let target_name = name.clone();
+            alert
+                .width(px(440.0))
+                .icon(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .small()
+                        .text_color(cx.theme().danger),
+                )
+                .title(format!("Remove connection \"{name_title}\"?"))
+                .description("This deletes the profile from connections.toml and removes its saved credentials from your local vault.")
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("remove-conn-cancel-btn")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("remove-conn-confirm-btn")
+                                .danger()
+                                .label("Remove")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    view_confirm.update(cx, |this, cx| {
+                                        this.remove_profile_confirmed(
+                                            target_name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn remove_profile_confirmed(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = self.store.remove_profile(&name) {
+            window.push_notification(format!("Failed to remove '{name}': {err}"), cx);
+            return;
+        }
+
+        let manager = self.manager.clone();
+        let disconnect_name = name.clone();
+        self.tokio
+            .spawn(cx, async move {
+                manager.disconnect(&disconnect_name).await;
+            })
+            .detach();
+
+        self.tabs.retain(|t| t.profile_name != name);
+        if self.active_tab_ix >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab_ix = self.tabs.len() - 1;
+        }
+
+        self.profiles = self.store.list_profiles().unwrap_or_default();
+        if self.active_profile.as_deref() == Some(name.as_str()) {
+            let next = self
+                .profiles
+                .iter()
+                .find(|p| p.env == EnvironmentTag::Local)
+                .or_else(|| {
+                    self.profiles
+                        .iter()
+                        .find(|p| p.env == EnvironmentTag::Development)
+                })
+                .or_else(|| self.profiles.first())
+                .map(|p| p.name.clone());
+            if let Some(next_name) = next {
+                self.select_profile(next_name, window, cx);
+            } else {
+                self.active_profile = None;
+                self.active_database = None;
+                self.available_databases.clear();
+                self.active_schema = AsyncState::Idle;
+                self.active_schema_arc = None;
+                self.sync_sidebar(cx);
+                self.push_tabs_to_pane(window, cx);
+            }
+        } else {
+            self.sync_sidebar(cx);
+            self.push_tabs_to_pane(window, cx);
+        }
+
+        window.push_notification(format!("Removed connection '{name}'"), cx);
+    }
+
+    pub fn open_dbeaver_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let view = cx.new(|cx| DbeaverImportView::new(store, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            DbeaverImportEvent::Imported(report) => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+                this.profiles = this.store.list_profiles().unwrap_or_default();
+                if let Some(first_name) = report.imported.first().cloned() {
+                    this.select_profile(first_name, window, cx);
+                } else {
+                    this.sync_sidebar(cx);
+                }
+                window.push_notification(
+                    format!("Imported {} DBeaver connection(s)", report.imported.len()),
+                    cx,
+                );
+            }
+            DbeaverImportEvent::Cancelled => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+            }
+        });
+        self.modal_subscription = Some(sub);
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Import from DBeaver")
+                .width(px(600.0))
+                .child(view.clone())
+        });
+    }
+
+    pub fn open_settings_dialog(
+        &mut self,
+        default_page_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let running_addr = self.mcp_daemon.as_ref().map(|d| d.bound_addr().to_string());
+        let active_clients = self
+            .mcp_daemon
+            .as_ref()
+            .map_or(0, McpDaemonHandle::active_clients);
+        let profiles = self.profiles.clone();
+        self.settings_controller.update(cx, |ctrl, cx| {
+            ctrl.profiles = profiles;
+            ctrl.default_page_ix = default_page_ix;
+            ctrl.mcp_running_addr = running_addr;
+            ctrl.mcp_active_clients = active_clients;
+            ctrl.refresh_activity(cx);
+        });
+        self.settings_open_nonce = self.settings_open_nonce.wrapping_add(1);
+        let open_nonce = self.settings_open_nonce;
+        let controller = self.settings_controller.clone();
+        let view = cx.new(|cx| SettingsDialogView::new(controller, open_nonce, window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Settings")
+                .width(px(900.0))
+                .child(view.clone())
+        });
+    }
+
+    fn toggle_mcp_daemon(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if !enable {
+            if let Some(handle) = self.mcp_daemon.take() {
+                handle.shutdown();
+            }
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.mcp_running_addr = None;
+                ctrl.mcp_active_clients = 0;
+                cx.notify();
+            });
+            return;
+        }
+
+        if self.mcp_daemon.is_some() {
+            return;
+        }
+
+        let ip = if self.settings.mcp.allow_remote_tls {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let bind = SocketAddr::new(ip, self.settings.mcp.preferred_port);
+        let cfg = McpServerConfig {
+            connections: Vec::new(),
+            default_max_rows: Some(self.settings.mcp.default_max_rows),
+            default_timeout_ms: Some(self.settings.mcp.default_timeout_ms),
+            auto_generate_token: self.settings.mcp.auto_generate_token,
+            allow_port_fallback: true,
+            transport: McpTransport::StreamableHttp {
+                bind,
+                tls: self.settings.mcp.allow_remote_tls,
+            },
+        };
+        let store = self.store.clone();
+        let manager = self.manager.clone();
+        let task = self.tokio.spawn(
+            cx,
+            async move { start_http_daemon(cfg, store, manager).await },
+        );
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(handle) => {
+                    let addr = handle.bound_addr().to_string();
+                    view.mcp_daemon = Some(handle);
+                    view.settings_controller.update(cx, |ctrl, cx| {
+                        ctrl.mcp_running_addr = Some(addr);
+                        ctrl.mcp_status_note = None;
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    view.settings_controller.update(cx, |ctrl, cx| {
+                        ctrl.mcp_status_note = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view_entity = cx.entity();
+        let drafts = self.draft_store.list(true).unwrap_or_default();
+        let saved = self.saved_query_store.list().unwrap_or_default();
+        open_command_palette(
+            self.command_state.clone(),
+            self.profiles.clone(),
+            self.active_profile.clone(),
+            self.active_schema.as_loaded().cloned(),
+            drafts,
+            saved,
+            move |cmd, window, cx| {
+                view_entity.update(cx, |this, cx| match cmd {
+                    PaletteCommand::OpenContainer {
+                        namespace,
+                        container,
+                    } => this.open_browse_tab(namespace, container, window, cx),
+                    PaletteCommand::OpenDraft(id) => this.open_draft_tab(&id, window, cx),
+                    PaletteCommand::OpenSavedQuery(sq) => {
+                        this.open_new_query_tab(Some(sq.query), window, cx);
+                    }
+                    PaletteCommand::SwitchProfile(name) => this.select_profile(name, window, cx),
+                    PaletteCommand::NewConnection => this.open_new_connection_sheet(window, cx),
+                    PaletteCommand::ImportDbeaver => this.open_dbeaver_import_dialog(window, cx),
+                    PaletteCommand::OpenSettings => this.open_settings_dialog(0, window, cx),
+                    PaletteCommand::NewQueryTab => this.open_new_query_tab(None, window, cx),
+                    PaletteCommand::CopyMcpConfig => this.copy_mcp_config(window, cx),
+                    PaletteCommand::ToggleReadOnly => {
+                        if let Some(name) = this.active_profile.clone() {
+                            this.toggle_readonly_for(name, window, cx);
+                        }
+                    }
+                    PaletteCommand::ToggleSidebar => this.toggle_sidebar(cx),
+                    PaletteCommand::ToggleInspector => this.toggle_inspector(cx),
+                    PaletteCommand::ToggleTheme => this.toggle_theme(window, cx),
+                    PaletteCommand::RefreshSchema => this.refresh_active_schema(window, cx),
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn copy_mcp_config(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        let snippet = build_mcp_config_snippet(&names);
+        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        window.push_notification("Copied MCP server config to clipboard", cx);
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn query_pane_entity(&self) -> &Entity<QueryPaneView> {
+        &self.query_pane
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn subscription_count(&self) -> usize {
+        self._subscriptions.len()
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.layout_prefs.sidebar_visible = !self.layout_prefs.sidebar_visible;
+        self.layout_prefs.save();
+        cx.notify();
+    }
+
+    fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.layout_prefs.inspector_visible = !self.layout_prefs.inspector_visible;
+        self.layout_prefs.save();
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_dark = !self.settings.appearance.dark_mode;
+        self.settings.appearance.dark_mode = next_dark;
+        self.settings_controller.update(cx, |ctrl, cx| {
+            ctrl.settings.appearance.dark_mode = next_dark;
+            let _ = ctrl.store.save(&ctrl.settings);
+            cx.notify();
+        });
+        let next = if next_dark {
+            gpui_kit::component::ThemeMode::Dark
+        } else {
+            gpui_kit::component::ThemeMode::Light
+        };
+        gpui_kit::component::Theme::change(next, Some(window), cx);
+        cx.notify();
+    }
+}
+
+impl Render for WorkbenchView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_profile = self.active_profile_obj().cloned();
+        let view_entity = cx.entity();
+
+        let (elapsed_label, rows_label, current_page, has_more, is_browse) = if let Some(tab) =
+            self.tabs.get(self.active_tab_ix)
+        {
+            let res = tab.results.first();
+            let elapsed = res.map_or_else(|| "—".to_string(), |r| format!("{} ms", r.elapsed_ms));
+            let (rows, trunc) = res
+                .and_then(qdx_core::QueryResult::row_count_and_truncated)
+                .unwrap_or((0, false));
+            let row_str = if trunc {
+                format!("{rows}+ rows")
+            } else {
+                format!("{rows} rows")
+            };
+            let is_browse = matches!(tab.kind, TabKind::Browse { .. });
+            (elapsed, row_str, tab.page, trunc, is_browse)
+        } else {
+            ("—".to_string(), "0 rows".to_string(), 0, false, false)
+        };
+
+        v_flex()
+            .id("qdx-workbench-root")
+            .size_full()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_dialog(0, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.open_new_connection_sheet(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportDbeaver, window, cx| {
+                this.open_dbeaver_import_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewQueryTab, window, cx| {
+                this.open_new_query_tab(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
+                this.close_tab(this.active_tab_ix, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                this.run_active_query(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunSelection, window, cx| {
+                this.run_active_query(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                this.explain_active_query(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| {
+                this.save_active_query(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+                this.toggle_inspector(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleReadOnly, window, cx| {
+                if let Some(name) = this.active_profile.clone() {
+                    this.toggle_readonly_for(name, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                this.toggle_theme(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyMcpConfig, window, cx| {
+                this.copy_mcp_config(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshSchema, window, cx| {
+                this.refresh_active_schema(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| {
+                cx.quit();
+            }))
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .px_2()
+                        .child(
+                            h_flex().flex_1().min_w_0().gap_2().items_center().child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("qdx"),
+                            ),
+                        )
+                        .child(
+                            Button::new("titlebar-command-palette")
+                                .outline()
+                                .xsmall()
+                                .icon(Icon::new(LucideIcon::Search).xsmall())
+                                .label("Command palette… ⌘K")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_palette(window, cx);
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .justify_end()
+                                .gap_1()
+                                .items_center()
+                                .child({
+                                    let mcp_on = self.mcp_daemon.is_some();
+                                    Button::new("titlebar-open-mcp")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip(if mcp_on {
+                                            "MCP Server: On — Open MCP Settings"
+                                        } else {
+                                            "MCP Server: Off — Open MCP Settings"
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("titlebar-mcp-indicator")
+                                                        .size_2()
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .bg(if mcp_on {
+                                                            cx.theme().success
+                                                        } else {
+                                                            cx.theme().danger
+                                                        })
+                                                        .test_support(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child("MCP"),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_dialog(7, window, cx);
+                                        }))
+                                })
+                                .child(
+                                    Button::new("titlebar-toggle-theme")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::new(if self.settings.appearance.dark_mode {
+                                                LucideIcon::Sun
+                                            } else {
+                                                LucideIcon::Moon
+                                            })
+                                            .xsmall(),
+                                        )
+                                        .tooltip("Toggle light/dark theme")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_theme(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("titlebar-toggle-sidebar")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.layout_prefs.sidebar_visible)
+                                        .icon(Icon::new(LucideIcon::PanelLeft).xsmall())
+                                        .tooltip("Toggle sidebar (⌘B)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_sidebar(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("titlebar-open-settings")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(LucideIcon::Settings2).xsmall())
+                                        .tooltip("Settings (⌘,)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_dialog(0, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("titlebar-toggle-inspector")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.layout_prefs.inspector_visible)
+                                        .icon(Icon::new(LucideIcon::PanelRight).xsmall())
+                                        .tooltip("Toggle inspector (⌘I)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_inspector(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child({
+                        let mut group = h_resizable("qdx-main-split").with_state(&self.main_split);
+                        if self.layout_prefs.sidebar_visible {
+                            group = group.child(
+                                resizable_panel()
+                                    .size(px(self.layout_prefs.sidebar_width))
+                                    .size_range(px(180.0)..px(420.0))
+                                    .child(self.sidebar.clone()),
+                            );
+                        }
+                        group = group.child(resizable_panel().child(self.query_pane.clone()));
+                        if self.layout_prefs.inspector_visible {
+                            group = group.child(
+                                resizable_panel()
+                                    .size(px(self.layout_prefs.inspector_width))
+                                    .size_range(px(240.0)..px(520.0))
+                                    .child(self.inspector.clone()),
+                            );
+                        }
+                        group
+                    })
+                    .when(!self.staged_edits.is_empty(), |container| {
+                        let driver = active_profile
+                            .as_ref()
+                            .map_or(DriverKind::Postgres, |p| p.driver);
+                        let view_discard = view_entity.clone();
+                        let view_apply = view_entity.clone();
+                        container.child(
+                            div()
+                                .absolute()
+                                .bottom_3()
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(render_staged_bar(
+                                    &self.staged_edits,
+                                    driver,
+                                    move |_, cx| {
+                                        view_discard.update(cx, |this, cx| {
+                                            this.staged_edits.discard_all();
+                                            cx.notify();
+                                        });
+                                    },
+                                    move |window, cx| {
+                                        view_apply.update(cx, |this, cx| {
+                                            this.apply_staged_edits(window, cx);
+                                        });
+                                    },
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                StatusBar::new()
+                    .left(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when_some(active_profile.as_ref(), |row, prof| {
+                                let env_color = match prof.env {
+                                    EnvironmentTag::Local => cx.theme().success,
+                                    EnvironmentTag::Development => cx.theme().info,
+                                    EnvironmentTag::Staging => cx.theme().warning,
+                                    EnvironmentTag::Prod => cx.theme().danger,
+                                };
+                                row.child(div().size_2().rounded_full().bg(env_color))
+                                    .child(
+                                        div().text_xs().child(
+                                            match self
+                                                .tabs
+                                                .get(self.active_tab_ix)
+                                                .and_then(|t| t.database.as_deref())
+                                                .or(self.active_database.as_deref())
+                                            {
+                                                Some(db) => {
+                                                    format!("{} / {db} ({})", prof.name, prof.env)
+                                                }
+                                                None => format!("{} ({})", prof.name, prof.env),
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if prof.readonly {
+                                                cx.theme().warning
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(if prof.readonly {
+                                                "· readonly"
+                                            } else {
+                                                "· read/write"
+                                            }),
+                                    )
+                            })
+                            .when(active_profile.is_none(), |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("No active connection"),
+                                )
+                            }),
+                    )
+                    .right(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .when(is_browse, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            Button::new("status-prev-page")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(LucideIcon::ChevronLeft).xsmall())
+                                                .disabled(current_page == 0)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(t) =
+                                                        this.tabs.get_mut(this.active_tab_ix)
+                                                        && t.page > 0
+                                                    {
+                                                        t.page -= 1;
+                                                    }
+                                                    this.refresh_active_browse_tab(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("Page {}", current_page + 1)),
+                                        )
+                                        .child(
+                                            Button::new("status-next-page")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(LucideIcon::ChevronRight).xsmall())
+                                                .disabled(!has_more)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(t) =
+                                                        this.tabs.get_mut(this.active_tab_ix)
+                                                    {
+                                                        t.page += 1;
+                                                    }
+                                                    this.refresh_active_browse_tab(window, cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(rows_label)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(elapsed_label)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}

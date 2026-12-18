@@ -1,0 +1,27 @@
+[package]
+name = "qdx-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+csv.workspace = true
+dirs.workspace = true
+qdx-core = { path = "../qdx-core" }
+rcgen.workspace = true
+rmcp.workspace = true
+rustls.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+tempfile.workspace = true

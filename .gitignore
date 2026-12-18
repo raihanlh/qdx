@@ -5,6 +5,29 @@
 # Environment & secrets
 .env
 .env.*
+!.env.example
+
+# Private keys & certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Local app configs & DBeaver exports
+connections.toml
+settings.toml
+credentials-config.json
+data-sources.json
+*.dbp
+
+# Local database files & dumps
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+*.dump
+*.sql.local
 
 # OS & editor files
 .DS_Store

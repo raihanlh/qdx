@@ -1,0 +1,249 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use qdx_core::{DriverKind, ExplainPlan, ObjectSchema, QueryDraft, QueryResult};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultSubTab {
+    Result(usize),
+    Explain,
+    History,
+}
+
+#[derive(Debug, Clone)]
+pub enum AsyncState<T> {
+    Idle,
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+impl<T> AsyncState<T> {
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
+    #[must_use]
+    pub fn as_loaded(&self) -> Option<&T> {
+        if let Self::Loaded(val) = self {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryHistoryEntry {
+    pub id: Uuid,
+    pub query: String,
+    pub elapsed_ms: u64,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabKind {
+    Browse {
+        namespace: String,
+        container: String,
+    },
+    Query,
+    Draft {
+        draft_id: String,
+        rationale: String,
+    },
+}
+
+/// Pure domain state for an open workbench tab.
+#[derive(Debug, Clone)]
+pub struct WorkspaceTab {
+    pub id: Uuid,
+    pub title: String,
+    pub profile_name: String,
+    pub database: Option<String>,
+    pub driver: DriverKind,
+    pub kind: TabKind,
+    pub view_mode: ViewMode,
+    pub page: usize,
+    pub page_size: usize,
+    pub scratchpad_open: bool,
+    pub filter_text: String,
+    pub query_text: String,
+    pub param_values: HashMap<String, String>,
+    pub active_sub_tab: ResultSubTab,
+    pub results: Arc<Vec<QueryResult>>,
+    pub explain_plan: Option<ExplainPlan>,
+    pub object_schema: Option<Arc<ObjectSchema>>,
+    pub history: Vec<QueryHistoryEntry>,
+    pub last_error: Option<String>,
+    pub is_loading: bool,
+}
+
+impl WorkspaceTab {
+    #[must_use]
+    pub fn new_browse(
+        profile_name: String,
+        database: Option<String>,
+        driver: DriverKind,
+        namespace: String,
+        container: String,
+        title: String,
+    ) -> Self {
+        let view_mode = match driver {
+            DriverKind::Postgres => ViewMode::Table,
+            DriverKind::Mongo => ViewMode::Table,
+        };
+        Self {
+            id: Uuid::new_v4(),
+            title,
+            profile_name,
+            database,
+            driver,
+            kind: TabKind::Browse {
+                namespace,
+                container,
+            },
+            view_mode,
+            page: 0,
+            page_size: 100,
+            scratchpad_open: false,
+            filter_text: String::new(),
+            query_text: String::new(),
+            param_values: HashMap::new(),
+            active_sub_tab: ResultSubTab::Result(0),
+            results: Arc::new(Vec::new()),
+            explain_plan: None,
+            object_schema: None,
+            history: Vec::new(),
+            last_error: None,
+            is_loading: true,
+        }
+    }
+
+    #[must_use]
+    pub fn new_query(
+        profile_name: String,
+        database: Option<String>,
+        driver: DriverKind,
+        title: String,
+        initial: String,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            title,
+            profile_name,
+            database,
+            driver,
+            kind: TabKind::Query,
+            view_mode: ViewMode::Table,
+            page: 0,
+            page_size: 100,
+            scratchpad_open: false,
+            filter_text: String::new(),
+            query_text: initial,
+            param_values: HashMap::new(),
+            active_sub_tab: ResultSubTab::Result(0),
+            results: Arc::new(Vec::new()),
+            explain_plan: None,
+            object_schema: None,
+            history: Vec::new(),
+            last_error: None,
+            is_loading: false,
+        }
+    }
+
+    #[must_use]
+    pub fn new_draft(driver: DriverKind, database: Option<String>, draft: &QueryDraft) -> Self {
+        let mut param_values = HashMap::new();
+        for (k, v) in &draft.params {
+            param_values.insert(k.clone(), v.clone());
+        }
+        Self {
+            id: Uuid::new_v4(),
+            title: format!("✦ {}", draft.title),
+            profile_name: draft.connection.clone(),
+            database,
+            driver,
+            kind: TabKind::Draft {
+                draft_id: draft.id.clone(),
+                rationale: draft.rationale.clone(),
+            },
+            view_mode: ViewMode::Table,
+            page: 0,
+            page_size: 100,
+            scratchpad_open: false,
+            filter_text: String::new(),
+            query_text: draft.query.clone(),
+            param_values,
+            active_sub_tab: ResultSubTab::Result(0),
+            results: Arc::new(Vec::new()),
+            explain_plan: None,
+            object_schema: None,
+            history: Vec::new(),
+            last_error: None,
+            is_loading: false,
+        }
+    }
+}
+
+/// Generates a clean MCP client configuration snippet for Claude / Cursor / Antigravity.
+#[must_use]
+pub fn build_mcp_config_snippet(profile_names: &[String]) -> String {
+    let args = if profile_names.is_empty() {
+        vec!["mcp".to_string()]
+    } else {
+        vec![
+            "mcp".to_string(),
+            "--connections".to_string(),
+            profile_names.join(","),
+        ]
+    };
+    let payload = serde_json::json!({
+        "mcpServers": {
+            "qdx": {
+                "command": "qdx",
+                "args": args
+            }
+        }
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_default()
+}
+
+/// Quick query templates exposed in the Query Panel toolbar.
+#[must_use]
+pub fn query_templates(driver: DriverKind) -> Vec<(&'static str, &'static str)> {
+    match driver {
+        DriverKind::Postgres => vec![
+            (
+                "Multi-table JOIN",
+                "SELECT u.id, u.email, o.id AS order_id, o.total_cents\nFROM public.users u\nJOIN public.orders o ON o.user_id = u.id\nWHERE u.active = :active\nORDER BY o.created_at DESC\nLIMIT 50;",
+            ),
+            (
+                "CTE aggregation",
+                "WITH recent_orders AS (\n  SELECT user_id, COUNT(*) AS order_count, SUM(total_cents) AS revenue\n  FROM public.orders\n  WHERE created_at >= now() - interval '30 days'\n  GROUP BY user_id\n)\nSELECT u.email, r.order_count, r.revenue\nFROM public.users u\nJOIN recent_orders r ON r.user_id = u.id\nORDER BY r.revenue DESC;",
+            ),
+            (
+                "Multi-statement inspection",
+                "SELECT COUNT(*) AS total_users FROM public.users;\nSELECT status, COUNT(*) AS count FROM public.orders GROUP BY status;",
+            ),
+        ],
+        DriverKind::Mongo => vec![
+            (
+                "Find with filter & sort",
+                "{\n  \"find\": \"orders\",\n  \"filter\": { \"status\": :status },\n  \"sort\": { \"created_at\": -1 },\n  \"limit\": 50\n}",
+            ),
+            (
+                "$lookup aggregation pipeline",
+                "{\n  \"aggregate\": \"orders\",\n  \"pipeline\": [\n    { \"$match\": { \"status\": \"paid\" } },\n    { \"$lookup\": {\n      \"from\": \"users\",\n      \"localField\": \"user_id\",\n      \"foreignField\": \"_id\",\n      \"as\": \"customer\"\n    } },\n    { \"$limit\": 50 }\n  ]\n}",
+            ),
+        ],
+    }
+}

@@ -1,0 +1,690 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use url::Url;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::{QdxError, Result};
+
+/// Service identifier used in the OS keychain for all `qdx` credentials.
+pub const KEYCHAIN_SERVICE: &str = "com.qdx.credentials";
+/// Single OS keychain account storing the hex-encoded 256-bit vault master key.
+pub const VAULT_MASTER_KEY_ACCOUNT: &str = "vault-master-key-v1";
+
+const VAULT_MAGIC: &[u8; 4] = b"QDXV";
+const VAULT_VERSION: u8 = 1;
+const VAULT_AAD: [u8; 5] = *b"QDXV\x01";
+
+/// Sensitive string wrapper whose memory is zeroized on drop and whose `Debug`
+/// representation never leaks plaintext secrets.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Creates a new `SecretString`.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Exposes the underlying secret string slice at the boundary where it is needed.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` when the secret is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Sanitized connection URI safe for display in logs, CLI stderr, UI status bars, and errors.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RedactedUri(String);
+
+impl RedactedUri {
+    #[must_use]
+    pub fn from_raw(raw: &str) -> Self {
+        Self(sanitize_uri(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for RedactedUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Writes a private local config/state file atomically, ensuring directory `0o700` and file `0o600` on Unix.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| QdxError::Config(format!("invalid config path '{}'", path.display())))?;
+    fs::create_dir_all(parent)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("qdx"),
+        Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, bytes)?;
+    }
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Local credential storage interface.
+///
+/// Production code uses [`OsKeychainStore`] backed by the platform keyring;
+/// tests inject [`MemorySecretStore`].
+pub trait SecretStore: Send + Sync {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()>;
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>>;
+    fn delete_secret(&self, key: &str) -> Result<()>;
+}
+
+/// OS keychain-backed credential store using `keyring`.
+#[derive(Debug, Default)]
+pub struct OsKeychainStore;
+
+impl OsKeychainStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SecretStore for OsKeychainStore {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key)
+            .map_err(|err| QdxError::Keychain(err.to_string()))?;
+        entry
+            .set_password(value.expose())
+            .map_err(|err| QdxError::Keychain(err.to_string()))
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key)
+            .map_err(|err| QdxError::Keychain(err.to_string()))?;
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(SecretString::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(QdxError::Keychain(err.to_string())),
+        }
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, key)
+            .map_err(|err| QdxError::Keychain(err.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(QdxError::Keychain(err.to_string())),
+        }
+    }
+}
+
+/// Encrypted local vault (`vault.enc`, AES-256-GCM) unlocked by a single OS keychain master key.
+///
+/// Storing all profile URIs and MCP tokens in one authenticated encrypted file means the OS
+/// keychain only needs a single item (`vault-master-key-v1`), avoiding per-connection keychain
+/// prompts. Any legacy per-profile entries found in the backing keychain are migrated
+/// transparently into the vault on first read.
+pub struct VaultSecretStore {
+    vault_path: PathBuf,
+    keychain: Arc<dyn SecretStore>,
+    cached_key: RwLock<Option<Zeroizing<[u8; 32]>>>,
+    io_lock: Mutex<()>,
+}
+
+impl VaultSecretStore {
+    /// Creates an encrypted local vault at `vault_path` protected by a single master key in `keychain`.
+    #[must_use]
+    pub fn new(vault_path: PathBuf, keychain: Arc<dyn SecretStore>) -> Self {
+        Self {
+            vault_path,
+            keychain,
+            cached_key: RwLock::new(None),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+
+    fn get_or_init_master_key(
+        &self,
+        create_if_missing: bool,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        if let Some(cached) = self
+            .cached_key
+            .read()
+            .map_err(|_| QdxError::Keychain("vault key cache lock poisoned".into()))?
+            .as_ref()
+        {
+            return Ok(Some(cached.clone()));
+        }
+
+        if let Some(existing) = self.keychain.get_secret(VAULT_MASTER_KEY_ACCOUNT)? {
+            let decoded =
+                Zeroizing::new(hex::decode(existing.expose().trim()).map_err(|err| {
+                    QdxError::Keychain(format!("corrupt vault master key: {err}"))
+                })?);
+            let arr: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
+                QdxError::Keychain("corrupt vault master key length (expected 32 bytes)".into())
+            })?;
+            let wrapped = Zeroizing::new(arr);
+            let mut guard = self
+                .cached_key
+                .write()
+                .map_err(|_| QdxError::Keychain("vault key cache lock poisoned".into()))?;
+            *guard = Some(wrapped.clone());
+            return Ok(Some(wrapped));
+        }
+
+        if !create_if_missing {
+            return Ok(None);
+        }
+
+        let mut raw = Zeroizing::new([0u8; 32]);
+        SystemRandom::new()
+            .fill(&mut *raw)
+            .map_err(|_| QdxError::Keychain("failed generating vault master key".into()))?;
+        let encoded = SecretString::new(hex::encode(*raw));
+        self.keychain
+            .set_secret(VAULT_MASTER_KEY_ACCOUNT, &encoded)?;
+
+        let mut guard = self
+            .cached_key
+            .write()
+            .map_err(|_| QdxError::Keychain("vault key cache lock poisoned".into()))?;
+        *guard = Some(raw.clone());
+        Ok(Some(raw))
+    }
+
+    fn load_entries(&self, key: &[u8; 32]) -> Result<BTreeMap<String, String>> {
+        if !self.vault_path.exists() {
+            return Ok(BTreeMap::new());
+        }
+        let blob = fs::read(&self.vault_path)?;
+        decrypt_vault(&blob, key)
+    }
+
+    fn save_entries(&self, key: &[u8; 32], entries: &BTreeMap<String, String>) -> Result<()> {
+        let blob = encrypt_vault(entries, key)?;
+        write_private_file(&self.vault_path, &blob)
+    }
+}
+
+impl SecretStore for VaultSecretStore {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| QdxError::Keychain("vault I/O lock poisoned".into()))?;
+        let master = self
+            .get_or_init_master_key(true)?
+            .ok_or_else(|| QdxError::Keychain("failed initializing vault master key".into()))?;
+        let mut entries = self.load_entries(&master)?;
+        entries.insert(key.to_string(), value.expose().to_string());
+        self.save_entries(&master, &entries)
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| QdxError::Keychain("vault I/O lock poisoned".into()))?;
+
+        if self.vault_path.exists() {
+            let master = self.get_or_init_master_key(false)?.ok_or_else(|| {
+                QdxError::Keychain(format!(
+                    "encrypted vault '{}' exists, but master key '{}' was not found in OS keychain",
+                    self.vault_path.display(),
+                    VAULT_MASTER_KEY_ACCOUNT
+                ))
+            })?;
+            let entries = self.load_entries(&master)?;
+            if let Some(val) = entries.get(key) {
+                return Ok(Some(SecretString::new(val.clone())));
+            }
+        }
+
+        // Migrate legacy per-profile OS keychain items transparently into the encrypted vault.
+        if key != VAULT_MASTER_KEY_ACCOUNT
+            && let Some(legacy_secret) = self.keychain.get_secret(key)?
+        {
+            let master = self
+                .get_or_init_master_key(true)?
+                .ok_or_else(|| QdxError::Keychain("failed initializing vault master key".into()))?;
+            let mut entries = self.load_entries(&master)?;
+            entries.insert(key.to_string(), legacy_secret.expose().to_string());
+            self.save_entries(&master, &entries)?;
+            let _ = self.keychain.delete_secret(key);
+            return Ok(Some(legacy_secret));
+        }
+
+        Ok(None)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| QdxError::Keychain("vault I/O lock poisoned".into()))?;
+
+        if self.vault_path.exists()
+            && let Some(master) = self.get_or_init_master_key(false)?
+        {
+            let mut entries = self.load_entries(&master)?;
+            if entries.remove(key).is_some() {
+                self.save_entries(&master, &entries)?;
+            }
+        }
+
+        if key != VAULT_MASTER_KEY_ACCOUNT {
+            let _ = self.keychain.delete_secret(key);
+        }
+        Ok(())
+    }
+}
+
+fn encrypt_vault(entries: &BTreeMap<String, String>, key: &[u8; 32]) -> Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| QdxError::Keychain("failed generating vault nonce".into()))?;
+
+    let mut payload = Zeroizing::new(
+        serde_json::to_vec(entries)
+            .map_err(|err| QdxError::Config(format!("failed serializing vault: {err}")))?,
+    );
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| QdxError::Keychain("invalid AES-256-GCM key".into()))?;
+    let sealing_key = LessSafeKey::new(unbound);
+    sealing_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(VAULT_AAD),
+            &mut *payload,
+        )
+        .map_err(|_| QdxError::Keychain("failed encrypting vault".into()))?;
+
+    let mut out = Vec::with_capacity(4 + 1 + NONCE_LEN + payload.len());
+    out.extend_from_slice(VAULT_MAGIC);
+    out.push(VAULT_VERSION);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn decrypt_vault(blob: &[u8], key: &[u8; 32]) -> Result<BTreeMap<String, String>> {
+    let header_len = 4 + 1 + NONCE_LEN;
+    if blob.len() < header_len + AES_256_GCM.tag_len() {
+        return Err(QdxError::Keychain("corrupt or truncated vault file".into()));
+    }
+    if &blob[..4] != VAULT_MAGIC {
+        return Err(QdxError::Keychain("invalid vault magic header".into()));
+    }
+    if blob[4] != VAULT_VERSION {
+        return Err(QdxError::Keychain(format!(
+            "unsupported vault version {}",
+            blob[4]
+        )));
+    }
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&blob[5..header_len]);
+
+    let mut buf = Zeroizing::new(blob[header_len..].to_vec());
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| QdxError::Keychain("invalid AES-256-GCM key".into()))?;
+    let opening_key = LessSafeKey::new(unbound);
+    let plain = opening_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(VAULT_AAD),
+            &mut buf,
+        )
+        .map_err(|_| {
+            QdxError::Keychain(
+                "failed decrypting vault (master key mismatch or corrupted ciphertext)".into(),
+            )
+        })?;
+    let entries: BTreeMap<String, String> = serde_json::from_slice(plain)
+        .map_err(|err| QdxError::Config(format!("corrupt vault payload: {err}")))?;
+    Ok(entries)
+}
+
+/// In-memory secret store for isolated unit and integration tests.
+#[derive(Debug, Default)]
+pub struct MemorySecretStore {
+    entries: RwLock<HashMap<String, SecretString>>,
+}
+
+impl MemorySecretStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| QdxError::Keychain("in-memory secret lock poisoned".into()))?;
+        guard.insert(key.to_string(), value.clone());
+        Ok(())
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| QdxError::Keychain("in-memory secret lock poisoned".into()))?;
+        Ok(guard.get(key).cloned())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| QdxError::Keychain("in-memory secret lock poisoned".into()))?;
+        guard.remove(key);
+        Ok(())
+    }
+}
+
+/// Strips passwords and sensitive query parameters from a database URI so it is
+/// safe to display in UI, CLI output, logs, or error messages.
+#[must_use]
+pub fn sanitize_uri(raw: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw) else {
+        return "[INVALID_OR_REDACTED_URI]".to_string();
+    };
+
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("***"));
+    }
+
+    let sensitive_keys = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "authtoken",
+        "sslpassword",
+        "apikey",
+        "api_key",
+        "key",
+    ];
+    let filtered_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            if sensitive_keys.iter().any(|s| lower == *s) {
+                (k.into_owned(), "***".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+
+    if !filtered_pairs.is_empty() {
+        parsed
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(filtered_pairs);
+    }
+
+    parsed.to_string()
+}
+
+/// Replaces any known secret substrings inside driver error messages with `[REDACTED]`.
+#[must_use]
+pub fn redact_secrets(message: &str, secrets: &[&str]) -> String {
+    let mut out = message.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[REDACTED]");
+            let sanitized = sanitize_uri(secret);
+            if sanitized != "[INVALID_OR_REDACTED_URI]" && sanitized != *secret {
+                out = out.replace(&sanitized, "[REDACTED_URI]");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct CountingSecretStore {
+        inner: MemorySecretStore,
+        get_calls: AtomicUsize,
+    }
+
+    impl CountingSecretStore {
+        fn new() -> Self {
+            Self {
+                inner: MemorySecretStore::new(),
+                get_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecretStore for CountingSecretStore {
+        fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+            self.inner.set_secret(key, value)
+        }
+
+        fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_secret(key)
+        }
+
+        fn delete_secret(&self, key: &str) -> Result<()> {
+            self.inner.delete_secret(key)
+        }
+    }
+
+    #[test]
+    fn vault_encrypts_secrets_with_single_master_key_and_caches_key_reads() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keychain = Arc::new(CountingSecretStore::new());
+        let vault = VaultSecretStore::new(vault_path.clone(), keychain.clone());
+
+        vault
+            .set_secret("prof-a", &SecretString::new("postgres://u:pw_a@host/db"))
+            .unwrap();
+        vault
+            .set_secret("prof-b", &SecretString::new("mongodb://u:pw_b@host/db"))
+            .unwrap();
+
+        // Master key fetched at most once when creating, then cached in-memory across all reads/writes.
+        assert_eq!(keychain.get_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            keychain
+                .inner
+                .get_secret(VAULT_MASTER_KEY_ACCOUNT)
+                .unwrap()
+                .is_some()
+        );
+        assert!(keychain.inner.get_secret("prof-a").unwrap().is_none());
+        assert!(keychain.inner.get_secret("prof-b").unwrap().is_none());
+
+        assert_eq!(
+            vault.get_secret("prof-a").unwrap().unwrap().expose(),
+            "postgres://u:pw_a@host/db"
+        );
+        assert_eq!(
+            vault.get_secret("prof-b").unwrap().unwrap().expose(),
+            "mongodb://u:pw_b@host/db"
+        );
+        assert_eq!(keychain.get_calls.load(Ordering::SeqCst), 1);
+
+        let disk_bytes = fs::read(&vault_path).unwrap();
+        assert!(disk_bytes.starts_with(VAULT_MAGIC));
+        let disk_lossy = String::from_utf8_lossy(&disk_bytes);
+        assert!(!disk_lossy.contains("pw_a"));
+        assert!(!disk_lossy.contains("pw_b"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Fresh VaultSecretStore instance reads master key once from keychain and decrypts everything.
+        let vault2 = VaultSecretStore::new(vault_path, keychain.clone());
+        assert_eq!(
+            vault2.get_secret("prof-a").unwrap().unwrap().expose(),
+            "postgres://u:pw_a@host/db"
+        );
+        assert_eq!(
+            vault2.get_secret("prof-b").unwrap().unwrap().expose(),
+            "mongodb://u:pw_b@host/db"
+        );
+        assert_eq!(keychain.get_calls.load(Ordering::SeqCst), 2);
+
+        vault2.delete_secret("prof-a").unwrap();
+        assert!(vault2.get_secret("prof-a").unwrap().is_none());
+        assert!(vault2.get_secret("prof-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn vault_detects_tampered_ciphertext() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keychain = Arc::new(MemorySecretStore::new());
+        let vault = VaultSecretStore::new(vault_path.clone(), keychain.clone());
+        vault
+            .set_secret("prof-a", &SecretString::new("secret-val"))
+            .unwrap();
+
+        let mut raw = fs::read(&vault_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&vault_path, &raw).unwrap();
+
+        let vault2 = VaultSecretStore::new(vault_path, keychain);
+        let err = vault2.get_secret("prof-a").unwrap_err();
+        assert!(err.to_string().contains("failed decrypting vault"));
+    }
+
+    #[test]
+    fn vault_migrates_legacy_keychain_entry_automatically() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keychain = Arc::new(MemorySecretStore::new());
+        keychain
+            .set_secret(
+                "legacy-prof",
+                &SecretString::new("postgres://u:legacy_pw@h/d"),
+            )
+            .unwrap();
+
+        let vault = VaultSecretStore::new(vault_path.clone(), keychain.clone());
+        let got = vault.get_secret("legacy-prof").unwrap().unwrap();
+        assert_eq!(got.expose(), "postgres://u:legacy_pw@h/d");
+        assert!(vault_path.exists());
+        assert!(keychain.get_secret("legacy-prof").unwrap().is_none());
+    }
+
+    #[test]
+    fn secret_string_debug_and_display_are_redacted() {
+        let secret = SecretString::new("super-secret-password");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(format!("{secret}"), "[REDACTED]");
+        assert_eq!(secret.expose(), "super-secret-password");
+    }
+
+    #[test]
+    fn redacted_uri_never_leaks_credentials() {
+        let uri = RedactedUri::from_raw("postgres://alice:s3cr3t@db.internal:5432/app?token=abc");
+        let dbg = format!("{uri:?}");
+        assert!(!dbg.contains("s3cr3t"));
+        assert!(!dbg.contains("abc"));
+        assert!(uri.as_str().contains("alice:***@db.internal:5432/app"));
+    }
+
+    #[test]
+    fn sanitize_uri_strips_password_and_sensitive_query_params() {
+        let uri = "postgres://alice:s3cr3t@db.internal:5432/app?sslmode=require&password=foo";
+        let sanitized = sanitize_uri(uri);
+        assert!(!sanitized.contains("s3cr3t"));
+        assert!(!sanitized.contains("foo"));
+        assert!(sanitized.contains("alice:***@db.internal:5432/app"));
+    }
+
+    #[test]
+    fn redact_secrets_removes_raw_secret() {
+        let msg = "failed connecting to postgres://alice:topsecret@localhost:5432/db";
+        let redacted = redact_secrets(msg, &["topsecret"]);
+        assert!(!redacted.contains("topsecret"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+}

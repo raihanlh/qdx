@@ -1,0 +1,896 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aes::Aes128;
+use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::{QdxError, Result};
+use crate::profile::{
+    AddProfileRequest, DriverKind, EnvironmentTag, ProfileStore, TlsMode, build_uri_from_fields,
+    validate_profile_name,
+};
+use crate::secret::{SecretString, sanitize_uri};
+
+/// DBeaver Community's `LOCAL_KEY_CACHE` AES-128-CBC key for `credentials-config.json`
+/// (`[-70, -69, 74, -97, 119, 74, -72, 83, -55, 108, 45, 101, 61, -2, 84, 74]`,
+/// only valid when no custom master password is configured).
+const DBEAVER_COMMUNITY_KEY: [u8; 16] = [
+    0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a,
+];
+
+struct DbeaverCredential {
+    username: Option<String>,
+    password: Option<SecretString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbeaverConnectionCandidate {
+    pub id: String,
+    pub name: String,
+    pub suggested_profile_name: String,
+    pub raw_driver: String,
+    pub catalog_id: &'static str,
+    pub driver_kind: Option<DriverKind>,
+    pub env: EnvironmentTag,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub username: Option<String>,
+    pub uri_template: Option<String>,
+    pub has_saved_password: bool,
+    pub show_all_databases: bool,
+    pub tls_mode: TlsMode,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DbeaverDiscoveryResult {
+    pub workspace_dir: PathBuf,
+    pub candidates: Vec<DbeaverConnectionCandidate>,
+    pub credentials_readable: bool,
+    pub credentials_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbeaverImportReport {
+    pub imported: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// Candidate standard locations for a local DBeaver workspace `.dbeaver` folder.
+#[must_use]
+pub fn default_dbeaver_workspace_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        // macOS standard DBeaver workspace
+        paths.push(home.join("Library/DBeaverData/workspace6/General/.dbeaver"));
+        paths.push(home.join("Library/DBeaverData/workspace6/.metadata"));
+    }
+    if let Some(data) = dirs::data_local_dir() {
+        // Linux & Windows DBeaver workspace
+        paths.push(data.join("DBeaverData/workspace6/General/.dbeaver"));
+    }
+    if let Some(data) = dirs::data_dir() {
+        paths.push(data.join("DBeaverData/workspace6/General/.dbeaver"));
+    }
+    paths
+}
+
+fn resolve_workspace_dir(path_override: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = path_override {
+        if p.is_file()
+            && let Some(parent) = p.parent()
+        {
+            return Ok(parent.to_path_buf());
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    for candidate in default_dbeaver_workspace_paths() {
+        if candidate.join("data-sources.json").exists() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(QdxError::Config(
+        "no local DBeaver workspace found; pass `--path <dir-containing-data-sources.json>`".into(),
+    ))
+}
+
+/// Scans `data-sources.json` (and probes `credentials-config.json` strictly in memory without
+/// storing or logging any secrets) and returns selectable candidates.
+pub fn discover_dbeaver_workspace(path_override: Option<&Path>) -> Result<DbeaverDiscoveryResult> {
+    let workspace_dir = resolve_workspace_dir(path_override)?;
+    let data_sources_path = workspace_dir.join("data-sources.json");
+    if !data_sources_path.exists() {
+        return Err(QdxError::Config(format!(
+            "DBeaver data-sources.json not found in '{}'",
+            workspace_dir.display()
+        )));
+    }
+
+    let raw_json = fs::read_to_string(&data_sources_path)?;
+    let root: Value = serde_json::from_str(&raw_json)
+        .map_err(|err| QdxError::Config(format!("invalid DBeaver data-sources.json: {err}")))?;
+
+    let probe = probe_credentials_metadata(&workspace_dir);
+    let creds_map = probe.creds;
+    let credentials_readable = probe.readable;
+    let credentials_note = probe.note;
+
+    let connections = root
+        .get("connections")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            QdxError::Config("DBeaver data-sources.json missing 'connections' object".into())
+        })?;
+
+    let mut candidates = Vec::new();
+    for (conn_id, entry) in connections {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(conn_id.as_str())
+            .to_string();
+        let raw_driver = entry
+            .get("driver")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("provider").and_then(Value::as_str))
+            .unwrap_or("unknown")
+            .to_string();
+        let provider = entry.get("provider").and_then(Value::as_str).unwrap_or("");
+        let (catalog_id, driver_kind) = map_dbeaver_driver(provider, &raw_driver);
+
+        let cfg = entry.get("configuration").unwrap_or(&Value::Null);
+        let conn_type = cfg
+            .get("type")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+
+        let url_str = cfg.get("url").and_then(Value::as_str);
+
+        let mut host = cfg
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut port = cfg.get("port").and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u16>().ok()))
+        });
+        let mut database = cfg
+            .get("database")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if host.is_empty()
+            && let Some(u) = url_str
+            && let Some((h, p, db)) = parse_host_port_db_from_dbeaver_url(u)
+        {
+            host = h;
+            if port.is_none() {
+                port = p;
+            }
+            if database.is_none() {
+                database = db;
+            }
+        }
+        if host.is_empty() {
+            host = "localhost".to_string();
+        }
+        let env = detect_environment(conn_type, &name, &host);
+
+        let cred_meta = creds_map.get(conn_id.as_str());
+        let username = cfg
+            .get("user")
+            .and_then(Value::as_str)
+            .or_else(|| cfg.get("username").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| cred_meta.and_then(|(u, _)| u.clone()));
+
+        let has_saved_password = cred_meta.is_some_and(|(_, has_pw)| *has_pw);
+        let show_all_databases = cfg
+            .get("provider-properties")
+            .and_then(|p| p.get("@dbeaver-show-non-default-db@"))
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+            })
+            .unwrap_or(false);
+        let suggested_profile_name = slugify_profile_name(&name, conn_id);
+        let tls_mode = detect_dbeaver_tls_mode(cfg);
+
+        let uri_template = if let Some(kind) = driver_kind {
+            if port.is_none() {
+                port = Some(kind.default_port());
+            }
+            build_uri_from_fields(
+                kind,
+                &host,
+                port,
+                database.as_deref(),
+                username.as_deref(),
+                None,
+                tls_mode,
+            )
+            .ok()
+            .map(|s| sanitize_uri(s.expose()))
+        } else {
+            None
+        };
+
+        candidates.push(DbeaverConnectionCandidate {
+            id: conn_id.clone(),
+            name,
+            suggested_profile_name,
+            raw_driver,
+            catalog_id,
+            driver_kind,
+            env,
+            host,
+            port,
+            database,
+            username,
+            uri_template,
+            has_saved_password,
+            show_all_databases,
+            tls_mode,
+            selected: driver_kind.is_some(),
+        });
+    }
+
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(DbeaverDiscoveryResult {
+        workspace_dir,
+        candidates,
+        credentials_readable,
+        credentials_note,
+    })
+}
+
+/// Imports selected candidates from a scanned DBeaver workspace into `ProfileStore`.
+/// Decrypted passwords remain strictly in zeroized memory and are written directly to the OS keychain.
+pub fn import_dbeaver_candidates(
+    store: &ProfileStore,
+    discovery: &DbeaverDiscoveryResult,
+    selected_ids: &[String],
+    import_passwords: bool,
+    replace: bool,
+) -> Result<DbeaverImportReport> {
+    let mut credentials: HashMap<String, DbeaverCredential> =
+        decrypt_dbeaver_credentials_in_memory(&discovery.workspace_dir).unwrap_or_default();
+
+    let mut report = DbeaverImportReport {
+        imported: Vec::new(),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    if import_passwords
+        && !discovery.credentials_readable
+        && let Some(note) = &discovery.credentials_note
+    {
+        report.warnings.push(note.clone());
+    }
+
+    for candidate in &discovery.candidates {
+        if !selected_ids.contains(&candidate.id) {
+            continue;
+        }
+        let Some(driver) = candidate.driver_kind else {
+            report.skipped.push((
+                candidate.name.clone(),
+                format!("driver '{}' is coming soon", candidate.raw_driver),
+            ));
+            continue;
+        };
+
+        let profile_name = if validate_profile_name(&candidate.suggested_profile_name).is_ok() {
+            candidate.suggested_profile_name.clone()
+        } else {
+            format!("dbeaver-{}", candidate.id.to_ascii_lowercase())
+        };
+
+        let mut cred = credentials.remove(&candidate.id);
+        let password = if import_passwords {
+            cred.as_mut().and_then(|c| c.password.take())
+        } else {
+            None
+        };
+        let username = candidate
+            .username
+            .as_deref()
+            .or_else(|| cred.as_ref().and_then(|c| c.username.as_deref()));
+
+        let tls_mode = candidate.tls_mode;
+
+        let secret_uri = build_uri_from_fields(
+            driver,
+            &candidate.host,
+            candidate.port,
+            candidate.database.as_deref(),
+            username,
+            password.as_ref().map(SecretString::expose),
+            tls_mode,
+        )?;
+
+        match store.add_profile(AddProfileRequest {
+            name: profile_name.clone(),
+            driver,
+            uri: secret_uri,
+            env: candidate.env,
+            readonly: None,
+            show_all_databases: candidate.show_all_databases,
+            tls_mode: Some(tls_mode),
+            replace,
+        }) {
+            Ok(_) => report.imported.push(profile_name),
+            Err(err) => report.skipped.push((profile_name, err.to_string())),
+        }
+    }
+
+    // Drop remaining decrypted credentials immediately (each SecretString zeroizes on drop)
+    credentials.clear();
+    Ok(report)
+}
+
+fn map_dbeaver_driver(provider: &str, driver: &str) -> (&'static str, Option<DriverKind>) {
+    let p = provider.to_ascii_lowercase();
+    let d = driver.to_ascii_lowercase();
+    if p.contains("postgres") || d.contains("postgres") || d.contains("redshift") {
+        ("postgres", Some(DriverKind::Postgres))
+    } else if p.contains("mongo") || d.contains("mongo") {
+        ("mongo", Some(DriverKind::Mongo))
+    } else if p.contains("sqlite") || d.contains("sqlite") {
+        ("sqlite", None)
+    } else if p.contains("mariadb") || d.contains("mariadb") {
+        ("mariadb", None)
+    } else if p.contains("mysql") || d.contains("mysql") {
+        ("mysql", None)
+    } else if p.contains("redis") || d.contains("redis") {
+        ("redis", None)
+    } else if p.contains("clickhouse") || d.contains("clickhouse") {
+        ("clickhouse", None)
+    } else if p.contains("duckdb") || d.contains("duckdb") {
+        ("duckdb", None)
+    } else {
+        ("sqlite", None)
+    }
+}
+
+fn parse_ssl_mode_str(raw: &str) -> Option<TlsMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "disable" => Some(TlsMode::Disable),
+        "prefer" | "allow" => Some(TlsMode::Prefer),
+        "require" | "verify-ca" => Some(TlsMode::Require),
+        "verify-full" | "verify_full" => Some(TlsMode::VerifyFull),
+        _ => None,
+    }
+}
+
+fn detect_dbeaver_tls_mode(cfg: &Value) -> TlsMode {
+    if let Some(handlers) = cfg.get("handlers").and_then(Value::as_object) {
+        for key in [
+            "ssl",
+            "postgre_ssl",
+            "postgres_ssl",
+            "mysql_ssl",
+            "mongo_ssl",
+        ] {
+            if let Some(handler) = handlers.get(key)
+                && handler.get("enabled").and_then(Value::as_bool) == Some(true)
+            {
+                if let Some(props) = handler.get("properties").and_then(Value::as_object) {
+                    for prop_key in ["sslmode", "ssl.mode", "sslMode"] {
+                        if let Some(mode) = props
+                            .get(prop_key)
+                            .and_then(Value::as_str)
+                            .and_then(parse_ssl_mode_str)
+                        {
+                            return mode;
+                        }
+                    }
+                }
+                return TlsMode::Require;
+            }
+        }
+    }
+
+    if let Some(props) = cfg.get("properties").and_then(Value::as_object) {
+        for prop_key in ["sslmode", "ssl.mode", "sslMode"] {
+            if let Some(mode) = props
+                .get(prop_key)
+                .and_then(Value::as_str)
+                .and_then(parse_ssl_mode_str)
+            {
+                return mode;
+            }
+        }
+        if let Some(ssl) = props.get("ssl") {
+            if ssl.as_bool() == Some(true)
+                || ssl.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+            {
+                return TlsMode::Require;
+            }
+            if ssl.as_bool() == Some(false)
+                || ssl
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("false"))
+            {
+                return TlsMode::Disable;
+            }
+        }
+    }
+
+    TlsMode::Prefer
+}
+
+fn detect_environment(conn_type: &str, name: &str, host: &str) -> EnvironmentTag {
+    let t = conn_type.to_ascii_lowercase();
+    let n = name.to_ascii_lowercase();
+    let h = host.trim().to_ascii_lowercase();
+    if t == "prod" || t == "production" || n.contains("prod") {
+        EnvironmentTag::Prod
+    } else if t == "test"
+        || t == "staging"
+        || t == "stg"
+        || n == "stg"
+        || n.contains("-stg")
+        || n.contains("_stg")
+        || n.starts_with("stg-")
+        || n.starts_with("stg_")
+        || n.contains("stag")
+        || n.contains("uat")
+    {
+        EnvironmentTag::Staging
+    } else if n == "dev"
+        || n.contains("-dev")
+        || n.contains("_dev")
+        || n.starts_with("dev-")
+        || n.starts_with("dev_")
+        || n.contains("develop")
+        || ((t == "dev" || t == "development")
+            && !matches!(h.as_str(), "" | "localhost" | "127.0.0.1" | "::1")
+            && !n.contains("local")
+            && !n.contains("docker"))
+    {
+        EnvironmentTag::Development
+    } else {
+        EnvironmentTag::Local
+    }
+}
+
+fn slugify_profile_name(name: &str, fallback_id: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if !trimmed.is_empty() && validate_profile_name(&trimmed).is_ok() {
+        return trimmed;
+    }
+    let fb: String = fallback_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .take(32)
+        .collect();
+    if validate_profile_name(&fb).is_ok() {
+        fb
+    } else {
+        "dbeaver-conn".to_string()
+    }
+}
+
+fn parse_host_port_db_from_dbeaver_url(raw: &str) -> Option<(String, Option<u16>, Option<String>)> {
+    let normalized = raw.strip_prefix("jdbc:").unwrap_or(raw);
+    let parsed = url::Url::parse(normalized).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port();
+    let db = parsed
+        .path()
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some((host, port, db))
+}
+
+struct CredentialProbe {
+    creds: HashMap<String, (Option<String>, bool)>,
+    readable: bool,
+    note: Option<String>,
+}
+
+fn probe_credentials_metadata(workspace_dir: &Path) -> CredentialProbe {
+    let cred_path = workspace_dir.join("credentials-config.json");
+    if !cred_path.exists() {
+        return CredentialProbe {
+            creds: HashMap::new(),
+            readable: false,
+            note: Some("No credentials-config.json found; importing metadata only.".into()),
+        };
+    }
+    match decrypt_dbeaver_credentials_in_memory(workspace_dir) {
+        Ok(map) => {
+            // Immediately drop SecretString passwords, keeping only non-secret username & presence flag.
+            let creds = map
+                .into_iter()
+                .map(|(k, v)| (k, (v.username, v.password.is_some())))
+                .collect();
+            CredentialProbe {
+                creds,
+                readable: true,
+                note: None,
+            }
+        }
+        Err(err) => CredentialProbe {
+            creds: HashMap::new(),
+            readable: false,
+            note: Some(format!(
+                "Saved passwords could not be auto-decrypted ({err}); metadata will still be imported cleanly."
+            )),
+        },
+    }
+}
+
+fn decrypt_dbeaver_credentials_in_memory(
+    workspace_dir: &Path,
+) -> Result<HashMap<String, DbeaverCredential>> {
+    let cred_path = workspace_dir.join("credentials-config.json");
+    if !cred_path.exists() {
+        return Ok(HashMap::new());
+    }
+
+    let mut raw_bytes = Zeroizing::new(fs::read(&cred_path)?);
+    if raw_bytes.len() <= 16 {
+        // Might be plain JSON or truncated
+        if let Ok(text) = std::str::from_utf8(&raw_bytes)
+            && let Ok(val) = serde_json::from_str::<Value>(text)
+        {
+            return extract_credentials_from_json(&val);
+        }
+        return Err(QdxError::Config(
+            "DBeaver credentials file too short or locked with a master password".into(),
+        ));
+    }
+
+    // Check if unencrypted JSON directly
+    if raw_bytes.first() == Some(&b'{')
+        && let Ok(text) = std::str::from_utf8(&raw_bytes)
+        && let Ok(val) = serde_json::from_str::<Value>(text)
+    {
+        return extract_credentials_from_json(&val);
+    }
+
+    let (iv, ct) = raw_bytes.split_at(16);
+    if ct.is_empty() || ct.len() % 16 != 0 {
+        return Err(QdxError::Config(
+            "DBeaver credentials format unsupported (Enterprise or master-password protected)"
+                .into(),
+        ));
+    }
+
+    type Aes128CbcDec = cbc::Decryptor<Aes128>;
+    let mut buf = Zeroizing::new(ct.to_vec());
+    let decryptor = Aes128CbcDec::new_from_slices(&DBEAVER_COMMUNITY_KEY, iv)
+        .map_err(|err| QdxError::Config(format!("AES key/IV init error: {err}")))?;
+    let decrypted = decryptor
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| QdxError::Config("master password or Enterprise encryption in use".into()))?;
+
+    let json_text = std::str::from_utf8(decrypted)
+        .map_err(|_| QdxError::Config("master password or non-UTF8 credentials payload".into()))?;
+    let mut parsed: Value = serde_json::from_str(json_text).map_err(|_| {
+        QdxError::Config("master password required or unrecognized credentials JSON".into())
+    })?;
+    raw_bytes.zeroize();
+
+    let out = extract_credentials_from_json(&parsed)?;
+    scrub_json_strings(&mut parsed);
+    Ok(out)
+}
+
+fn extract_credentials_from_json(val: &Value) -> Result<HashMap<String, DbeaverCredential>> {
+    let mut result = HashMap::new();
+    let Some(root) = val.as_object() else {
+        return Ok(result);
+    };
+    for (conn_id, entry) in root {
+        let conn_sec = entry.get("#connection");
+        let username = conn_sec
+            .and_then(|c| c.get("user").or_else(|| c.get("username")))
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("user").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let password = conn_sec
+            .and_then(|c| c.get("password"))
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("password").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        if username.is_some() || password.is_some() {
+            result.insert(conn_id.clone(), DbeaverCredential { username, password });
+        }
+    }
+    Ok(result)
+}
+
+fn scrub_json_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => s.zeroize(),
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                scrub_json_strings(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::MemorySecretStore;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn discovers_and_imports_dbeaver_workspace_with_community_credentials() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+
+        let data_sources = serde_json::json!({
+            "connections": {
+                "pg-1": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "app-stg",
+                    "configuration": {
+                        "type": "dev",
+                        "host": "localhost",
+                        "port": "5432",
+                        "database": "app",
+                        "provider-properties": {
+                            "@dbeaver-show-non-default-db@": "true",
+                            "@dbeaver-show-template-db@": "false"
+                        }
+                    }
+                },
+                "sqlite-1": {
+                    "provider": "sqlite",
+                    "driver": "sqlite-jdbc",
+                    "name": "Local SQLite",
+                    "configuration": { "database": "local.db" }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        // Encrypt credentials-config.json using DBeaver Community AES-128-CBC format
+        let creds_json = serde_json::json!({
+            "pg-1": {
+                "#connection": {
+                    "user": "postgres",
+                    "password": "db_secret_pw"
+                }
+            }
+        });
+        let pt = serde_json::to_vec(&creds_json).unwrap();
+        let iv: [u8; 16] = [1; 16];
+        let mut buf = vec![0u8; pt.len() + 16];
+        buf[..pt.len()].copy_from_slice(&pt);
+        type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+        let ct = Aes128CbcEnc::new_from_slices(&DBEAVER_COMMUNITY_KEY, &iv)
+            .unwrap()
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, pt.len())
+            .unwrap();
+        let mut file_bytes = Vec::from(iv);
+        file_bytes.extend_from_slice(ct);
+        fs::write(ws.join("credentials-config.json"), &file_bytes).unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        assert!(discovery.credentials_readable);
+        assert_eq!(discovery.candidates.len(), 2);
+
+        let pg = discovery
+            .candidates
+            .iter()
+            .find(|c| c.id == "pg-1")
+            .unwrap();
+        assert_eq!(pg.driver_kind, Some(DriverKind::Postgres));
+        assert_eq!(pg.env, EnvironmentTag::Staging);
+        assert_eq!(pg.username.as_deref(), Some("postgres"));
+        assert!(pg.has_saved_password);
+        assert!(pg.show_all_databases);
+
+        let sq = discovery
+            .candidates
+            .iter()
+            .find(|c| c.id == "sqlite-1")
+            .unwrap();
+        assert_eq!(sq.driver_kind, None);
+        assert_eq!(sq.catalog_id, "sqlite");
+
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store =
+            ProfileStore::with_path_and_secrets(dir.path().join("connections.toml"), secrets);
+
+        let report = import_dbeaver_candidates(
+            &store,
+            &discovery,
+            &["pg-1".into(), "sqlite-1".into()],
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.imported, vec!["app-stg"]);
+        assert_eq!(report.skipped.len(), 1);
+
+        let resolved = store.resolve_secret("app-stg").unwrap();
+        assert!(resolved.expose().contains("postgres:db_secret_pw@"));
+
+        let on_disk = fs::read_to_string(store.manifest_path()).unwrap();
+        assert!(!on_disk.contains("db_secret_pw"));
+        assert!(on_disk.contains("username = \"postgres\""));
+        assert!(store.get_profile("app-stg").unwrap().show_all_databases);
+    }
+
+    #[test]
+    fn falls_back_gracefully_when_master_password_blocks_decryption() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+
+        let data_sources = serde_json::json!({
+            "connections": {
+                "mongo-1": {
+                    "provider": "mongodb",
+                    "driver": "mongo-jdbc",
+                    "name": "Prod Analytics Mongo",
+                    "type": "prod",
+                    "configuration": {
+                        "host": "mongo.example.com",
+                        "port": "27017",
+                        "database": "events",
+                        "user": "ro"
+                    }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+        // Write bogus ciphertext simulating a master password
+        fs::write(ws.join("credentials-config.json"), [9u8; 48]).unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        assert!(!discovery.credentials_readable);
+        assert!(discovery.credentials_note.is_some());
+        assert_eq!(discovery.candidates[0].env, EnvironmentTag::Prod);
+        assert_eq!(discovery.candidates[0].tls_mode, TlsMode::Prefer);
+    }
+
+    #[test]
+    fn respects_dbeaver_ssl_handler_and_properties() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+
+        let data_sources = serde_json::json!({
+            "connections": {
+                "prod-default": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-default",
+                    "configuration": { "type": "prod", "host": "db.internal", "database": "app" }
+                },
+                "prod-ssl-verify": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-ssl-verify",
+                    "configuration": {
+                        "type": "prod",
+                        "host": "db.internal",
+                        "database": "app",
+                        "handlers": {
+                            "postgre_ssl": {
+                                "enabled": true,
+                                "properties": { "ssl.mode": "verify-full" }
+                            }
+                        }
+                    }
+                },
+                "prod-ssl-enabled": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-ssl-enabled",
+                    "configuration": {
+                        "type": "prod",
+                        "host": "db.internal",
+                        "database": "app",
+                        "handlers": { "ssl": { "enabled": true } }
+                    }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        let find = |name: &str| {
+            discovery
+                .candidates
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .tls_mode
+        };
+        assert_eq!(find("prod-default"), TlsMode::Prefer);
+        assert_eq!(find("prod-ssl-verify"), TlsMode::VerifyFull);
+        assert_eq!(find("prod-ssl-enabled"), TlsMode::Require);
+    }
+
+    #[test]
+    fn detects_local_development_staging_and_production_environments() {
+        assert_eq!(
+            detect_environment("dev", "docker-postgres", "127.0.0.1"),
+            EnvironmentTag::Local
+        );
+        assert_eq!(
+            detect_environment("dev", "acme-app-dev", "dev.internal"),
+            EnvironmentTag::Development
+        );
+        assert_eq!(
+            detect_environment("development", "shared-db", "10.0.1.5"),
+            EnvironmentTag::Development
+        );
+        assert_eq!(
+            detect_environment("stg", "core_staging", "stg.internal"),
+            EnvironmentTag::Staging
+        );
+        assert_eq!(
+            detect_environment("prod", "acme-app-prod", "prod.internal"),
+            EnvironmentTag::Prod
+        );
+    }
+}
