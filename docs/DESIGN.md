@@ -1,6 +1,6 @@
-# Rowkit — Architecture & Design
+# qdx — Architecture & Design
 
-Rowkit is a fast, lightweight, universal database connector built in **Rust** and **GPUI**, exposing one core engine across three first-class surfaces: a native **Desktop Workbench**, a **CLI**, and an **MCP Server**.
+`qdx` is a fast, lightweight, universal database connector built in **Rust** and **GPUI**, exposing one core engine across three first-class surfaces: a native **Desktop Workbench**, a **CLI**, and an **MCP Server**.
 
 Initial drivers target **PostgreSQL** and **MongoDB**, with an extensible trait boundary for adding SQLite, MySQL, Redis, or ClickHouse later.
 
@@ -20,13 +20,13 @@ Initial drivers target **PostgreSQL** and **MongoDB**, with an extensible trait 
 
 ```mermaid
 flowchart TB
-    Bin["rowkit (single binary entrypoint)"]
-    UI["rowkit-ui (GPUI + gpui-component)"]
-    CLI["rowkit-cli (clap v4)"]
-    MCP["rowkit-mcp (rmcp stdio / HTTP)"]
-    Core["rowkit-core (DatabaseDriver, SchemaTree, QueryResult, Keychain, Policy)"]
-    PG["rowkit-pg (tokio-postgres + rustls)"]
-    Mongo["rowkit-mongo (mongodb + bson)"]
+    Bin["qdx (single binary entrypoint)"]
+    UI["qdx-ui (GPUI + gpui-component)"]
+    CLI["qdx-cli (clap v4)"]
+    MCP["qdx-mcp (rmcp stdio / HTTP)"]
+    Core["qdx-core (DatabaseDriver, SchemaTree, QueryResult, Keychain, Policy)"]
+    PG["qdx-pg (tokio-postgres + rustls)"]
+    Mongo["qdx-mongo (mongodb + bson)"]
 
     Bin --> UI
     Bin --> CLI
@@ -42,13 +42,13 @@ flowchart TB
 
 | Crate | Purpose | Key Dependencies |
 | --- | --- | --- |
-| `crates/rowkit-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, and read-only safety policy. | `tokio`, `serde`, `toml`, `keyring`, `thiserror` |
-| `crates/rowkit-pg` | PostgreSQL driver: connection pooling, TLS, `pg_catalog` / `information_schema` introspection, typed column decoding, `EXPLAIN (ANALYZE, FORMAT JSON)`, and `SET TRANSACTION READ ONLY` enforcement. | `tokio-postgres`, `deadpool-postgres`, `rustls` |
-| `crates/rowkit-mongo` | MongoDB driver: SRV/TLS URI connections, database/collection/index introspection, `find` and `aggregate` execution, schema sampling for tabular view + native BSON/JSON document view, and read-only operation allowlisting. | `mongodb`, `bson`, `futures` |
-| `crates/rowkit-ui` | Native desktop UI built with GPUI and `gpui-component`. Uses a clean Tokio async runtime bridge so network/DB I/O stays off GPUI's foreground render thread. | `gpui`, `gpui-component` |
-| `crates/rowkit-cli` | Scriptable CLI (`connections`, `schema`, `query`, `export`) with `--format table\|json\|jsonl\|csv`, stdin query piping, and predictable exit codes. | `clap` (v4), `comfy-table`, `csv` |
-| `crates/rowkit-mcp` | Official Rust MCP SDK server over `stdio` (and optional Streamable HTTP). **Read-only by default** (`--allow-write` explicit opt-in), with bounded row caps and query timeouts. | `rmcp`, `rmcp-macros`, `schemars` |
-| `crates/rowkit` | Root binary router: `rowkit` launches GPUI; `rowkit <subcommand>` runs CLI; `rowkit mcp` starts the MCP server. | — |
+| `crates/qdx-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, and read-only safety policy. | `tokio`, `serde`, `toml`, `keyring`, `thiserror` |
+| `crates/qdx-pg` | PostgreSQL driver: connection pooling, TLS, `pg_catalog` / `information_schema` introspection, typed column decoding, `EXPLAIN (ANALYZE, FORMAT JSON)`, and `SET TRANSACTION READ ONLY` enforcement. | `tokio-postgres`, `deadpool-postgres`, `rustls` |
+| `crates/qdx-mongo` | MongoDB driver: SRV/TLS URI connections, database/collection/index introspection, `find` and `aggregate` execution, schema sampling for tabular view + native BSON/JSON document view, and read-only operation allowlisting. | `mongodb`, `bson`, `futures` |
+| `crates/qdx-ui` | Native desktop UI built with GPUI and `gpui-component`. Uses a clean Tokio async runtime bridge so network/DB I/O stays off GPUI's foreground render thread. | `gpui`, `gpui-component` |
+| `crates/qdx-cli` | Scriptable CLI (`connections`, `schema`, `query`, `export`) with `--format table\|json\|jsonl\|csv`, stdin query piping, and predictable exit codes. | `clap` (v4), `comfy-table`, `csv` |
+| `crates/qdx-mcp` | Official Rust MCP SDK server over `stdio` (and optional Streamable HTTP). **Read-only by default** (`--allow-write` explicit opt-in), with bounded row caps and query timeouts. | `rmcp`, `rmcp-macros`, `schemars` |
+| `crates/qdx` | Root binary router: `qdx` launches GPUI; `qdx <subcommand>` runs CLI; `qdx mcp` starts the MCP server. | — |
 
 ---
 
@@ -91,31 +91,31 @@ The CLI shares the same TOML profiles and keychain credentials as the GUI:
 
 ```bash
 # Manage connection profiles (secrets stored in OS keychain, never plaintext TOML)
-rowkit connections add prod-pg --driver postgres --uri "postgres://readonly@db.internal:5432/app" --read-only --env prod
-rowkit connections add local-mongo --driver mongo --uri "mongodb://localhost:27017/events" --env local
-rowkit connections list
+qdx connections add prod-pg --driver postgres --uri "postgres://readonly@db.internal:5432/app" --read-only --env prod
+qdx connections add local-mongo --driver mongo --uri "mongodb://localhost:27017/events" --env local
+qdx connections list
 
 # Inspect schema (PG tables/columns or Mongo collections/sampled fields)
-rowkit schema prod-pg
-rowkit schema prod-pg users --format json
-rowkit schema local-mongo orders
+qdx schema prod-pg
+qdx schema prod-pg users --format json
+qdx schema local-mongo orders
 
 # Execute queries (flags or stdin)
-rowkit query prod-pg "SELECT id, email, plan FROM users WHERE active = true LIMIT 25" --format table
-rowkit query local-mongo '{"find": "orders", "filter": {"status": "paid"}, "limit": 20}' --format jsonl
-cat report.sql | rowkit query prod-pg --format csv > report.csv
+qdx query prod-pg "SELECT id, email, plan FROM users WHERE active = true LIMIT 25" --format table
+qdx query local-mongo '{"find": "orders", "filter": {"status": "paid"}, "limit": 20}' --format jsonl
+cat report.sql | qdx query prod-pg --format csv > report.csv
 
 # Direct export
-rowkit export prod-pg users --where "created_at >= now() - interval '7 days'" --format csv -o users.csv
+qdx export prod-pg users --where "created_at >= now() - interval '7 days'" --format csv -o users.csv
 ```
 
 Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` blocked by read-only policy.
 
 ---
 
-## 5. MCP Server Design (`rowkit mcp`)
+## 5. MCP Server Design (`qdx mcp`)
 
-`rowkit mcp` exposes database context safely to AI coding agents via `rmcp` over `stdio` (default) or Streamable HTTP.
+`qdx mcp` exposes database context safely to AI coding agents via `rmcp` over `stdio` (default) or Streamable HTTP.
 
 ### Tools
 
@@ -130,16 +130,16 @@ Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` bl
 
 ### Resources
 
-- `rowkit://connections` — JSON summary of available profiles (sanitized).
-- `rowkit://schema/{connection}/{object}` — Cached or live DDL/schema summary for an object.
+- `qdx://connections` — JSON summary of available profiles (sanitized).
+- `qdx://schema/{connection}/{object}` — Cached or live DDL/schema summary for an object.
 
 ### Client Integration Example
 
 ```json
 {
   "mcpServers": {
-    "rowkit": {
-      "command": "rowkit",
+    "qdx": {
+      "command": "qdx",
       "args": ["mcp", "--connections", "local-pg,local-mongo"]
     }
   }
@@ -150,7 +150,7 @@ Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` bl
 
 ## 6. Build Phases
 
-1. **Phase 1 — Core + Drivers + CLI:** Workspace setup, `rowkit-core` traits & keychain profile store, `rowkit-pg`, `rowkit-mongo`, and `rowkit-cli` with integration tests against Postgres & Mongo.
-2. **Phase 2 — MCP Server:** `rowkit-mcp` using `rmcp`, read-only policy enforcement, tool/resource schemas, and inspector verification.
-3. **Phase 3 — GPUI Desktop App:** `rowkit-ui` with Tokio bridge, 3-zone workbench, virtualized table + document JSON viewer, inspector drawer, `⌘K` palette, and staged edits.
+1. **Phase 1 — Core + Drivers + CLI:** Workspace setup, `qdx-core` traits & keychain profile store, `qdx-pg`, `qdx-mongo`, and `qdx-cli` with integration tests against Postgres & Mongo.
+2. **Phase 2 — MCP Server:** `qdx-mcp` using `rmcp`, read-only policy enforcement, tool/resource schemas, and inspector verification.
+3. **Phase 3 — GPUI Desktop App:** `qdx-ui` with Tokio bridge, 3-zone workbench, virtualized table + document JSON viewer, inspector drawer, `⌘K` palette, and staged edits.
 4. **Phase 4 — Polish & More Drivers:** SSH tunneling, saved query snippets, import/export flows, and additional drivers (SQLite, MySQL, Redis).
