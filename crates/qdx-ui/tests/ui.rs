@@ -1983,3 +1983,77 @@ async fn export_sheet_exports_csv_and_html_files_with_advanced_options(cx: &mut 
     let csv_body = std::fs::read_to_string(&csv_path).expect("exported CSV file must exist");
     assert!(csv_body.starts_with("id\n1\n2\n3\n"));
 }
+
+#[gpui_kit::test]
+async fn remote_access_settings_page_renders_and_creates_scoped_api_key(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+
+    let dir = TempDir::new().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets,
+    ));
+    store
+        .add_profile(AddProfileRequest {
+            name: "local-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://dev:pw@localhost:5432/app"),
+            env: EnvironmentTag::Local,
+            readonly: Some(false),
+            show_all_databases: false,
+            tls_mode: None,
+            replace: false,
+        })
+        .unwrap();
+
+    let mut registry = DriverRegistry::new();
+    registry.register(Arc::new(MockPgFactory::default()));
+    let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+
+    let (handle, view_entity) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("titlebar-open-remote-api").is_some());
+        view_entity.update(cx, |wb, cx| {
+            wb.open_settings_dialog(8, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("remote-api-export-yaml").is_some());
+        assert!(window.try_find("remote-api-key-create").is_some());
+        assert!(window.try_find("remote-host-add-btn").is_some());
+        window.click("remote-api-key-create", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("copy-new-api-key-btn").is_some());
+    })
+    .unwrap();
+}

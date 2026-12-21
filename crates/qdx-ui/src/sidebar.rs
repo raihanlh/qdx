@@ -51,6 +51,7 @@ pub enum SidebarEvent {
     OpenDraft(String),
     OpenImportDbeaver,
     RefreshSchema,
+    SyncRemotes,
     ListPrefsChanged {
         group_by: ConnectionGroupBy,
         sort_by: ConnectionSortBy,
@@ -203,6 +204,10 @@ pub fn organize_connections(
                     (0, "Read/Write".to_string())
                 }
             }
+            ConnectionGroupBy::Remote => match &p.remote {
+                Some(origin) => (1, format!("Remote · {}", origin.remote_name)),
+                None => (0, "Local".to_string()),
+            },
         };
         buckets.entry(key).or_default().push(p);
     }
@@ -518,6 +523,7 @@ impl SidebarView {
     ) -> gpui_kit::AnyElement {
         let name = profile.name.clone();
         let name_ref = &profile.name;
+        let is_remote = profile.is_remote();
         let readonly = profile.readonly;
         let show_all = profile.show_all_databases;
         let danger_fg = cx.theme().danger;
@@ -613,28 +619,30 @@ impl SidebarView {
                     });
                 })
             })
-            .child({
+            .when(!is_remote, |col| {
                 let n = name.clone();
                 let v = view.clone();
                 let op = outer_popover.clone();
                 let cp = ctx_popover.clone();
-                make_row_btn(
-                    "conn-ctx-edit",
-                    LucideIcon::Pencil,
-                    fg,
-                    "Edit connection…",
-                    fg,
-                    false,
+                col.child(
+                    make_row_btn(
+                        "conn-ctx-edit",
+                        LucideIcon::Pencil,
+                        fg,
+                        "Edit connection…",
+                        fg,
+                        false,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cp.update(cx, |st, cx| st.dismiss(window, cx));
+                        op.update(cx, |st, cx| st.dismiss(window, cx));
+                        v.update(cx, |this, cx| {
+                            this.context_menu_profile = None;
+                            this.switcher_open = false;
+                            cx.emit(SidebarEvent::EditProfile(n.clone()));
+                        });
+                    }),
                 )
-                .on_click(move |_, window, cx| {
-                    cp.update(cx, |st, cx| st.dismiss(window, cx));
-                    op.update(cx, |st, cx| st.dismiss(window, cx));
-                    v.update(cx, |this, cx| {
-                        this.context_menu_profile = None;
-                        this.switcher_open = false;
-                        cx.emit(SidebarEvent::EditProfile(n.clone()));
-                    });
-                })
             })
             .child({
                 let n = name.clone();
@@ -659,84 +667,110 @@ impl SidebarView {
                     });
                 })
             })
-            .child(divider(cx))
-            .child({
-                let n = name.clone();
+            .when(is_remote, |col| {
                 let v = view.clone();
                 let op = outer_popover.clone();
                 let cp = ctx_popover.clone();
-                make_row_btn(
-                    "conn-ctx-readonly",
-                    if readonly {
-                        LucideIcon::LockOpen
-                    } else {
-                        LucideIcon::Lock
-                    },
-                    if readonly { warning_fg } else { fg },
-                    if readonly {
-                        "Unlock writes"
-                    } else {
-                        "Lock readonly"
-                    },
-                    fg,
-                    false,
+                col.child(
+                    make_row_btn(
+                        "conn-ctx-sync-remotes",
+                        LucideIcon::RefreshCw,
+                        primary_fg,
+                        "Refresh remote connections",
+                        fg,
+                        false,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cp.update(cx, |st, cx| st.dismiss(window, cx));
+                        op.update(cx, |st, cx| st.dismiss(window, cx));
+                        v.update(cx, |this, cx| {
+                            this.context_menu_profile = None;
+                            this.switcher_open = false;
+                            cx.emit(SidebarEvent::SyncRemotes);
+                        });
+                    }),
                 )
-                .on_click(move |_, window, cx| {
-                    cp.update(cx, |st, cx| st.dismiss(window, cx));
-                    op.update(cx, |st, cx| st.dismiss(window, cx));
-                    v.update(cx, |this, cx| {
-                        this.context_menu_profile = None;
-                        this.switcher_open = false;
-                        cx.emit(SidebarEvent::ToggleReadOnly(n.clone()));
-                    });
-                })
             })
-            .child({
-                let n = name.clone();
-                let v = view.clone();
-                let op = outer_popover.clone();
-                let cp = ctx_popover.clone();
-                make_row_btn(
-                    "conn-ctx-all-dbs",
-                    LucideIcon::Database,
-                    if show_all { primary_fg } else { fg },
-                    "Show all databases",
-                    fg,
-                    show_all,
-                )
-                .on_click(move |_, window, cx| {
-                    cp.update(cx, |st, cx| st.dismiss(window, cx));
-                    op.update(cx, |st, cx| st.dismiss(window, cx));
-                    v.update(cx, |this, cx| {
-                        this.context_menu_profile = None;
-                        this.switcher_open = false;
-                        cx.emit(SidebarEvent::ToggleShowAllDatabases(n.clone()));
-                    });
-                })
-            })
-            .child(divider(cx))
-            .child({
-                let n = name.clone();
-                let v = view.clone();
-                let op = outer_popover.clone();
-                let cp = ctx_popover.clone();
-                make_row_btn(
-                    "conn-ctx-duplicate",
-                    LucideIcon::Files,
-                    fg,
-                    "Duplicate",
-                    fg,
-                    false,
-                )
-                .on_click(move |_, window, cx| {
-                    cp.update(cx, |st, cx| st.dismiss(window, cx));
-                    op.update(cx, |st, cx| st.dismiss(window, cx));
-                    v.update(cx, |this, cx| {
-                        this.context_menu_profile = None;
-                        this.switcher_open = false;
-                        cx.emit(SidebarEvent::DuplicateProfile(n.clone()));
-                    });
-                })
+            .when(!is_remote, |col| {
+                let n_ro = name.clone();
+                let v_ro = view.clone();
+                let op_ro = outer_popover.clone();
+                let cp_ro = ctx_popover.clone();
+                let n_db = name.clone();
+                let v_db = view.clone();
+                let op_db = outer_popover.clone();
+                let cp_db = ctx_popover.clone();
+                let n_dup = name.clone();
+                let v_dup = view.clone();
+                let op_dup = outer_popover.clone();
+                let cp_dup = ctx_popover.clone();
+                col.child(divider(cx))
+                    .child(
+                        make_row_btn(
+                            "conn-ctx-readonly",
+                            if readonly {
+                                LucideIcon::LockOpen
+                            } else {
+                                LucideIcon::Lock
+                            },
+                            if readonly { warning_fg } else { fg },
+                            if readonly {
+                                "Unlock writes"
+                            } else {
+                                "Lock readonly"
+                            },
+                            fg,
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_ro.update(cx, |st, cx| st.dismiss(window, cx));
+                            op_ro.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_ro.update(cx, |this, cx| {
+                                this.context_menu_profile = None;
+                                this.switcher_open = false;
+                                cx.emit(SidebarEvent::ToggleReadOnly(n_ro.clone()));
+                            });
+                        }),
+                    )
+                    .child(
+                        make_row_btn(
+                            "conn-ctx-all-dbs",
+                            LucideIcon::Database,
+                            if show_all { primary_fg } else { fg },
+                            "Show all databases",
+                            fg,
+                            show_all,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_db.update(cx, |st, cx| st.dismiss(window, cx));
+                            op_db.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_db.update(cx, |this, cx| {
+                                this.context_menu_profile = None;
+                                this.switcher_open = false;
+                                cx.emit(SidebarEvent::ToggleShowAllDatabases(n_db.clone()));
+                            });
+                        }),
+                    )
+                    .child(divider(cx))
+                    .child(
+                        make_row_btn(
+                            "conn-ctx-duplicate",
+                            LucideIcon::Files,
+                            fg,
+                            "Duplicate",
+                            fg,
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_dup.update(cx, |st, cx| st.dismiss(window, cx));
+                            op_dup.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_dup.update(cx, |this, cx| {
+                                this.context_menu_profile = None;
+                                this.switcher_open = false;
+                                cx.emit(SidebarEvent::DuplicateProfile(n_dup.clone()));
+                            });
+                        }),
+                    )
             })
             .child({
                 let n = name.clone();
@@ -761,29 +795,30 @@ impl SidebarView {
                     });
                 })
             })
-            .child(divider(cx))
-            .child({
+            .when(!is_remote, |col| {
                 let n = name;
                 let v = view;
                 let op = outer_popover;
                 let cp = ctx_popover;
-                make_row_btn(
-                    "conn-ctx-remove",
-                    LucideIcon::Trash,
-                    danger_fg,
-                    "Remove connection…",
-                    danger_fg,
-                    false,
+                col.child(divider(cx)).child(
+                    make_row_btn(
+                        "conn-ctx-remove",
+                        LucideIcon::Trash,
+                        danger_fg,
+                        "Remove connection…",
+                        danger_fg,
+                        false,
+                    )
+                    .on_click(move |_, window, cx| {
+                        cp.update(cx, |st, cx| st.dismiss(window, cx));
+                        op.update(cx, |st, cx| st.dismiss(window, cx));
+                        v.update(cx, |this, cx| {
+                            this.context_menu_profile = None;
+                            this.switcher_open = false;
+                            cx.emit(SidebarEvent::RemoveProfile(n.clone()));
+                        });
+                    }),
                 )
-                .on_click(move |_, window, cx| {
-                    cp.update(cx, |st, cx| st.dismiss(window, cx));
-                    op.update(cx, |st, cx| st.dismiss(window, cx));
-                    v.update(cx, |this, cx| {
-                        this.context_menu_profile = None;
-                        this.switcher_open = false;
-                        cx.emit(SidebarEvent::RemoveProfile(n.clone()));
-                    });
-                })
             })
             .into_any_element()
     }
@@ -1268,7 +1303,7 @@ impl Render for SidebarView {
                                                     .iter()
                                                     .any(|(_, items)| !items.is_empty());
 
-                                                let group_options: [(&str, ConnectionGroupBy); 5] = [
+                                                let group_options: [(&str, ConnectionGroupBy); 6] = [
                                                     ("conn-group-none", ConnectionGroupBy::None),
                                                     (
                                                         "conn-group-project",
@@ -1283,6 +1318,7 @@ impl Render for SidebarView {
                                                         ConnectionGroupBy::Environment,
                                                     ),
                                                     ("conn-group-access", ConnectionGroupBy::Access),
+                                                    ("conn-group-remote", ConnectionGroupBy::Remote),
                                                 ];
                                                 let sort_options: [(&str, ConnectionSortBy); 5] = [
                                                     ("conn-sort-name", ConnectionSortBy::Name),
@@ -1552,6 +1588,17 @@ impl Render for SidebarView {
                                                                                                 .gap_1p5()
                                                                                                 .items_center()
                                                                                                 .flex_shrink_0()
+                                                                                                .when(p.is_remote(), |r| {
+                                                                                                    r.child(
+                                                                                                        div()
+                                                                                                            .px_1()
+                                                                                                            .rounded(cx.theme().radius)
+                                                                                                            .bg(cx.theme().muted)
+                                                                                                            .text_xs()
+                                                                                                            .text_color(cx.theme().primary)
+                                                                                                            .child("remote"),
+                                                                                                    )
+                                                                                                })
                                                                                                 .child(
                                                                                                     div()
                                                                                                         .text_xs()
@@ -1739,36 +1786,38 @@ impl Render for SidebarView {
                                         .gap_1()
                                         .items_center()
                                         .flex_shrink_0()
-                                        .child({
-                                            let name_for_dbs = profile.name.clone();
-                                            let enabled = profile.show_all_databases;
-                                            let btn = Button::new("sidebar-show-all-dbs-toggle")
-                                                .xsmall()
-                                                .icon(
-                                                    Icon::new(LucideIcon::Database)
-                                                        .xsmall()
-                                                        .text_color(if enabled {
-                                                            cx.theme().primary
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        }),
-                                                )
-                                                .label("All DBs")
-                                                .tooltip(if enabled {
-                                                    "Showing all accessible databases (click to show default only)"
+                                        .when(!profile.is_remote(), |actions| {
+                                            actions.child({
+                                                let name_for_dbs = profile.name.clone();
+                                                let enabled = profile.show_all_databases;
+                                                let btn = Button::new("sidebar-show-all-dbs-toggle")
+                                                    .xsmall()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::Database)
+                                                            .xsmall()
+                                                            .text_color(if enabled {
+                                                                cx.theme().primary
+                                                            } else {
+                                                                cx.theme().muted_foreground
+                                                            }),
+                                                    )
+                                                    .label("All DBs")
+                                                    .tooltip(if enabled {
+                                                        "Showing all accessible databases (click to show default only)"
+                                                    } else {
+                                                        "Show all databases on this server"
+                                                    })
+                                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(SidebarEvent::ToggleShowAllDatabases(
+                                                            name_for_dbs.clone(),
+                                                        ));
+                                                    }));
+                                                if enabled {
+                                                    btn.outline()
                                                 } else {
-                                                    "Show all databases on this server"
-                                                })
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(SidebarEvent::ToggleShowAllDatabases(
-                                                        name_for_dbs.clone(),
-                                                    ));
-                                                }));
-                                            if enabled {
-                                                btn.outline()
-                                            } else {
-                                                btn.ghost()
-                                            }
+                                                    btn.ghost()
+                                                }
+                                            })
                                         })
                                         .child(
                                             div()
@@ -2254,6 +2303,7 @@ mod tests {
             username: None,
             tls_mode: TlsMode::Disable,
             secret_key: "k".into(),
+            remote: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

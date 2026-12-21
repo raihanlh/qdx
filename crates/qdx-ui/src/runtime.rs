@@ -74,6 +74,7 @@ pub enum ConnectionGroupBy {
     DatabaseType,
     Environment,
     Access,
+    Remote,
 }
 
 impl ConnectionGroupBy {
@@ -85,6 +86,7 @@ impl ConnectionGroupBy {
             Self::DatabaseType => "DB",
             Self::Environment => "Env",
             Self::Access => "Access",
+            Self::Remote => "Remote",
         }
     }
 }

@@ -397,7 +397,7 @@ pub struct ExplainPlan {
 }
 
 /// Parameters for browsing a table/collection without writing a full query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseRequest {
     pub namespace: String,
     pub container: String,

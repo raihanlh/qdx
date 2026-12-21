@@ -8,6 +8,7 @@ use crate::profile::default_config_dir;
 use crate::secret::write_private_file;
 
 pub const DEFAULT_MCP_PORT: u16 = 28430;
+pub const DEFAULT_REMOTE_API_PORT: u16 = 28431;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +124,32 @@ impl Default for McpSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteApiSettings {
+    pub enabled: bool,
+    pub preferred_port: u16,
+    pub allow_remote_tls: bool,
+    pub allow_insecure_http: bool,
+    pub tls_sans: Vec<String>,
+    pub default_max_rows: usize,
+    pub default_timeout_ms: u64,
+}
+
+impl Default for RemoteApiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preferred_port: DEFAULT_REMOTE_API_PORT,
+            allow_remote_tls: false,
+            allow_insecure_http: false,
+            tls_sans: Vec::new(),
+            default_max_rows: 10_000,
+            default_timeout_ms: 30_000,
+        }
+    }
+}
+
 /// Non-secret user preferences persisted in `settings.toml` (`0o600`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -133,6 +160,7 @@ pub struct AppSettings {
     pub appearance: AppearanceSettings,
     pub security: SecuritySettings,
     pub mcp: McpSettings,
+    pub remote_api: RemoteApiSettings,
 }
 
 /// Persistent TOML store for [`AppSettings`] (`<config_dir>/settings.toml`).

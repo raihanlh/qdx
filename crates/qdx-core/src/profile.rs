@@ -264,6 +264,14 @@ impl FromStr for TlsMode {
     }
 }
 
+/// Origin metadata attached to federated profiles auto-discovered from a remote `qdx` host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteOrigin {
+    pub remote_name: String,
+    pub connection_name: String,
+    pub base_url: String,
+}
+
 /// Non-secret connection profile metadata persisted in `profiles.toml`.
 /// Passwords and full credential URIs are NEVER stored on this struct.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,8 +288,17 @@ pub struct ConnectionProfile {
     pub username: Option<String>,
     pub tls_mode: TlsMode,
     pub secret_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteOrigin>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl ConnectionProfile {
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
 }
 
 /// Safe public summary returned to CLI JSON output and MCP clients.
@@ -298,6 +315,8 @@ pub struct SanitizedProfile {
     pub database: Option<String>,
     pub username: Option<String>,
     pub tls_mode: TlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteOrigin>,
 }
 
 impl From<&ConnectionProfile> for SanitizedProfile {
@@ -313,6 +332,7 @@ impl From<&ConnectionProfile> for SanitizedProfile {
             database: profile.database.clone(),
             username: profile.username.clone(),
             tls_mode: profile.tls_mode,
+            remote: profile.remote.clone(),
         }
     }
 }
@@ -342,6 +362,21 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
         Ok(())
     } else {
         Err(QdxError::InvalidProfileName(name.to_string()))
+    }
+}
+
+/// Splits a federated connection identifier (`"<remote>/<connection>"`) into `(remote_name, connection_name)`
+/// when both segments are valid profile slugs.
+#[must_use]
+pub fn split_federated_name(name: &str) -> Option<(&str, &str)> {
+    let (remote, conn) = name.split_once('/')?;
+    if conn.contains('/') {
+        return None;
+    }
+    if validate_profile_name(remote).is_ok() && validate_profile_name(conn).is_ok() {
+        Some((remote, conn))
+    } else {
+        None
     }
 }
 
@@ -684,6 +719,7 @@ pub fn default_config_dir() -> Result<PathBuf> {
 pub struct ProfileStore {
     manifest_path: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    in_memory: Option<std::sync::RwLock<ProfileManifest>>,
 }
 
 impl ProfileStore {
@@ -709,6 +745,7 @@ impl ProfileStore {
                 dir.join("vault.enc"),
                 Arc::new(OsKeychainStore::new()),
             )),
+            in_memory: None,
         })
     }
 
@@ -718,6 +755,33 @@ impl ProfileStore {
         Self {
             manifest_path,
             secrets,
+            in_memory: None,
+        }
+    }
+
+    /// Creates a strictly in-memory profile store with no disk or OS keychain interaction.
+    #[must_use]
+    pub fn in_memory(secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            manifest_path: PathBuf::from("in-memory-connections.toml"),
+            secrets,
+            in_memory: Some(std::sync::RwLock::new(ProfileManifest::default())),
+        }
+    }
+
+    /// Creates an in-memory profile store pre-populated with profiles (for headless YAML serving).
+    #[must_use]
+    pub fn from_in_memory_profiles(
+        profiles: BTreeMap<String, ConnectionProfile>,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
+        Self {
+            manifest_path: PathBuf::from("in-memory-connections.toml"),
+            secrets,
+            in_memory: Some(std::sync::RwLock::new(ProfileManifest {
+                version: manifest_version(),
+                profiles,
+            })),
         }
     }
 
@@ -797,6 +861,7 @@ impl ProfileStore {
             username: parsed.username,
             tls_mode,
             secret_key: secret_key.clone(),
+            remote: None,
             created_at,
             updated_at: now,
         };
@@ -859,6 +924,7 @@ impl ProfileStore {
             username: parsed.username,
             tls_mode,
             secret_key: existing.secret_key,
+            remote: existing.remote,
             created_at: existing.created_at,
             updated_at: Utc::now(),
         };
@@ -951,6 +1017,15 @@ impl ProfileStore {
     }
 
     fn load_manifest(&self) -> Result<ProfileManifest> {
+        if let Some(mem) = &self.in_memory {
+            let guard = mem
+                .read()
+                .map_err(|_| QdxError::Config("in-memory profile store lock poisoned".into()))?;
+            return Ok(ProfileManifest {
+                version: guard.version,
+                profiles: guard.profiles.clone(),
+            });
+        }
         if !self.manifest_path.exists() {
             return Ok(ProfileManifest::default());
         }
@@ -959,6 +1034,14 @@ impl ProfileStore {
     }
 
     fn save_manifest(&self, manifest: &ProfileManifest) -> Result<()> {
+        if let Some(mem) = &self.in_memory {
+            let mut guard = mem
+                .write()
+                .map_err(|_| QdxError::Config("in-memory profile store lock poisoned".into()))?;
+            guard.version = manifest.version;
+            guard.profiles = manifest.profiles.clone();
+            return Ok(());
+        }
         let encoded =
             toml::to_string_pretty(manifest).map_err(|err| QdxError::Config(err.to_string()))?;
         write_private_file(&self.manifest_path, encoded.as_bytes())

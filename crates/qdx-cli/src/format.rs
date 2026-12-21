@@ -3,9 +3,17 @@ use std::io::Write;
 use clap::ValueEnum;
 use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 use qdx_core::{
-    DbeaverDiscoveryResult, ExplainNode, ExplainPlan, ObjectSchema, QdxError, QueryDraft,
-    QueryResult, QueryResultKind, Result, SanitizedProfile, SchemaTree, TabularResult,
+    ApiKeyRecord, CreatedApiKey, DbeaverDiscoveryResult, ExplainNode, ExplainPlan, ObjectSchema,
+    QdxError, QueryDraft, QueryResult, QueryResultKind, RemoteHostConfig, RemoteSyncResult,
+    Result, SanitizedProfile, SchemaTree, TabularResult,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SimpleFormat {
+    Table,
+    Json,
+    Yaml,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -54,14 +62,19 @@ pub fn write_profiles<W: Write>(
             let mut csv_w = csv::Writer::from_writer(writer);
             csv_w
                 .write_record([
-                    "name", "driver", "env", "readonly", "host", "port", "database", "username",
-                    "tls_mode",
+                    "name", "source", "driver", "env", "readonly", "host", "port", "database",
+                    "username", "tls_mode",
                 ])
                 .map_err(|err| QdxError::Serialization(err.to_string()))?;
             for p in profiles {
+                let source = p
+                    .remote
+                    .as_ref()
+                    .map_or_else(|| "local".to_string(), |r| format!("remote:{}", r.remote_name));
                 csv_w
                     .write_record([
                         p.name.as_str(),
+                        source.as_str(),
                         p.driver.as_str(),
                         p.env.as_str(),
                         if p.readonly { "true" } else { "false" },
@@ -86,14 +99,21 @@ pub fn write_profiles<W: Write>(
             table
                 .load_style(UTF8_FULL_CONDENSED)
                 .set_content_arrangement(ContentArrangement::Dynamic)
-                .set_header(["Name", "Driver", "Env", "Readonly", "Endpoint", "Database"]);
+                .set_header([
+                    "Name", "Source", "Driver", "Env", "Readonly", "Endpoint", "Database",
+                ]);
             for p in profiles {
+                let source = p
+                    .remote
+                    .as_ref()
+                    .map_or_else(|| "local".to_string(), |r| format!("remote:{}", r.remote_name));
                 let endpoint = match p.port {
                     Some(port) => format!("{}:{port}", p.host),
                     None => p.host.clone(),
                 };
                 table.add_row([
                     p.name.as_str(),
+                    source.as_str(),
                     p.driver.display_name(),
                     p.env.as_str(),
                     if p.readonly { "readonly" } else { "rw" },
@@ -541,5 +561,260 @@ pub fn write_dbeaver_discovery<W: Write>(
         ]);
     }
     writeln!(writer, "{table}")?;
+    Ok(())
+}
+
+pub fn write_api_keys<W: Write>(
+    writer: &mut W,
+    keys: &[ApiKeyRecord],
+    format: SimpleFormat,
+) -> Result<()> {
+    match format {
+        SimpleFormat::Json => {
+            serde_json::to_writer_pretty(&mut *writer, keys)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            writeln!(writer)?;
+        }
+        SimpleFormat::Yaml => {
+            let yaml = serde_yaml_ng::to_string(keys)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            write!(writer, "{yaml}")?;
+        }
+        SimpleFormat::Table => {
+            if keys.is_empty() {
+                writeln!(writer, "No API keys configured.")?;
+                return Ok(());
+            }
+            let mut table = Table::new();
+            table
+                .load_style(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_header([
+                    "ID",
+                    "Label",
+                    "Prefix",
+                    "Connections",
+                    "Access",
+                    "Status",
+                    "Expires",
+                ]);
+            for k in keys {
+                let scope = if k.is_all_connections() {
+                    "* (all)".to_string()
+                } else {
+                    k.connections.join(", ")
+                };
+                let access = if k.allow_write { "read/write" } else { "read-only" };
+                let status = if !k.enabled {
+                    "disabled"
+                } else if k.expires_at.is_some_and(|exp| exp <= chrono::Utc::now()) {
+                    "expired"
+                } else {
+                    "active"
+                };
+                let exp = k
+                    .expires_at
+                    .map_or_else(|| "-".to_string(), |d| d.to_rfc3339());
+                table.add_row([
+                    k.id.as_str(),
+                    k.label.as_str(),
+                    k.key_prefix.as_str(),
+                    scope.as_str(),
+                    access,
+                    status,
+                    exp.as_str(),
+                ]);
+            }
+            writeln!(writer, "{table}")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_created_api_key<W: Write>(
+    writer: &mut W,
+    created: &CreatedApiKey,
+    format: SimpleFormat,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct CreatedPayload<'a> {
+        id: &'a str,
+        label: &'a str,
+        api_key: &'a str,
+        key_sha256: &'a str,
+        connections: &'a [String],
+        allow_write: bool,
+        max_rows: Option<usize>,
+        timeout_ms: Option<u64>,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    }
+
+    let payload = CreatedPayload {
+        id: &created.record.id,
+        label: &created.record.label,
+        api_key: created.raw_key.expose(),
+        key_sha256: &created.record.key_sha256,
+        connections: &created.record.connections,
+        allow_write: created.record.allow_write,
+        max_rows: created.record.max_rows,
+        timeout_ms: created.record.timeout_ms,
+        expires_at: created.record.expires_at,
+    };
+
+    match format {
+        SimpleFormat::Json => {
+            serde_json::to_writer_pretty(&mut *writer, &payload)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            writeln!(writer)?;
+        }
+        SimpleFormat::Yaml => {
+            let yaml = serde_yaml_ng::to_string(&payload)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            write!(writer, "{yaml}")?;
+        }
+        SimpleFormat::Table => {
+            writeln!(
+                writer,
+                "Created API key '{}' ({}):",
+                created.record.id, created.record.label
+            )?;
+            writeln!(writer, "  API Key (shown once): {}", created.raw_key.expose())?;
+            writeln!(
+                writer,
+                "  Connections:          {}",
+                if created.record.is_all_connections() {
+                    "* (all)".to_string()
+                } else {
+                    created.record.connections.join(", ")
+                }
+            )?;
+            writeln!(
+                writer,
+                "  Access:               {}",
+                if created.record.allow_write {
+                    "read/write (still bounded by host profile readonly)"
+                } else {
+                    "read-only"
+                }
+            )?;
+            writeln!(
+                writer,
+                "\nConnect from another qdx instance:\n  printf '%s' '{}' | qdx remotes add <name> --url https://<host>:28431 --api-key-stdin",
+                created.raw_key.expose()
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_remotes<W: Write>(
+    writer: &mut W,
+    remotes: &[RemoteHostConfig],
+    format: SimpleFormat,
+) -> Result<()> {
+    match format {
+        SimpleFormat::Json => {
+            serde_json::to_writer_pretty(&mut *writer, remotes)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            writeln!(writer)?;
+        }
+        SimpleFormat::Yaml => {
+            let yaml = serde_yaml_ng::to_string(remotes)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            write!(writer, "{yaml}")?;
+        }
+        SimpleFormat::Table => {
+            if remotes.is_empty() {
+                writeln!(writer, "No remote qdx hosts configured.")?;
+                return Ok(());
+            }
+            let mut table = Table::new();
+            table
+                .load_style(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_header(["Name", "URL", "Auth", "TLS", "Enabled"]);
+            for r in remotes {
+                let auth = if let Some(ref env_name) = r.api_key_env {
+                    format!("env:{env_name}")
+                } else if r.secret_key.is_some() {
+                    "vault".to_string()
+                } else {
+                    "missing".to_string()
+                };
+                let tls = if r.insecure_skip_verify {
+                    "insecure-skip-verify".to_string()
+                } else if let Some(ref ca) = r.ca_cert_path {
+                    format!("ca:{ca}")
+                } else {
+                    "system".to_string()
+                };
+                table.add_row([
+                    r.name.as_str(),
+                    r.url.as_str(),
+                    auth.as_str(),
+                    tls.as_str(),
+                    if r.enabled { "yes" } else { "no" },
+                ]);
+            }
+            writeln!(writer, "{table}")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn write_remote_sync_results<W: Write>(
+    writer: &mut W,
+    results: &[RemoteSyncResult],
+    format: SimpleFormat,
+) -> Result<()> {
+    match format {
+        SimpleFormat::Json => {
+            serde_json::to_writer_pretty(&mut *writer, results)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            writeln!(writer)?;
+        }
+        SimpleFormat::Yaml => {
+            let yaml = serde_yaml_ng::to_string(results)
+                .map_err(|err| QdxError::Serialization(err.to_string()))?;
+            write!(writer, "{yaml}")?;
+        }
+        SimpleFormat::Table => {
+            if results.is_empty() {
+                writeln!(writer, "No enabled remote hosts to sync.")?;
+                return Ok(());
+            }
+            for res in results {
+                if res.ok {
+                    writeln!(
+                        writer,
+                        "Remote '{}' ({}) — {} connection(s) discovered in {} ms:",
+                        res.remote_name,
+                        res.url,
+                        res.connections.len(),
+                        res.latency_ms
+                    )?;
+                    for c in &res.connections {
+                        writeln!(
+                            writer,
+                            "  - {}/{} ({}, env={}, readonly={})",
+                            res.remote_name,
+                            c.name,
+                            c.driver.display_name(),
+                            c.env,
+                            c.readonly
+                        )?;
+                    }
+                } else {
+                    writeln!(
+                        writer,
+                        "Remote '{}' ({}) — FAILED: {}",
+                        res.remote_name,
+                        res.url,
+                        res.error.as_deref().unwrap_or("unknown error")
+                    )?;
+                }
+            }
+        }
+    }
     Ok(())
 }

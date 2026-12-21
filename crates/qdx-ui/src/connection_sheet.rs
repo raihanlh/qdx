@@ -315,6 +315,7 @@ impl ConnectionFormView {
             username: parsed.username,
             tls_mode: parsed.tls_mode.unwrap_or(self.tls_mode),
             secret_key: String::new(),
+            remote: None,
             created_at: now,
             updated_at: now,
         };

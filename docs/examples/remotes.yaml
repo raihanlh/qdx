@@ -1,0 +1,14 @@
+# Example client federation manifest (~/.config/qdx/remotes.yaml or $QDX_REMOTES_CONFIG)
+# Import with: qdx remotes import docs/examples/remotes.yaml
+# Sync with:   qdx remotes sync
+version: 1
+
+remotes:
+  bastion:
+    url: "https://db-bastion.internal:28431"
+    # Reads API key from env var (CI/CD & DevOps friendly; omit and use `qdx remotes add --api-key-stdin` for OS vault)
+    api_key_env: "QDX_BASTION_API_KEY"
+    # Optional PEM certificate to trust for self-signed TLS hosts
+    ca_cert_path: "/etc/qdx/bastion-cert.pem"
+    insecure_skip_verify: false
+    enabled: true

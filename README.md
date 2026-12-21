@@ -4,8 +4,9 @@
 
 ## Surfaces
 
-- `qdx` — Native GPU-accelerated desktop workbench (`gpui-kit` + `gpui-component`), featuring 3-zone resizable panels, SQL/MongoDB query editor with FK/`$lookup` hints & named `:params`, live query risk badges + `AlertDialog` confirmation, MCP Draft (`✦`) review tabs, DBeaver workspace import, and Settings (`⌘,`).
-- `qdx <cmd>` — Scriptable CLI (`connections`, `schema`, `query`, `export`, `draft`) with `--format table|json|jsonl|csv`, stdin piping, and deterministic exit codes (`0`/`1`/`2`/`3`).
+- `qdx` — Native GPU-accelerated desktop workbench (`gpui-kit` + `gpui-component`), featuring 3-zone resizable panels, SQL/MongoDB query editor with FK/`$lookup` hints & named `:params`, live query risk badges + `AlertDialog` confirmation, MCP Draft (`✦`) review tabs, DBeaver workspace import, Remote Access federation (`Settings → Remote Access`), and Settings (`⌘,`).
+- `qdx <cmd>` — Scriptable CLI (`connections`, `schema`, `query`, `export`, `draft`, `serve`, `api-keys`, `remotes`) with `--format table|json|jsonl|csv`, stdin piping, and deterministic exit codes (`0`/`1`/`2`/`3`).
+- `qdx serve` — Remote HTTP/HTTPS API server exposing local (or headless YAML-defined) connections to other `qdx` instances via scoped API keys (auto-discovered as `<remote>/<connection>`, optional per-key write access & connection allowlists).
 - `qdx mcp` — Local Model Context Protocol server (`rmcp`, `stdio` by default or Streamable HTTP on `127.0.0.1:28430` with auto port fallback, OS Keychain bearer token, and opt-in `--tls`). Structurally safe-tools-only: exposes 15 read/introspection/explain/export/`draft_query` tools and 3 resources (`qdx://connections`, `qdx://schema/{connection}/{object}`, `qdx://drafts`).
 
 ## Security & Local Credentials
@@ -37,6 +38,18 @@ cargo run -p qdx -- draft list
 # Start MCP Server (stdio) or install config for local coding agents
 cargo run -p qdx -- mcp --connections local-pg,local-mongo
 cargo run -p qdx -- mcp install claude-code
+
+# Host: mint a scoped API key and serve connections to other qdx instances
+cargo run -p qdx -- api-keys create --label "laptop" --connections local-pg --allow-write
+cargo run -p qdx -- serve --bind 0.0.0.0:28431 --tls
+# Or deploy headlessly with YAML (zero OS keychain dependency):
+cargo run -p qdx -- serve init --output qdx-server.yaml
+cargo run -p qdx -- serve --config docs/examples/qdx-server.yaml --check
+
+# Client: register a remote qdx host and query auto-discovered connections
+printf '%s' "$QDX_API_KEY" | cargo run -p qdx -- remotes add bastion --url https://db-bastion.internal:28431 --api-key-stdin
+cargo run -p qdx -- connections list
+cargo run -p qdx -- query bastion/local-pg "SELECT 1"
 ```
 
 ## Architecture

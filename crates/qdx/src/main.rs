@@ -1,8 +1,12 @@
 use std::sync::Arc;
 
 use clap::Parser;
-use qdx_cli::{Cli, Commands, McpClientArg, McpSubcommand, McpTransportArg};
-use qdx_core::{ConnectionManager, DriverRegistry, ProfileStore};
+use qdx_cli::{
+    Cli, Commands, McpClientArg, McpSubcommand, McpTransportArg, ServeArgs, ServeSubcommand,
+};
+use qdx_core::{
+    ApiKeyStore, ConnectionManager, DriverRegistry, ProfileStore, QdxError, RemoteHostStore,
+};
 use qdx_mcp::{
     McpServerConfig, McpTransport, current_mcp_bearer_token,
     installer::{
@@ -12,14 +16,130 @@ use qdx_mcp::{
 };
 use qdx_mongo::MongoDriverFactory;
 use qdx_pg::PgDriverFactory;
+use qdx_remote::{
+    HttpRemoteConnector, RemoteServerConfig, TlsConfig, build_runtime_from_yaml, load_server_yaml,
+    run_remote_api_server, starter_server_yaml,
+};
 
-fn build_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
-    let store = Arc::new(ProfileStore::default_store()?);
+fn build_registry() -> Arc<DriverRegistry> {
     let mut registry = DriverRegistry::new();
     registry.register(Arc::new(PgDriverFactory::new()));
     registry.register(Arc::new(MongoDriverFactory::new()));
-    let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+    Arc::new(registry)
+}
+
+fn build_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
+    let store = Arc::new(ProfileStore::default_store()?);
+    let registry = build_registry();
+    let remote_store = Arc::new(RemoteHostStore::default_store(store.secret_store().clone())?);
+    let manager = Arc::new(
+        ConnectionManager::new(store.clone(), registry)
+            .with_remotes(remote_store, Arc::new(HttpRemoteConnector::new())),
+    );
     Ok((store, manager))
+}
+
+fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
+    if let Some(ServeSubcommand::Init { output }) = args.action {
+        let template = starter_server_yaml();
+        if let Some(path) = output {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, template.as_bytes())?;
+            println!("Wrote starter server config to {}", path.display());
+        } else {
+            print!("{template}");
+        }
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let registry = build_registry();
+    let (store, manager, server_config, exposed_count, static_keys) =
+        if let Some(config_path) = args.config {
+            let cfg = load_server_yaml(&config_path)?;
+            let prepared = build_runtime_from_yaml(&cfg, registry, None)?;
+            (
+                prepared.store,
+                prepared.manager,
+                prepared.server_config,
+                prepared.exposed_count,
+                prepared.static_key_count,
+            )
+        } else {
+            let tls = match (args.tls_cert, args.tls_key, args.tls) {
+                (Some(cert_path), Some(key_path), _) => TlsConfig::CustomFiles {
+                    cert_path,
+                    key_path,
+                },
+                (None, None, true) => TlsConfig::AutoSelfSigned {
+                    extra_sans: args.tls_sans,
+                },
+                (None, None, false) => TlsConfig::Disabled,
+                _ => {
+                    return Err(QdxError::Config(
+                        "specify both --tls-cert and --tls-key, or omit both".into(),
+                    ));
+                }
+            };
+            let store = Arc::new(ProfileStore::default_store()?);
+            let key_store = Arc::new(ApiKeyStore::with_dir(store.config_dir()));
+            let local_profiles = store.list_profiles()?;
+            let exposed_count = local_profiles
+                .iter()
+                .filter(|p| {
+                    !p.is_remote()
+                        && (args.connections.is_empty()
+                            || args
+                                .connections
+                                .iter()
+                                .any(|c| c == "*" || c == &p.name))
+                })
+                .count();
+            let manager = Arc::new(ConnectionManager::new(store.clone(), registry));
+            let cfg = RemoteServerConfig {
+                bind: args.bind,
+                tls,
+                allow_insecure_http: args.allow_insecure_http,
+                allow_port_fallback: true,
+                exposed_connections: args.connections,
+                default_max_rows: args.max_rows.max(1),
+                default_timeout_ms: args.timeout_ms.max(100),
+                static_api_keys: Vec::new(),
+                dynamic_key_store: Some(key_store),
+                config_dir: Some(store.config_dir().to_path_buf()),
+            };
+            (store, manager, cfg, exposed_count, 0)
+        };
+
+    if args.check {
+        let dyn_keys = server_config
+            .dynamic_key_store
+            .as_ref()
+            .and_then(|s| s.list().ok())
+            .map_or(0, |v| v.len());
+        println!(
+            "Configuration valid: bind={}, tls={}, exposed_connections={}, api_keys={}",
+            server_config.bind,
+            !matches!(server_config.tls, TlsConfig::Disabled),
+            exposed_count,
+            static_keys + dyn_keys
+        );
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Runtime::new().map_err(QdxError::Io)?;
+    rt.block_on(run_remote_api_server(server_config, store, manager))
 }
 
 fn map_client(c: McpClientArg) -> McpClientTarget {
@@ -43,6 +163,15 @@ fn map_client(c: McpClientArg) -> McpClientTarget {
 
 fn main() {
     let cli = Cli::parse();
+
+    if let Some(Commands::Serve(args)) = cli.command {
+        if let Err(err) = run_serve(args) {
+            let code = err.exit_code();
+            eprintln!("error: {err}");
+            std::process::exit(code);
+        }
+        return;
+    }
 
     let (store, manager) = match build_core() {
         Ok(pair) => pair,

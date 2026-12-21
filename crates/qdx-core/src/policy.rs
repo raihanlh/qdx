@@ -19,7 +19,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_MAX_ROWS: usize = 1_000;
 
 /// Guardrails enforced around every query execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionPolicy {
     pub readonly: bool,
     pub max_rows: usize,
@@ -988,6 +988,7 @@ mod tests {
             username: Some("app".into()),
             tls_mode: TlsMode::Prefer,
             secret_key: "key".into(),
+            remote: None,
             created_at: now,
             updated_at: now,
         }

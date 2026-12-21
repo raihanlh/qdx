@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -19,8 +20,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use qdx_core::{
-    ActivityLogStore, AppSettings, ConnectionProfile, DEFAULT_MCP_PORT, McpActivityEntry,
-    ProfileStore, SettingsStore,
+    ActivityLogStore, AddRemoteHostRequest, ApiKeyRecord, ApiKeyStore, AppSettings,
+    ConnectionProfile, CreateApiKeyRequest, CreatedApiKey, DEFAULT_MCP_PORT,
+    DEFAULT_REMOTE_API_PORT, McpActivityEntry, ProfileStore, RemoteHostConfig, RemoteHostStore,
+    RemoteSyncResult, SecretString, SettingsStore, UpdateApiKeyRequest,
 };
 use qdx_mcp::current_mcp_bearer_token;
 use qdx_mcp::installer::{
@@ -28,11 +31,15 @@ use qdx_mcp::installer::{
     is_client_installed, manual_setup_snippet_for, remove_client, resolve_qdx_command,
 };
 use qdx_mcp::tls::export_public_cert;
+use qdx_remote::{export_current_server_yaml, export_remote_public_cert};
 
 #[derive(Debug, Clone)]
 pub enum SettingsControllerEvent {
     SettingsChanged(AppSettings),
     ToggleMcpDaemon(bool),
+    ToggleRemoteApiDaemon(bool),
+    SyncRemotes,
+    RemotesChanged,
     OpenImportDbeaver,
 }
 
@@ -45,6 +52,20 @@ pub struct SettingsController {
     pub mcp_running_addr: Option<String>,
     pub mcp_active_clients: usize,
     pub mcp_status_note: Option<String>,
+    pub remote_api_running_addr: Option<String>,
+    pub remote_api_active_clients: usize,
+    pub remote_api_status_note: Option<String>,
+    pub api_key_store: Arc<ApiKeyStore>,
+    pub api_keys: Vec<ApiKeyRecord>,
+    pub newly_created_api_key: Option<CreatedApiKey>,
+    pub new_key_all_connections: bool,
+    pub new_key_selected_connections: BTreeSet<String>,
+    pub new_key_allow_write: bool,
+    pub remote_store: Option<Arc<RemoteHostStore>>,
+    pub remotes: Vec<RemoteHostConfig>,
+    pub remote_sync_results: Vec<RemoteSyncResult>,
+    pub new_remote_insecure_tls: bool,
+    pub remote_client_status_note: Option<String>,
     pub activity_drawer_open: bool,
     pub manual_snippet_open: bool,
     pub more_agents_open: bool,
@@ -60,10 +81,18 @@ impl SettingsController {
         settings: AppSettings,
         store: Arc<SettingsStore>,
         profile_store: Arc<ProfileStore>,
+        remote_store: Option<Arc<RemoteHostStore>>,
         profiles: Vec<ConnectionProfile>,
     ) -> Self {
-        let recent_activity = ActivityLogStore::with_dir(profile_store.config_dir())
+        let config_dir = profile_store.config_dir().to_path_buf();
+        let recent_activity = ActivityLogStore::with_dir(&config_dir)
             .list_recent(30)
+            .unwrap_or_default();
+        let api_key_store = Arc::new(ApiKeyStore::with_dir(&config_dir));
+        let api_keys = api_key_store.list().unwrap_or_default();
+        let remotes = remote_store
+            .as_ref()
+            .and_then(|rs| rs.list_remotes().ok())
             .unwrap_or_default();
         Self {
             settings,
@@ -73,6 +102,20 @@ impl SettingsController {
             mcp_running_addr: None,
             mcp_active_clients: 0,
             mcp_status_note: None,
+            remote_api_running_addr: None,
+            remote_api_active_clients: 0,
+            remote_api_status_note: None,
+            api_key_store,
+            api_keys,
+            newly_created_api_key: None,
+            new_key_all_connections: true,
+            new_key_selected_connections: BTreeSet::new(),
+            new_key_allow_write: false,
+            remote_store,
+            remotes,
+            remote_sync_results: Vec::new(),
+            new_remote_insecure_tls: false,
+            remote_client_status_note: None,
             activity_drawer_open: false,
             manual_snippet_open: false,
             more_agents_open: false,
@@ -80,6 +123,36 @@ impl SettingsController {
             recent_activity,
             default_page_ix: 0,
         }
+    }
+
+    pub fn refresh_api_keys(&mut self) {
+        self.api_keys = self.api_key_store.list().unwrap_or_default();
+    }
+
+    pub fn refresh_remotes(&mut self) {
+        self.remotes = self
+            .remote_store
+            .as_ref()
+            .and_then(|rs| rs.list_remotes().ok())
+            .unwrap_or_default();
+    }
+
+    #[must_use]
+    pub fn remote_api_endpoint(&self) -> String {
+        let scheme = if self.settings.remote_api.allow_remote_tls {
+            "https"
+        } else {
+            "http"
+        };
+        self.remote_api_running_addr
+            .as_ref()
+            .map(|a| format!("{scheme}://{a}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "{scheme}://127.0.0.1:{}",
+                    self.settings.remote_api.preferred_port
+                )
+            })
     }
 
     pub fn persist_and_emit(&mut self, cx: &mut Context<Self>) {
@@ -292,11 +365,16 @@ fn render_harness_rows(
         .into_any_element()
 }
 
-/// Dialog view wrapping `gpui_kit::component::setting::Settings` with all 9 categories.
+/// Dialog view wrapping `gpui_kit::component::setting::Settings` with all 10 categories.
 pub struct SettingsDialogView {
     controller: Entity<SettingsController>,
     open_nonce: u64,
     harness_search: Entity<InputState>,
+    api_key_label_input: Entity<InputState>,
+    remote_name_input: Entity<InputState>,
+    remote_url_input: Entity<InputState>,
+    remote_key_input: Entity<InputState>,
+    remote_ca_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -310,6 +388,19 @@ impl SettingsDialogView {
     ) -> Self {
         let harness_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter coding agents…"));
+        let api_key_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. laptop or ci-runner"));
+        let remote_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. bastion"));
+        let remote_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://db.internal:28431"));
+        let remote_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("qdx_ak_...")
+                .masked(true)
+        });
+        let remote_ca_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional CA cert PEM path"));
         let search_sub = cx.subscribe_in(&harness_search, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -319,6 +410,11 @@ impl SettingsDialogView {
             controller,
             open_nonce,
             harness_search,
+            api_key_label_input,
+            remote_name_input,
+            remote_url_input,
+            remote_key_input,
+            remote_ca_input,
             _subscriptions: vec![search_sub],
         }
     }
@@ -1454,9 +1550,982 @@ impl SettingsDialogView {
                     ),
             );
 
-        // 9. About
+        // 9. Remote Access (Host API server, scoped API keys, Remote qdx Hosts client federation)
+        let remote_access = SettingPage::new("Remote Access")
+            .icon(Icon::new(LucideIcon::Globe))
+            .default_open(state.default_page_ix == 8)
+            .group(
+                SettingGroup::new()
+                    .title("Remote API Server (Host)")
+                    .item(
+                        SettingItem::new(
+                            "Enable Remote API Server",
+                            SettingField::switch(
+                                {
+                                    let c = ctrl.clone();
+                                    move |cx| c.read(cx).settings.remote_api.enabled
+                                },
+                                {
+                                    let c = ctrl.clone();
+                                    move |val, cx| {
+                                        c.update(cx, |s, cx| {
+                                            s.settings.remote_api.enabled = val;
+                                            let _ = s.store.save(&s.settings);
+                                            cx.emit(SettingsControllerEvent::SettingsChanged(
+                                                s.settings.clone(),
+                                            ));
+                                            cx.emit(SettingsControllerEvent::ToggleRemoteApiDaemon(
+                                                val,
+                                            ));
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            )
+                            .default_value(false),
+                        )
+                        .description("Expose local connections via `/api/v1` for other qdx instances using scoped API keys.")
+                        .keywords(["remote", "api", "serve", "host"]),
+                    )
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            move |_, _, cx| {
+                                let snap = c.read(cx).clone_snapshot();
+                                let endpoint = c.read(cx).remote_api_endpoint();
+                                let status_text = match &snap.remote_api_running_addr {
+                                    Some(addr) => format!(
+                                        "Remote API listening on {addr} ({} active request(s))",
+                                        snap.remote_api_active_clients
+                                    ),
+                                    None => "Remote API server is stopped (CLI ready via `qdx serve`)".into(),
+                                };
+                                let c_copy = c.clone();
+                                let c_yaml = c.clone();
+                                let ep_copy = endpoint.clone();
+
+                                v_flex()
+                                    .gap_2()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(div().size_2().rounded_full().bg(
+                                                        if snap.remote_api_running_addr.is_some() {
+                                                            cx.theme().success
+                                                        } else {
+                                                            cx.theme().danger
+                                                        },
+                                                    ))
+                                                    .child(div().text_xs().child(status_text)),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("remote-api-copy-url")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .icon(
+                                                                Icon::new(LucideIcon::Copy).xsmall(),
+                                                            )
+                                                            .label("Copy URL")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        ep_copy.clone(),
+                                                                    ),
+                                                                );
+                                                                c_copy.update(cx, |s, cx| {
+                                                                    s.remote_api_status_note = Some(format!(
+                                                                        "Copied {endpoint} to clipboard"
+                                                                    ));
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("remote-api-export-yaml")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .icon(
+                                                                Icon::new(LucideIcon::Download)
+                                                                    .xsmall(),
+                                                            )
+                                                            .label("Export qdx-server.yaml")
+                                                            .on_click(move |_, _, cx| {
+                                                                c_yaml.update(cx, |s, cx| {
+                                                                    match export_current_server_yaml(
+                                                                        &s.settings.remote_api,
+                                                                        &s.profiles,
+                                                                        &s.api_keys,
+                                                                    ) {
+                                                                        Ok(yaml) => {
+                                                                            let dest = dirs::download_dir()
+                                                                                .unwrap_or_else(|| {
+                                                                                    s.profile_store
+                                                                                        .config_dir()
+                                                                                        .to_path_buf()
+                                                                                })
+                                                                                .join("qdx-server.yaml");
+                                                                            let _ = std::fs::write(&dest, yaml.as_bytes());
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(yaml),
+                                                                            );
+                                                                            s.remote_api_status_note = Some(format!(
+                                                                                "Exported qdx-server.yaml to {} (copied to clipboard)",
+                                                                                dest.display()
+                                                                            ));
+                                                                        }
+                                                                        Err(err) => {
+                                                                            s.remote_api_status_note =
+                                                                                Some(err.to_string());
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(snap.remote_api_status_note.clone(), |col, note| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(note),
+                                        )
+                                    })
+                            }
+                        })
+                        .keywords(["status", "yaml", "export", "url"]),
+                    )
+                    .item(
+                        SettingItem::new(
+                            "Preferred Port",
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 1024.0,
+                                    max: 65535.0,
+                                    step: 1.0,
+                                },
+                                {
+                                    let c = ctrl.clone();
+                                    move |cx| f64::from(c.read(cx).settings.remote_api.preferred_port)
+                                },
+                                {
+                                    let c = ctrl.clone();
+                                    move |val, cx| {
+                                        c.update(cx, |s, cx| {
+                                            s.settings.remote_api.preferred_port =
+                                                val.round().clamp(1024.0, 65535.0) as u16;
+                                            s.persist_and_emit(cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .default_value(f64::from(DEFAULT_REMOTE_API_PORT)),
+                        )
+                        .description("Default 28431. Automatically falls back if occupied."),
+                    )
+                    .item(
+                        SettingItem::new(
+                            "Allow remote access (TLS)",
+                            SettingField::switch(
+                                {
+                                    let c = ctrl.clone();
+                                    move |cx| c.read(cx).settings.remote_api.allow_remote_tls
+                                },
+                                {
+                                    let c = ctrl.clone();
+                                    move |val, cx| {
+                                        c.update(cx, |s, cx| {
+                                            s.settings.remote_api.allow_remote_tls = val;
+                                            s.persist_and_emit(cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .default_value(false),
+                        )
+                        .description("OFF binds strictly to 127.0.0.1. Enable to bind 0.0.0.0 with a self-signed TLS cert."),
+                    )
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            move |_, _, cx| {
+                                let snap = c.read(cx).clone_snapshot();
+                                if !snap.settings.remote_api.allow_remote_tls {
+                                    return div().into_any_element();
+                                }
+                                let c_cert = c.clone();
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Export public TLS cert PEM for remote qdx clients"),
+                                    )
+                                    .child(
+                                        Button::new("remote-api-export-cert")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Export Certificate…")
+                                            .on_click(move |_, _, cx| {
+                                                c_cert.update(cx, |s, cx| {
+                                                    let dir = s.profile_store.config_dir();
+                                                    let dest = dirs::download_dir()
+                                                        .unwrap_or_else(|| dir.to_path_buf())
+                                                        .join("qdx-remote-cert.pem");
+                                                    match export_remote_public_cert(
+                                                        dir,
+                                                        &s.settings.remote_api.tls_sans,
+                                                        &dest,
+                                                    ) {
+                                                        Ok(p) => {
+                                                            s.remote_api_status_note = Some(format!(
+                                                                "Exported remote public cert to {}",
+                                                                p.display()
+                                                            ));
+                                                        }
+                                                        Err(err) => {
+                                                            s.remote_api_status_note =
+                                                                Some(err.to_string());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element()
+                            }
+                        })
+                        .keywords(["certificate", "tls", "pem"]),
+                    )
+                    .item(
+                        SettingItem::new(
+                            "Allow insecure HTTP (reverse proxy)",
+                            SettingField::switch(
+                                {
+                                    let c = ctrl.clone();
+                                    move |cx| c.read(cx).settings.remote_api.allow_insecure_http
+                                },
+                                {
+                                    let c = ctrl.clone();
+                                    move |val, cx| {
+                                        c.update(cx, |s, cx| {
+                                            s.settings.remote_api.allow_insecure_http = val;
+                                            s.persist_and_emit(cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .default_value(false),
+                        )
+                        .description("Allow non-loopback plain HTTP when terminating TLS at nginx, Caddy, or Tailscale."),
+                    ),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("API Keys")
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            let label_input = self.api_key_label_input.clone();
+                            move |_, _window, cx| {
+                                let snap = c.read(cx).clone_snapshot();
+                                let local_profiles: Vec<ConnectionProfile> = snap
+                                    .profiles
+                                    .iter()
+                                    .filter(|p| !p.is_remote())
+                                    .cloned()
+                                    .collect();
+                                let c_all = c.clone();
+                                let c_wr = c.clone();
+                                let c_create = c.clone();
+                                let lbl_in = label_input.clone();
+
+                                v_flex()
+                                    .gap_2()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().child(
+                                                    Input::new(&label_input)
+                                                        .id("remote-api-key-label")
+                                                        .small(),
+                                                ),
+                                            )
+                                            .child({
+                                                let btn = Button::new("remote-api-key-all-toggle")
+                                                    .xsmall()
+                                                    .label(if snap.new_key_all_connections {
+                                                        "Scope: All connections"
+                                                    } else {
+                                                        "Scope: Selected"
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        c_all.update(cx, |s, cx| {
+                                                            s.new_key_all_connections =
+                                                                !s.new_key_all_connections;
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                if snap.new_key_all_connections {
+                                                    btn.outline()
+                                                } else {
+                                                    btn.ghost()
+                                                }
+                                            })
+                                            .child({
+                                                let btn = Button::new("remote-api-key-write-toggle")
+                                                    .xsmall()
+                                                    .label(if snap.new_key_allow_write {
+                                                        "Read / Write"
+                                                    } else {
+                                                        "Read-only"
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        c_wr.update(cx, |s, cx| {
+                                                            s.new_key_allow_write =
+                                                                !s.new_key_allow_write;
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                if snap.new_key_allow_write {
+                                                    btn.outline()
+                                                } else {
+                                                    btn.ghost()
+                                                }
+                                            })
+                                            .child(
+                                                Button::new("remote-api-key-create")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .icon(Icon::new(LucideIcon::Plus).xsmall())
+                                                    .label("Create Key")
+                                                    .on_click(move |_, window, cx| {
+                                                        let raw_label = lbl_in.read(cx).value().to_string();
+                                                        let label = if raw_label.trim().is_empty() {
+                                                            "remote-client".to_string()
+                                                        } else {
+                                                            raw_label.trim().to_string()
+                                                        };
+                                                        let mut created_ok = false;
+                                                        c_create.update(cx, |s, cx| {
+                                                            let conns = if s.new_key_all_connections {
+                                                                vec!["*".to_string()]
+                                                            } else {
+                                                                s.new_key_selected_connections
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .collect()
+                                                            };
+                                                            if !s.new_key_all_connections && conns.is_empty() {
+                                                                s.remote_api_status_note = Some(
+                                                                    "Select at least one connection or switch to All connections.".into(),
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            }
+                                                            match s.api_key_store.create(CreateApiKeyRequest {
+                                                                id: None,
+                                                                label,
+                                                                connections: conns,
+                                                                allow_write: s.new_key_allow_write,
+                                                                max_rows: None,
+                                                                timeout_ms: None,
+                                                                expires_at: None,
+                                                            }) {
+                                                                Ok(created) => {
+                                                                    s.newly_created_api_key = Some(created);
+                                                                    s.refresh_api_keys();
+                                                                    created_ok = true;
+                                                                }
+                                                                Err(err) => {
+                                                                    s.remote_api_status_note =
+                                                                        Some(err.to_string());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                        if created_ok {
+                                                            lbl_in.update(cx, |i, cx| {
+                                                                i.set_value("", window, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when(!snap.new_key_all_connections, |col| {
+                                        col.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Allowed connections:"),
+                                                )
+                                                .children(local_profiles.iter().map(|p| {
+                                                    let name = p.name.clone();
+                                                    let selected = snap
+                                                        .new_key_selected_connections
+                                                        .contains(&name);
+                                                    let c_chip = c.clone();
+                                                    let btn = Button::new(SharedString::from(format!(
+                                                        "key-scope-chip-{name}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label(name.clone())
+                                                    .on_click(move |_, _, cx| {
+                                                        c_chip.update(cx, |s, cx| {
+                                                            if !s
+                                                                .new_key_selected_connections
+                                                                .remove(&name)
+                                                            {
+                                                                s.new_key_selected_connections
+                                                                    .insert(name.clone());
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                    if selected {
+                                                        btn.outline()
+                                                    } else {
+                                                        btn.ghost()
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .when_some(snap.newly_created_api_key.clone(), |col, created| {
+                                        let raw = created.raw_key.expose().to_string();
+                                        let raw_copy = raw.clone();
+                                        let c_dis = c.clone();
+                                        let c_cp = c.clone();
+                                        col.child(
+                                            v_flex()
+                                                .gap_1p5()
+                                                .p_2p5()
+                                                .rounded(cx.theme().radius_lg)
+                                                .border_1()
+                                                .border_color(cx.theme().primary)
+                                                .bg(cx.theme().background)
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(format!(
+                                                            "New API Key '{}' created — copy now (shown once):",
+                                                            created.record.label
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .p_1p5()
+                                                        .rounded(cx.theme().radius)
+                                                        .bg(cx.theme().group_box)
+                                                        .text_xs()
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .child(raw),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            Button::new("copy-new-api-key-btn")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .icon(
+                                                                    Icon::new(LucideIcon::Copy)
+                                                                        .xsmall(),
+                                                                )
+                                                                .label("Copy Key")
+                                                                .on_click(move |_, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            raw_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    c_cp.update(cx, |s, cx| {
+                                                                        s.remote_api_status_note = Some(
+                                                                            "Copied API key to clipboard".into(),
+                                                                        );
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("dismiss-new-api-key-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Dismiss")
+                                                                .on_click(move |_, _, cx| {
+                                                                    c_dis.update(cx, |s, cx| {
+                                                                        s.newly_created_api_key = None;
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    .child(if snap.api_keys.is_empty() {
+                                        div()
+                                            .p_2()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("No API keys yet. Create one above to let another qdx instance connect.")
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .w_full()
+                                            .rounded(cx.theme().radius_lg)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().background)
+                                            .overflow_hidden()
+                                            .children(snap.api_keys.iter().enumerate().map(|(ix, key)| {
+                                                let id_toggle = key.id.clone();
+                                                let id_revoke = key.id.clone();
+                                                let enabled = key.enabled;
+                                                let c_tog = c.clone();
+                                                let c_rev = c.clone();
+                                                let scope_text = if key.is_all_connections() {
+                                                    "All connections".to_string()
+                                                } else {
+                                                    key.connections.join(", ")
+                                                };
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .when(ix > 0, |row| {
+                                                        row.border_t_1().border_color(cx.theme().border)
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .child(key.label.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded(cx.theme().radius)
+                                                                            .bg(cx.theme().muted)
+                                                                            .text_xs()
+                                                                            .font_family(
+                                                                                cx.theme().mono_font_family.clone(),
+                                                                            )
+                                                                            .child(key.key_prefix.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded(cx.theme().radius)
+                                                                            .bg(cx.theme().muted)
+                                                                            .text_xs()
+                                                                            .text_color(if key.allow_write {
+                                                                                cx.theme().warning
+                                                                            } else {
+                                                                                cx.theme().muted_foreground
+                                                                            })
+                                                                            .child(if key.allow_write {
+                                                                                "Read/Write"
+                                                                            } else {
+                                                                                "Read-only"
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "Scope: {scope_text} · {}",
+                                                                        if enabled { "Active" } else { "Disabled" }
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .child(
+                                                                Button::new(SharedString::from(format!(
+                                                                    "api-key-toggle-{}",
+                                                                    key.id
+                                                                )))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label(if enabled { "Disable" } else { "Enable" })
+                                                                .on_click(move |_, _, cx| {
+                                                                    c_tog.update(cx, |s, cx| {
+                                                                        let _ = s.api_key_store.update(
+                                                                            &id_toggle,
+                                                                            UpdateApiKeyRequest {
+                                                                                enabled: Some(!enabled),
+                                                                                ..Default::default()
+                                                                            },
+                                                                        );
+                                                                        s.refresh_api_keys();
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                Button::new(SharedString::from(format!(
+                                                                    "api-key-revoke-{}",
+                                                                    key.id
+                                                                )))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(Icon::new(LucideIcon::Trash).xsmall())
+                                                                .tooltip("Revoke API key")
+                                                                .on_click(move |_, _, cx| {
+                                                                    c_rev.update(cx, |s, cx| {
+                                                                        let _ = s.api_key_store.revoke(&id_revoke);
+                                                                        s.refresh_api_keys();
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            ),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    })
+                            }
+                        })
+                        .keywords(["api key", "token", "scope", "write", "revoke"]),
+                    ),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("Remote qdx Hosts (Client)")
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            let r_name = self.remote_name_input.clone();
+                            let r_url = self.remote_url_input.clone();
+                            let r_key = self.remote_key_input.clone();
+                            let r_ca = self.remote_ca_input.clone();
+                            move |_, _window, cx| {
+                                let snap = c.read(cx).clone_snapshot();
+                                let c_insec = c.clone();
+                                let c_add = c.clone();
+                                let c_sync = c.clone();
+                                let c_exp = c.clone();
+                                let in_name = r_name.clone();
+                                let in_url = r_url.clone();
+                                let in_key = r_key.clone();
+                                let in_ca = r_ca.clone();
+
+                                v_flex()
+                                    .gap_2()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(140.0))
+                                                    .child(Input::new(&r_name).id("remote-host-name").small()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&r_url).id("remote-host-url").small()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&r_key).id("remote-host-key").small()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&r_ca).id("remote-host-ca").small()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child({
+                                                        let btn = Button::new("remote-host-insecure-toggle")
+                                                            .xsmall()
+                                                            .label(if snap.new_remote_insecure_tls {
+                                                                "TLS Verify: Skipped (dev)"
+                                                            } else {
+                                                                "TLS Verify: Strict"
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                c_insec.update(cx, |s, cx| {
+                                                                    s.new_remote_insecure_tls =
+                                                                        !s.new_remote_insecure_tls;
+                                                                    cx.notify();
+                                                                });
+                                                            });
+                                                        if snap.new_remote_insecure_tls {
+                                                            btn.outline()
+                                                        } else {
+                                                            btn.ghost()
+                                                        }
+                                                    })
+                                                    .child(
+                                                        Button::new("remote-hosts-sync-all")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .icon(
+                                                                Icon::new(LucideIcon::RefreshCw)
+                                                                    .xsmall(),
+                                                            )
+                                                            .label("Sync All")
+                                                            .on_click(move |_, _, cx| {
+                                                                c_sync.update(cx, |_, cx| {
+                                                                    cx.emit(SettingsControllerEvent::SyncRemotes);
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("remote-hosts-export-yaml")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .icon(
+                                                                Icon::new(LucideIcon::Download)
+                                                                    .xsmall(),
+                                                            )
+                                                            .label("Export remotes.yaml")
+                                                            .on_click(move |_, _, cx| {
+                                                                c_exp.update(cx, |s, cx| {
+                                                                    let Some(rs) = &s.remote_store else {
+                                                                        return;
+                                                                    };
+                                                                    match rs.export_yaml() {
+                                                                        Ok(yaml) => {
+                                                                            let dest = dirs::download_dir()
+                                                                                .unwrap_or_else(|| {
+                                                                                    s.profile_store
+                                                                                        .config_dir()
+                                                                                        .to_path_buf()
+                                                                                })
+                                                                                .join("remotes.yaml");
+                                                                            let _ = std::fs::write(&dest, yaml.as_bytes());
+                                                                            cx.write_to_clipboard(
+                                                                                ClipboardItem::new_string(yaml),
+                                                                            );
+                                                                            s.remote_client_status_note = Some(format!(
+                                                                                "Exported remotes.yaml to {} (copied to clipboard)",
+                                                                                dest.display()
+                                                                            ));
+                                                                        }
+                                                                        Err(err) => {
+                                                                            s.remote_client_status_note =
+                                                                                Some(err.to_string());
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("remote-host-add-btn")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .icon(Icon::new(LucideIcon::Plus).xsmall())
+                                                    .label("Add Remote")
+                                                    .on_click(move |_, window, cx| {
+                                                        let name = in_name.read(cx).value().trim().to_string();
+                                                        let url = in_url.read(cx).value().trim().to_string();
+                                                        let key = in_key.read(cx).value().trim().to_string();
+                                                        let ca = in_ca.read(cx).value().trim().to_string();
+                                                        let mut added_ok = false;
+                                                        c_add.update(cx, |s, cx| {
+                                                            let Some(rs) = &s.remote_store else {
+                                                                s.remote_client_status_note = Some(
+                                                                    "Remote host store unavailable".into(),
+                                                                );
+                                                                cx.notify();
+                                                                return;
+                                                            };
+                                                            match rs.add_remote(AddRemoteHostRequest {
+                                                                name: name.clone(),
+                                                                url,
+                                                                api_key: (!key.is_empty())
+                                                                    .then(|| SecretString::new(key)),
+                                                                api_key_env: None,
+                                                                ca_cert_path: (!ca.is_empty()).then_some(ca),
+                                                                insecure_skip_verify: s.new_remote_insecure_tls,
+                                                                replace: true,
+                                                            }) {
+                                                                Ok(_) => {
+                                                                    s.refresh_remotes();
+                                                                    s.remote_client_status_note = Some(format!(
+                                                                        "Saved remote '{name}' — syncing connections…"
+                                                                    ));
+                                                                    added_ok = true;
+                                                                    cx.emit(SettingsControllerEvent::RemotesChanged);
+                                                                    cx.emit(SettingsControllerEvent::SyncRemotes);
+                                                                }
+                                                                Err(err) => {
+                                                                    s.remote_client_status_note =
+                                                                        Some(err.to_string());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                        if added_ok {
+                                                            in_name.update(cx, |i, cx| i.set_value("", window, cx));
+                                                            in_url.update(cx, |i, cx| i.set_value("", window, cx));
+                                                            in_key.update(cx, |i, cx| i.set_value("", window, cx));
+                                                            in_ca.update(cx, |i, cx| i.set_value("", window, cx));
+                                                        }
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(snap.remote_client_status_note.clone(), |col, note| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(note),
+                                        )
+                                    })
+                                    .child(if snap.remotes.is_empty() {
+                                        div()
+                                            .p_2()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("No remote qdx hosts configured yet.")
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .w_full()
+                                            .rounded(cx.theme().radius_lg)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(cx.theme().background)
+                                            .overflow_hidden()
+                                            .children(snap.remotes.iter().enumerate().map(|(ix, rem)| {
+                                                let sync_info = snap
+                                                    .remote_sync_results
+                                                    .iter()
+                                                    .find(|r| r.remote_name == rem.name);
+                                                let subtitle = match sync_info {
+                                                    Some(r) if r.ok => format!(
+                                                        "{} · {} connection(s) ({} ms)",
+                                                        rem.url,
+                                                        r.connections.len(),
+                                                        r.latency_ms
+                                                    ),
+                                                    Some(r) => format!(
+                                                        "{} · Sync failed: {}",
+                                                        rem.url,
+                                                        r.error.as_deref().unwrap_or("error")
+                                                    ),
+                                                    None => format!("{} · Not synced yet", rem.url),
+                                                };
+                                                let rem_remove = rem.name.clone();
+                                                let c_rm = c.clone();
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .when(ix > 0, |row| {
+                                                        row.border_t_1().border_color(cx.theme().border)
+                                                    })
+                                                    .child(
+                                                        v_flex()
+                                                            .gap_0()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child(rem.name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .truncate()
+                                                                    .child(subtitle),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "remote-host-remove-{}",
+                                                            rem.name
+                                                        )))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(Icon::new(LucideIcon::Trash).xsmall())
+                                                        .tooltip("Remove remote host")
+                                                        .on_click(move |_, _, cx| {
+                                                            c_rm.update(cx, |s, cx| {
+                                                                if let Some(rs) = &s.remote_store {
+                                                                    let _ = rs.remove_remote(&rem_remove);
+                                                                }
+                                                                s.refresh_remotes();
+                                                                cx.emit(SettingsControllerEvent::RemotesChanged);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    })
+                            }
+                        })
+                        .keywords(["remotes.yaml", "federation", "sync", "client"]),
+                    ),
+            );
+
+        // 10. About
         let about = SettingPage::new("About")
             .icon(Icon::new(LucideIcon::Info))
+            .default_open(state.default_page_ix == 9)
             .group(
                 SettingGroup::new()
                     .title("qdx — Universal Database Workbench")
@@ -1483,6 +2552,7 @@ impl SettingsDialogView {
             connections,
             keymap,
             mcp,
+            remote_access,
             about,
         ]
     }
@@ -1496,6 +2566,18 @@ impl SettingsController {
             mcp_running_addr: self.mcp_running_addr.clone(),
             mcp_active_clients: self.mcp_active_clients,
             mcp_status_note: self.mcp_status_note.clone(),
+            remote_api_running_addr: self.remote_api_running_addr.clone(),
+            remote_api_active_clients: self.remote_api_active_clients,
+            remote_api_status_note: self.remote_api_status_note.clone(),
+            api_keys: self.api_keys.clone(),
+            newly_created_api_key: self.newly_created_api_key.clone(),
+            new_key_all_connections: self.new_key_all_connections,
+            new_key_selected_connections: self.new_key_selected_connections.clone(),
+            new_key_allow_write: self.new_key_allow_write,
+            remotes: self.remotes.clone(),
+            remote_sync_results: self.remote_sync_results.clone(),
+            new_remote_insecure_tls: self.new_remote_insecure_tls,
+            remote_client_status_note: self.remote_client_status_note.clone(),
             activity_drawer_open: self.activity_drawer_open,
             manual_snippet_open: self.manual_snippet_open,
             more_agents_open: self.more_agents_open,
@@ -1513,6 +2595,18 @@ struct ControllerSnapshot {
     mcp_running_addr: Option<String>,
     mcp_active_clients: usize,
     mcp_status_note: Option<String>,
+    remote_api_running_addr: Option<String>,
+    remote_api_active_clients: usize,
+    remote_api_status_note: Option<String>,
+    api_keys: Vec<ApiKeyRecord>,
+    newly_created_api_key: Option<CreatedApiKey>,
+    new_key_all_connections: bool,
+    new_key_selected_connections: BTreeSet<String>,
+    new_key_allow_write: bool,
+    remotes: Vec<RemoteHostConfig>,
+    remote_sync_results: Vec<RemoteSyncResult>,
+    new_remote_insecure_tls: bool,
+    remote_client_status_note: Option<String>,
     activity_drawer_open: bool,
     manual_snippet_open: bool,
     more_agents_open: bool,

@@ -12,6 +12,7 @@ qdx-core = { path = "../qdx-core" }
 qdx-mcp = { path = "../qdx-mcp" }
 qdx-mongo = { path = "../qdx-mongo" }
 qdx-pg = { path = "../qdx-pg" }
+qdx-remote = { path = "../qdx-remote" }
 qdx-ui = { path = "../qdx-ui" }
 tokio.workspace = true
 tracing-subscriber.workspace = true

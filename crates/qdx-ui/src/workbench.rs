@@ -21,12 +21,16 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use qdx_core::{
-    AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue, DraftStatus,
-    DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore,
-    QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore, SchemaTree,
-    SettingsStore, StagedEditBatch, classify_query, substitute_named_params,
+    ApiKeyStore, AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue,
+    DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
+    ProfileStore, QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore,
+    SchemaTree, SettingsStore, StagedEditBatch, classify_query, substitute_named_params,
 };
 use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
+use qdx_remote::{
+    RemoteApiDaemonHandle, RemoteServerConfig, TlsConfig as RemoteTlsConfig,
+    start_remote_api_daemon,
+};
 
 use crate::actions::{
     CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, KEY_CONTEXT, NewConnection,
@@ -59,6 +63,7 @@ pub struct WorkbenchView {
     saved_query_store: Arc<SavedQueryStore>,
     history_store: Arc<HistoryStore>,
     mcp_daemon: Option<McpDaemonHandle>,
+    remote_api_daemon: Option<RemoteApiDaemonHandle>,
 
     profiles: Vec<ConnectionProfile>,
     active_profile: Option<String>,
@@ -110,7 +115,9 @@ impl WorkbenchView {
         let draft_store = Arc::new(DraftStore::with_dir(&config_dir));
         let saved_query_store = Arc::new(SavedQueryStore::with_dir(&config_dir));
         let history_store = Arc::new(HistoryStore::with_dir(&config_dir));
-        let profiles = store.list_profiles().unwrap_or_default();
+        let mut profiles = store.list_profiles().unwrap_or_default();
+        profiles.extend(manager.cached_remote_profiles());
+        let remote_store = manager.remote_store().cloned();
         let active_profile = profiles
             .iter()
             .find(|p| p.env == EnvironmentTag::Local)
@@ -138,6 +145,7 @@ impl WorkbenchView {
                 settings.clone(),
                 settings_store.clone(),
                 store.clone(),
+                remote_store,
                 profiles.clone(),
             )
         });
@@ -163,6 +171,16 @@ impl WorkbenchView {
                 }
                 SettingsControllerEvent::ToggleMcpDaemon(enabled) => {
                     this.toggle_mcp_daemon(*enabled, cx);
+                }
+                SettingsControllerEvent::ToggleRemoteApiDaemon(enabled) => {
+                    this.toggle_remote_api_daemon(*enabled, cx);
+                }
+                SettingsControllerEvent::SyncRemotes => {
+                    this.sync_remotes_async(cx);
+                }
+                SettingsControllerEvent::RemotesChanged => {
+                    this.reload_profiles();
+                    this.sync_sidebar(cx);
                 }
                 SettingsControllerEvent::OpenImportDbeaver => {
                     this.open_dbeaver_import_dialog(window, cx);
@@ -221,6 +239,9 @@ impl WorkbenchView {
                 }
                 SidebarEvent::RefreshSchema => {
                     this.refresh_active_schema(window, cx);
+                }
+                SidebarEvent::SyncRemotes => {
+                    this.sync_remotes_async(cx);
                 }
                 SidebarEvent::ListPrefsChanged {
                     group_by,
@@ -327,6 +348,7 @@ impl WorkbenchView {
             saved_query_store,
             history_store,
             mcp_daemon: None,
+            remote_api_daemon: None,
             profiles,
             active_profile,
             active_database,
@@ -361,10 +383,38 @@ impl WorkbenchView {
         if view.settings.mcp.enabled {
             view.toggle_mcp_daemon(true, cx);
         }
+        if view.settings.remote_api.enabled {
+            view.toggle_remote_api_daemon(true, cx);
+        }
+        if view
+            .manager
+            .remote_store()
+            .and_then(|rs| rs.list_remotes().ok())
+            .is_some_and(|list| list.iter().any(|r| r.enabled))
+        {
+            view.sync_remotes_async(cx);
+        }
         if let Some(first) = view.active_profile.clone() {
             view.select_profile(first, window, cx);
         }
         view
+    }
+
+    fn find_profile(&self, name: &str) -> Option<ConnectionProfile> {
+        if qdx_core::split_federated_name(name).is_some() {
+            self.profiles.iter().find(|p| p.name == name).cloned()
+        } else {
+            self.store
+                .get_profile(name)
+                .ok()
+                .or_else(|| self.profiles.iter().find(|p| p.name == name).cloned())
+        }
+    }
+
+    fn reload_profiles(&mut self) {
+        let mut profiles = self.store.list_profiles().unwrap_or_default();
+        profiles.extend(self.manager.cached_remote_profiles());
+        self.profiles = profiles;
     }
 
     fn active_profile_obj(&self) -> Option<&ConnectionProfile> {
@@ -602,7 +652,7 @@ impl WorkbenchView {
         tab.last_error = None;
         self.push_tabs_to_pane(window, cx);
 
-        let Ok(profile) = self.store.get_profile(&profile_name) else {
+        let Some(profile) = self.find_profile(&profile_name) else {
             return;
         };
         let policy = ExecutionPolicy::for_profile(&profile, false, Some(limit), None);
@@ -749,7 +799,7 @@ impl WorkbenchView {
             _ => None,
         };
 
-        let Ok(profile) = self.store.get_profile(&profile_name) else {
+        let Some(profile) = self.find_profile(&profile_name) else {
             return;
         };
         let classification: QueryClassification =
@@ -1031,7 +1081,7 @@ impl WorkbenchView {
             self.push_tabs_to_pane(window, cx);
             return;
         }
-        let draft_profile = self.store.get_profile(&draft.connection).ok();
+        let draft_profile = self.find_profile(&draft.connection);
         let driver = draft_profile
             .as_ref()
             .map_or(DriverKind::Postgres, |p| p.driver);
@@ -1098,7 +1148,7 @@ impl WorkbenchView {
         tab.last_error = None;
         self.push_tabs_to_pane(window, cx);
 
-        let Ok(profile) = self.store.get_profile(&profile_name) else {
+        let Some(profile) = self.find_profile(&profile_name) else {
             return;
         };
         let policy = ExecutionPolicy::for_profile(&profile, false, None, None);
@@ -1138,6 +1188,13 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                format!("'{name}' is a remote connection; database visibility is managed on the host."),
+                cx,
+            );
+            return;
+        }
         let Ok(current) = self.store.get_profile(&name) else {
             return;
         };
@@ -1145,7 +1202,7 @@ impl WorkbenchView {
             .store
             .set_show_all_databases(&name, !current.show_all_databases)
         {
-            self.profiles = self.store.list_profiles().unwrap_or_default();
+            self.reload_profiles();
             if self.active_profile.as_deref() == Some(name.as_str()) {
                 if !updated.show_all_databases {
                     self.available_databases.clear();
@@ -1171,11 +1228,18 @@ impl WorkbenchView {
     }
 
     fn toggle_readonly_for(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                format!("'{name}' is a remote connection; write permissions are enforced by the host API key & profile."),
+                cx,
+            );
+            return;
+        }
         let Ok(current) = self.store.get_profile(&name) else {
             return;
         };
         if let Ok(updated) = self.store.set_readonly(&name, !current.readonly) {
-            self.profiles = self.store.list_profiles().unwrap_or_default();
+            self.reload_profiles();
             self.sync_sidebar(cx);
             self.push_tabs_to_pane(window, cx);
             let msg = if updated.readonly {
@@ -1371,7 +1435,7 @@ impl WorkbenchView {
             ConnectionFormEvent::Saved(profile) => {
                 this.modal_subscription = None;
                 window.close_sheet(cx);
-                this.profiles = this.store.list_profiles().unwrap_or_default();
+                this.reload_profiles();
                 this.select_profile(profile.name.clone(), window, cx);
                 window.push_notification(format!("Saved connection '{}'", profile.name), cx);
             }
@@ -1405,6 +1469,13 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                format!("'{name}' is a remote connection; edit it on the host qdx instance."),
+                cx,
+            );
+            return;
+        }
         let Ok(profile) = self.store.get_profile(&name) else {
             window.push_notification(format!("Connection '{name}' not found"), cx);
             return;
@@ -1430,7 +1501,7 @@ impl WorkbenchView {
                         tab.driver = updated.driver;
                     }
                 }
-                this.profiles = this.store.list_profiles().unwrap_or_default();
+                this.reload_profiles();
                 let was_active = this.active_profile.as_deref() == Some(orig.as_str());
 
                 let manager = this.manager.clone();
@@ -1486,21 +1557,29 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(profile) = self.store.get_profile(&name) else {
+        let Some(profile) = self.find_profile(&name) else {
             return;
-        };
-        let secret = match self.store.resolve_secret(&name) {
-            Ok(s) => s,
-            Err(err) => {
-                window.push_notification(err.to_string(), cx);
-                return;
-            }
         };
         let manager = self.manager.clone();
         let prof_for_task = profile.clone();
-        let task = self.tokio.spawn(cx, async move {
-            manager.test_profile(&prof_for_task, &secret).await
-        });
+        let task = if profile.is_remote() {
+            let remote_name = name.clone();
+            self.tokio.spawn(cx, async move {
+                let driver = manager.get_or_connect(&remote_name).await?;
+                driver.health_check().await
+            })
+        } else {
+            let secret = match self.store.resolve_secret(&name) {
+                Ok(s) => s,
+                Err(err) => {
+                    window.push_notification(err.to_string(), cx);
+                    return;
+                }
+            };
+            self.tokio.spawn(cx, async move {
+                manager.test_profile(&prof_for_task, &secret).await
+            })
+        };
 
         cx.spawn_in(window, async move |_, cx| {
             let res = task.await;
@@ -1527,9 +1606,16 @@ impl WorkbenchView {
     }
 
     fn duplicate_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                format!("'{name}' is a remote connection and cannot be duplicated locally."),
+                cx,
+            );
+            return;
+        }
         match self.store.duplicate_profile(&name) {
             Ok(copy) => {
-                self.profiles = self.store.list_profiles().unwrap_or_default();
+                self.reload_profiles();
                 self.sync_sidebar(cx);
                 window.push_notification(format!("Duplicated '{}' as '{}'", name, copy.name), cx);
             }
@@ -1540,7 +1626,7 @@ impl WorkbenchView {
     }
 
     fn copy_profile_info(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(profile) = self.store.get_profile(&name) else {
+        let Some(profile) = self.find_profile(&name) else {
             return;
         };
         let info = qdx_core::build_uri_from_fields(
@@ -1572,6 +1658,13 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                "Remove the remote host in Settings → Remote Access to unlink its connections.",
+                cx,
+            );
+            return;
+        }
         let view_entity = cx.entity();
         let name_title = name.clone();
         window.open_alert_dialog(cx, move |alert, _, cx| {
@@ -1639,7 +1732,7 @@ impl WorkbenchView {
             self.active_tab_ix = self.tabs.len() - 1;
         }
 
-        self.profiles = self.store.list_profiles().unwrap_or_default();
+        self.reload_profiles();
         if self.active_profile.as_deref() == Some(name.as_str()) {
             let next = self
                 .profiles
@@ -1678,7 +1771,7 @@ impl WorkbenchView {
             DbeaverImportEvent::Imported(report) => {
                 this.modal_subscription = None;
                 window.close_dialog(cx);
-                this.profiles = this.store.list_profiles().unwrap_or_default();
+                this.reload_profiles();
                 if let Some(first_name) = report.imported.first().cloned() {
                     this.select_profile(first_name, window, cx);
                 } else {
@@ -1715,12 +1808,26 @@ impl WorkbenchView {
             .mcp_daemon
             .as_ref()
             .map_or(0, McpDaemonHandle::active_clients);
+        let remote_api_addr = self
+            .remote_api_daemon
+            .as_ref()
+            .map(|d| d.bound_addr().to_string());
+        let remote_api_clients = self
+            .remote_api_daemon
+            .as_ref()
+            .map_or(0, RemoteApiDaemonHandle::active_clients);
+        let remote_sync_results = self.manager.cached_sync_results();
         let profiles = self.profiles.clone();
         self.settings_controller.update(cx, |ctrl, cx| {
             ctrl.profiles = profiles;
             ctrl.default_page_ix = default_page_ix;
             ctrl.mcp_running_addr = running_addr;
             ctrl.mcp_active_clients = active_clients;
+            ctrl.remote_api_running_addr = remote_api_addr;
+            ctrl.remote_api_active_clients = remote_api_clients;
+            ctrl.remote_sync_results = remote_sync_results;
+            ctrl.refresh_api_keys();
+            ctrl.refresh_remotes();
             ctrl.refresh_activity(cx);
         });
         self.settings_open_nonce = self.settings_open_nonce.wrapping_add(1);
@@ -1793,6 +1900,106 @@ impl WorkbenchView {
                         cx.notify();
                     });
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_remote_api_daemon(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if !enable {
+            if let Some(handle) = self.remote_api_daemon.take() {
+                handle.shutdown();
+            }
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.remote_api_running_addr = None;
+                ctrl.remote_api_active_clients = 0;
+                cx.notify();
+            });
+            return;
+        }
+
+        if self.remote_api_daemon.is_some() {
+            return;
+        }
+
+        let ip = if self.settings.remote_api.allow_remote_tls
+            || self.settings.remote_api.allow_insecure_http
+        {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let bind = SocketAddr::new(ip, self.settings.remote_api.preferred_port);
+        let tls = if self.settings.remote_api.allow_remote_tls {
+            RemoteTlsConfig::AutoSelfSigned {
+                extra_sans: self.settings.remote_api.tls_sans.clone(),
+            }
+        } else {
+            RemoteTlsConfig::Disabled
+        };
+        let config_dir = self.store.config_dir().to_path_buf();
+        let cfg = RemoteServerConfig {
+            bind,
+            tls,
+            allow_insecure_http: self.settings.remote_api.allow_insecure_http,
+            allow_port_fallback: true,
+            exposed_connections: Vec::new(),
+            default_max_rows: self.settings.remote_api.default_max_rows.max(1),
+            default_timeout_ms: self.settings.remote_api.default_timeout_ms.max(100),
+            static_api_keys: Vec::new(),
+            dynamic_key_store: Some(Arc::new(ApiKeyStore::with_dir(&config_dir))),
+            config_dir: Some(config_dir),
+        };
+        let store = self.store.clone();
+        let manager = self.manager.clone();
+        let task = self
+            .tokio
+            .spawn(cx, async move { start_remote_api_daemon(cfg, store, manager).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(handle) => {
+                    let addr = handle.bound_addr().to_string();
+                    view.remote_api_daemon = Some(handle);
+                    view.settings_controller.update(cx, |ctrl, cx| {
+                        ctrl.remote_api_running_addr = Some(addr);
+                        ctrl.remote_api_status_note = None;
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    view.settings_controller.update(cx, |ctrl, cx| {
+                        ctrl.remote_api_status_note = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_remotes_async(&mut self, cx: &mut Context<Self>) {
+        let manager = self.manager.clone();
+        let task = self
+            .tokio
+            .spawn(cx, async move { manager.sync_remotes().await });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.reload_profiles();
+                view.sync_sidebar(cx);
+                let total_conns: usize = results.iter().map(|r| r.connections.len()).sum();
+                let failed = results.iter().filter(|r| !r.ok).count();
+                view.settings_controller.update(cx, |ctrl, cx| {
+                    ctrl.remote_sync_results = results;
+                    ctrl.refresh_remotes();
+                    ctrl.remote_client_status_note = Some(if failed > 0 {
+                        format!("Synced remotes: {total_conns} connection(s), {failed} failed")
+                    } else {
+                        format!("Synced remotes: {total_conns} connection(s) discovered")
+                    });
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -2043,6 +2250,44 @@ impl Render for WorkbenchView {
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_settings_dialog(7, window, cx);
+                                        }))
+                                })
+                                .child({
+                                    let api_on = self.remote_api_daemon.is_some();
+                                    Button::new("titlebar-open-remote-api")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip(if api_on {
+                                            "Remote API Server: On — Open Remote Access Settings"
+                                        } else {
+                                            "Remote API Server: Off — Open Remote Access Settings"
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("titlebar-remote-api-indicator")
+                                                        .size_2()
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .bg(if api_on {
+                                                            cx.theme().success
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        })
+                                                        .test_support(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child("API"),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings_dialog(8, window, cx);
                                         }))
                                 })
                                 .child(

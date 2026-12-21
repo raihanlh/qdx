@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod api_keys;
 pub mod dbeaver;
 pub mod drafts;
 pub mod driver;
@@ -10,12 +11,17 @@ pub mod model;
 pub mod params;
 pub mod policy;
 pub mod profile;
+pub mod remote;
 pub mod saved_queries;
 pub mod secret;
 pub mod settings;
 pub mod staged_edit;
 
 pub use activity::{ActivityLogStore, McpActivityEntry};
+pub use api_keys::{
+    API_KEY_PREFIX, ApiKeyRecord, ApiKeyStore, CreateApiKeyRequest, CreatedApiKey,
+    UpdateApiKeyRequest, api_key_preview_prefix, constant_time_eq, generate_api_key, hash_api_key,
+};
 pub use dbeaver::{
     DbeaverConnectionCandidate, DbeaverDiscoveryResult, DbeaverImportReport,
     default_dbeaver_workspace_paths, discover_dbeaver_workspace, import_dbeaver_candidates,
@@ -45,9 +51,13 @@ pub use policy::{
 };
 pub use profile::{
     AddProfileRequest, ConnectionProfile, DriverCatalogEntry, DriverKind, EnvironmentTag,
-    ParsedUriMetadata, ProfileStore, SanitizedProfile, TlsMode, build_uri_from_fields,
-    default_config_dir, driver_catalog, parse_connection_uri, update_uri_preserving_password,
-    validate_profile_name, with_uri_database,
+    ParsedUriMetadata, ProfileStore, RemoteOrigin, SanitizedProfile, TlsMode,
+    build_uri_from_fields, default_config_dir, driver_catalog, parse_connection_uri,
+    split_federated_name, update_uri_preserving_password, validate_profile_name, with_uri_database,
+};
+pub use remote::{
+    AddRemoteHostRequest, RemoteConnectionInfo, RemoteConnector, RemoteHostConfig,
+    RemoteHostStore, RemoteSyncResult, RemoteYamlEntry, RemoteYamlManifest, normalize_remote_url,
 };
 pub use saved_queries::{SaveQueryRequest, SavedQuery, SavedQueryStore};
 pub use secret::{
@@ -55,7 +65,8 @@ pub use secret::{
     VAULT_MASTER_KEY_ACCOUNT, VaultSecretStore, redact_secrets, sanitize_uri, write_private_file,
 };
 pub use settings::{
-    AppSettings, AppearanceSettings, DEFAULT_MCP_PORT, EditorSettings, GeneralSettings,
-    McpSettings, SecuritySettings, SettingsStore, TableSettings,
+    AppSettings, AppearanceSettings, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, EditorSettings,
+    GeneralSettings, McpSettings, RemoteApiSettings, SecuritySettings, SettingsStore,
+    TableSettings,
 };
 pub use staged_edit::{StagedEdit, StagedEditBatch};

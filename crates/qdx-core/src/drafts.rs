@@ -175,6 +175,7 @@ mod tests {
             username: Some("ro".into()),
             tls_mode: TlsMode::Require,
             secret_key: "key".into(),
+            remote: None,
             created_at: now,
             updated_at: now,
         }

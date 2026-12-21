@@ -24,6 +24,12 @@ pub enum QdxError {
     #[error("operation blocked by readonly policy: {0}")]
     ReadOnlyViolation(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("unsupported driver '{0}'")]
     UnsupportedDriver(String),
 
@@ -54,7 +60,7 @@ impl QdxError {
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::ReadOnlyViolation(_) => 3,
+            Self::ReadOnlyViolation(_) | Self::Forbidden(_) => 3,
             Self::Config(_)
             | Self::ProfileNotFound(_)
             | Self::ProfileAlreadyExists(_)
@@ -62,6 +68,7 @@ impl QdxError {
             | Self::InvalidUri(_)
             | Self::UnsupportedDriver(_) => 2,
             Self::Keychain(_)
+            | Self::Unauthorized(_)
             | Self::UnsupportedCapability(_)
             | Self::Connection(_)
             | Self::Query(_)

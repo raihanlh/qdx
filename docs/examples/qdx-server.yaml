@@ -1,0 +1,69 @@
+# Example headless qdx server configuration (Docker / Kubernetes / systemd)
+# Validate with: qdx serve --config docs/examples/qdx-server.yaml --check
+# Run with:      qdx serve --config docs/examples/qdx-server.yaml
+version: 1
+
+server:
+  # Bind on all interfaces when TLS is enabled (or behind a TLS reverse proxy with allow_insecure_http: true)
+  bind: "0.0.0.0:28431"
+  tls:
+    enabled: true
+    # Leave cert_path/key_path unset to auto-generate a self-signed cert covering the SANs below,
+    # or point to certs mounted by cert-manager / Let's Encrypt / internal PKI:
+    # cert_path: /etc/qdx/tls/tls.crt
+    # key_path: /etc/qdx/tls/tls.key
+    sans:
+      - "db-bastion.internal"
+      - "10.0.1.25"
+  allow_insecure_http: false
+  allow_port_fallback: false
+  # Keep false for pure headless / container runs (avoids OS keychain completely)
+  include_local_profiles: false
+  include_local_api_keys: false
+  # Empty exposes all connections below; or list a strict subset
+  exposed_connections:
+    - "prod-pg"
+    - "staging-pg"
+    - "events-mongo"
+  default_max_rows: 10000
+  default_timeout_ms: 30000
+
+connections:
+  prod-pg:
+    driver: postgres
+    uri_env: QDX_PROD_PG_URI
+    env: prod
+    readonly: true
+    show_all_databases: true
+    tls_mode: require
+
+  staging-pg:
+    driver: postgres
+    uri_env: QDX_STAGING_PG_URI
+    env: staging
+    readonly: false
+    show_all_databases: true
+
+  events-mongo:
+    driver: mongo
+    uri_env: QDX_EVENTS_MONGO_URI
+    env: staging
+    readonly: false
+
+api_keys:
+  # Read-only key scoped to prod-pg only (generated via `printf '%s' "$KEY" | qdx api-keys hash`)
+  - id: analytics-ro
+    label: "Analytics Read-Only"
+    key_env: QDX_ANALYTICS_API_KEY
+    connections: ["prod-pg"]
+    allow_write: false
+    max_rows: 5000
+
+  # Write-enabled key for staging + read-only access to prod-pg (host profile readonly=true still blocks prod writes)
+  - id: platform-ops
+    label: "Platform Ops"
+    key_env: QDX_OPS_API_KEY
+    connections: ["*"]
+    allow_write: true
+    max_rows: 10000
+    timeout_ms: 30000

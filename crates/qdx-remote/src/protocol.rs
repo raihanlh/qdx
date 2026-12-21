@@ -1,0 +1,189 @@
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use qdx_core::{
+    BrowseRequest, DriverKind, ExecutionPolicy, QdxError, RemoteConnectionInfo, StagedEdit,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthzResponse {
+    pub status: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerInfoResponse {
+    pub version: String,
+    pub key_id: String,
+    pub key_label: String,
+    pub allow_write: bool,
+    pub connections_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListConnectionsResponse {
+    pub connections: Vec<RemoteConnectionInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DatabaseTargetRequest {
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DescribeObjectRequest {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountRowsRequest {
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub filter: Option<String>,
+    pub policy: ExecutionPolicy,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountRowsResponse {
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestJoinsRequest {
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub object: Option<String>,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteQueryRequest {
+    pub query: String,
+    pub policy: ExecutionPolicy,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowseApiRequest {
+    pub request: BrowseRequest,
+    pub policy: ExecutionPolicy,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExplainQueryRequest {
+    pub query: String,
+    pub analyze: bool,
+    pub policy: ExecutionPolicy,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyStagedEditsRequest {
+    pub edits: Vec<StagedEdit>,
+    pub policy: ExecutionPolicy,
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiErrorResponse {
+    pub code: String,
+    pub message: String,
+}
+
+impl ApiErrorResponse {
+    #[must_use]
+    pub fn from_qdx_error(err: &QdxError) -> (StatusCode, Self) {
+        let (status, code) = match err {
+            QdxError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            QdxError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            QdxError::ReadOnlyViolation(_) => (StatusCode::FORBIDDEN, "readonly_violation"),
+            QdxError::ProfileNotFound(_) => (StatusCode::NOT_FOUND, "profile_not_found"),
+            QdxError::Config(_)
+            | QdxError::ProfileAlreadyExists(_)
+            | QdxError::InvalidProfileName(_)
+            | QdxError::InvalidUri(_)
+            | QdxError::UnsupportedDriver(_)
+            | QdxError::UnsupportedCapability(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+            QdxError::Query(_) => (StatusCode::BAD_REQUEST, "query_error"),
+            QdxError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+            QdxError::Connection(_) => (StatusCode::BAD_GATEWAY, "connection_error"),
+            QdxError::Keychain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "keychain_error"),
+            QdxError::Serialization(_) => (StatusCode::INTERNAL_SERVER_ERROR, "serialization_error"),
+            QdxError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
+        };
+        (
+            status,
+            Self {
+                code: code.to_string(),
+                message: err.to_string(),
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn into_qdx_error(self, status: StatusCode) -> QdxError {
+        match self.code.as_str() {
+            "unauthorized" => QdxError::Unauthorized(self.message),
+            "forbidden" => QdxError::Forbidden(self.message),
+            "readonly_violation" => QdxError::ReadOnlyViolation(self.message),
+            "profile_not_found" => QdxError::ProfileNotFound(self.message),
+            "invalid_request" => QdxError::Config(self.message),
+            "query_error" => QdxError::Query(self.message),
+            "timeout" => QdxError::Connection(self.message),
+            "connection_error" => QdxError::Connection(self.message),
+            "serialization_error" => QdxError::Serialization(self.message),
+            _ if status == StatusCode::UNAUTHORIZED => QdxError::Unauthorized(self.message),
+            _ if status == StatusCode::FORBIDDEN => QdxError::ReadOnlyViolation(self.message),
+            _ if status == StatusCode::NOT_FOUND => QdxError::ProfileNotFound(self.message),
+            _ if status == StatusCode::BAD_REQUEST => QdxError::Query(self.message),
+            _ => QdxError::Connection(self.message),
+        }
+    }
+}
+
+pub struct ApiError(pub QdxError);
+
+impl From<QdxError> for ApiError {
+    fn from(value: QdxError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, body) = ApiErrorResponse::from_qdx_error(&self.0);
+        (status, Json(body)).into_response()
+    }
+}
+
+/// Default capabilities reported per dialect when listing exposed connections without opening
+/// a live database pool upfront.
+#[must_use]
+pub fn default_capabilities_for_driver(driver: DriverKind) -> qdx_core::DriverCapabilities {
+    use qdx_core::DriverCapabilities;
+    match driver {
+        DriverKind::Postgres => {
+            DriverCapabilities::SQL
+                | DriverCapabilities::EXPLAIN
+                | DriverCapabilities::TRANSACTIONS
+                | DriverCapabilities::SCHEMA_STRICT
+                | DriverCapabilities::FOREIGN_KEYS
+        }
+        DriverKind::Mongo => DriverCapabilities::DOCUMENT | DriverCapabilities::EXPLAIN,
+    }
+}
