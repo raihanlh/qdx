@@ -439,9 +439,9 @@ impl Render for InspectorView {
 
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .border_l_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().sidebar_border)
             .child(
                 h_flex()
                     .justify_between()
@@ -449,7 +449,8 @@ impl Render for InspectorView {
                     .px_3()
                     .py_1p5()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(cx.theme().sidebar_border)
+                    .bg(cx.theme().tab_bar)
                     .child(
                         div()
                             .text_xs()

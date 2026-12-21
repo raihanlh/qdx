@@ -973,6 +973,7 @@ impl Render for SidebarView {
                     .py_2()
                     .border_b_1()
                     .border_color(cx.theme().sidebar_border)
+                    .bg(cx.theme().tab_bar)
                     .child(
                         div()
                             .text_xs()

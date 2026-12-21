@@ -111,7 +111,7 @@ impl WorkbenchView {
         } else {
             gpui_kit::component::ThemeMode::Light
         };
-        gpui_kit::component::Theme::change(initial_theme, Some(window), cx);
+        crate::theme::apply_qdx_theme(initial_theme, cx);
         let draft_store = Arc::new(DraftStore::with_dir(&config_dir));
         let saved_query_store = Arc::new(SavedQueryStore::with_dir(&config_dir));
         let history_store = Arc::new(HistoryStore::with_dir(&config_dir));
@@ -2506,13 +2506,21 @@ impl Render for WorkbenchView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(if active_profile.is_some() {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
                                     .child(SharedString::from(rows_label)),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(if elapsed_label == "—" {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    })
                                     .child(SharedString::from(elapsed_label)),
                             ),
                     ),

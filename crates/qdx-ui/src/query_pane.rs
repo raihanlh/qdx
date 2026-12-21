@@ -585,7 +585,7 @@ impl QueryPaneView {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
+            .bg(cx.theme().tab_bar)
             .px_2()
             .gap_1()
             .child(
@@ -794,6 +794,7 @@ impl QueryPaneView {
                     .py_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .bg(cx.theme().group_box)
                     .child(
                         TabBar::new("result-sub-tabs")
                             .segmented()
@@ -873,8 +874,8 @@ impl QueryPaneView {
                         .px_3()
                         .py_2()
                         .border_b_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
+                        .border_color(cx.theme().danger.opacity(0.35))
+                        .bg(cx.theme().danger.opacity(0.14))
                         .text_xs()
                         .text_color(cx.theme().danger)
                         .child(err.clone()),
@@ -1068,6 +1069,7 @@ impl Render for QueryPaneView {
                                 .py_1p5()
                                 .border_b_1()
                                 .border_color(cx.theme().border)
+                                .bg(cx.theme().group_box)
                                 .child(
                                     h_flex()
                                         .gap_1p5()
@@ -1216,11 +1218,16 @@ impl Render for QueryPaneView {
                         })
                         .map(|(_, _, _, c)| c);
                     let risk = classification.map_or(QueryRiskLevel::SafeRead, |c| c.risk);
-                    let (risk_bg, risk_fg) = match risk {
-                        QueryRiskLevel::SafeRead => (cx.theme().muted, cx.theme().success),
-                        QueryRiskLevel::Mutating => (cx.theme().muted, cx.theme().warning),
-                        QueryRiskLevel::Destructive => (cx.theme().muted, cx.theme().danger),
+                    let risk_color = match risk {
+                        QueryRiskLevel::SafeRead => cx.theme().success,
+                        QueryRiskLevel::Mutating => cx.theme().warning,
+                        QueryRiskLevel::Destructive => cx.theme().danger,
                     };
+                    let (risk_bg, risk_border, risk_fg) = (
+                        risk_color.opacity(0.16),
+                        risk_color.opacity(0.32),
+                        risk_color,
+                    );
                     let draft_banner = match &tab.kind {
                         TabKind::Draft {
                             draft_id,
@@ -1290,6 +1297,7 @@ impl Render for QueryPaneView {
                                 .py_1p5()
                                 .border_b_1()
                                 .border_color(cx.theme().border)
+                                .bg(cx.theme().group_box)
                                 .child(
                                     h_flex()
                                         .gap_2()
@@ -1323,6 +1331,8 @@ impl Render for QueryPaneView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded(cx.theme().radius)
+                                                .border_1()
+                                                .border_color(risk_border)
                                                 .bg(risk_bg)
                                                 .text_color(risk_fg)
                                                 .child(risk.label()),

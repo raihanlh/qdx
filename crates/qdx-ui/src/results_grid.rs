@@ -466,20 +466,24 @@ pub fn render_cached_json_documents(
                 })
                 .children(docs.iter().enumerate().map(|(ix, pretty)| {
                     v_flex()
-                        .gap_1()
-                        .p_3()
                         .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().group_box)
                         .child(
                             div()
+                                .px_3()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!("Document #{}", ix + 1)),
                         )
                         .child(
                             div()
+                                .p_3()
                                 .text_xs()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(cx.theme().foreground)
