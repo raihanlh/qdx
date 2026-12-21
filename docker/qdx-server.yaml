@@ -1,0 +1,53 @@
+version: 1
+
+server:
+  bind: "0.0.0.0:28431"
+  tls:
+    enabled: false
+  # For internal Docker bridge / reverse-proxy verification only; use TLS for direct exposure.
+  allow_insecure_http: true
+  allow_port_fallback: false
+  include_local_profiles: false
+  include_local_api_keys: false
+  exposed_connections: []
+  default_max_rows: 1000
+  default_timeout_ms: 15000
+
+connections:
+  prod-pg:
+    driver: postgres
+    uri_env: QDX_PROD_PG_URI
+    env: prod
+    readonly: true
+    show_all_databases: true
+    tls_mode: disable
+
+  staging-pg:
+    driver: postgres
+    uri_env: QDX_STAGING_PG_URI
+    env: staging
+    readonly: false
+    show_all_databases: true
+    tls_mode: disable
+
+  staging-mongo:
+    driver: mongo
+    uri_env: QDX_STAGING_MONGO_URI
+    env: staging
+    readonly: false
+    tls_mode: disable
+
+api_keys:
+  - id: ro-prod
+    label: "Read-Only Prod"
+    key_env: QDX_RO_API_KEY
+    connections: ["prod-pg"]
+    allow_write: false
+    max_rows: 100
+
+  - id: rw-all
+    label: "Read-Write All"
+    key_env: QDX_RW_API_KEY
+    connections: ["*"]
+    allow_write: true
+    max_rows: 1000

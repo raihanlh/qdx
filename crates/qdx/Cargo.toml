@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop"]
+desktop = ["dep:qdx-ui"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -13,7 +17,7 @@ qdx-mcp = { path = "../qdx-mcp" }
 qdx-mongo = { path = "../qdx-mongo" }
 qdx-pg = { path = "../qdx-pg" }
 qdx-remote = { path = "../qdx-remote" }
-qdx-ui = { path = "../qdx-ui" }
+qdx-ui = { path = "../qdx-ui", optional = true }
 tokio.workspace = true
 tracing-subscriber.workspace = true
 

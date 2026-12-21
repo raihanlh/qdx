@@ -254,16 +254,17 @@ fn intersect_policy(
 
 fn sanitize_driver_error(state: &ServerState, profile_name: &str, err: QdxError) -> ApiError {
     if let Ok(secret) = state.store.resolve_secret(profile_name) {
-        let msg = redact_secrets(&err.to_string(), &[secret.expose()]);
+        let s = secret.expose();
+        let scrub = |m: String| redact_secrets(&m, &[s]);
         let sanitized = match err {
-            QdxError::ReadOnlyViolation(_) => QdxError::ReadOnlyViolation(msg),
-            QdxError::Unauthorized(_) => QdxError::Unauthorized(msg),
-            QdxError::Forbidden(_) => QdxError::Forbidden(msg),
-            QdxError::ProfileNotFound(_) => QdxError::ProfileNotFound(msg),
-            QdxError::Query(_) => QdxError::Query(msg),
+            QdxError::ReadOnlyViolation(m) => QdxError::ReadOnlyViolation(scrub(m)),
+            QdxError::Unauthorized(m) => QdxError::Unauthorized(scrub(m)),
+            QdxError::Forbidden(m) => QdxError::Forbidden(scrub(m)),
+            QdxError::ProfileNotFound(m) => QdxError::ProfileNotFound(scrub(m)),
+            QdxError::Query(m) => QdxError::Query(scrub(m)),
             QdxError::Timeout(ms) => QdxError::Timeout(ms),
-            QdxError::Config(_) => QdxError::Config(msg),
-            _ => QdxError::Connection(msg),
+            QdxError::Config(m) => QdxError::Config(scrub(m)),
+            other => QdxError::Connection(scrub(other.to_string())),
         };
         ApiError(sanitized)
     } else {

@@ -50,6 +50,11 @@ cargo run -p qdx -- serve --config docs/examples/qdx-server.yaml --check
 printf '%s' "$QDX_API_KEY" | cargo run -p qdx -- remotes add bastion --url https://db-bastion.internal:28431 --api-key-stdin
 cargo run -p qdx -- connections list
 cargo run -p qdx -- query bastion/local-pg "SELECT 1"
+
+# Lightweight headless build (no desktop UI / gpui-kit) & Docker image (~52 MB, ~3-5 MiB RAM)
+cargo build --release -p qdx --no-default-features
+docker build -t qdx-headless:local .
+docker compose -f docker/docker-compose.yml up -d --wait
 ```
 
 ## Architecture

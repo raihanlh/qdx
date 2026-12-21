@@ -78,6 +78,21 @@ pub enum ServeSubcommand {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Probe a running `qdx serve` `/healthz` endpoint (exits 0 when healthy; ideal for distroless Docker HEALTHCHECK).
+    Healthcheck {
+        #[arg(
+            long,
+            env = "QDX_HEALTHCHECK_URL",
+            default_value = "http://127.0.0.1:28431/healthz"
+        )]
+        url: String,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure_skip_verify: bool,
+        #[arg(long, default_value_t = 2_000)]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -117,6 +132,9 @@ pub struct ServeArgs {
     /// Server-side max query timeout in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     pub timeout_ms: u64,
+    /// Number of Tokio worker threads for `qdx serve` (defaults to min(cpus, 4) for low RAM).
+    #[arg(long, env = "QDX_WORKER_THREADS")]
+    pub worker_threads: Option<usize>,
 }
 
 fn default_serve_bind() -> SocketAddr {

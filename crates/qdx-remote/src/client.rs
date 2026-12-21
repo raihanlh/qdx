@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,57 @@ use serde::de::DeserializeOwned;
 use crate::protocol::{
     ApiErrorResponse, ApplyStagedEditsRequest, BrowseApiRequest, CountRowsRequest,
     CountRowsResponse, DatabaseTargetRequest, DescribeObjectRequest, ExecuteQueryRequest,
-    ExplainQueryRequest, ListConnectionsResponse, SuggestJoinsRequest,
+    ExplainQueryRequest, HealthzResponse, ListConnectionsResponse, SuggestJoinsRequest,
 };
 use crate::tls::install_rustls_ring_provider;
+
+/// Probes a running `qdx serve` `/healthz` endpoint (used by `qdx serve healthcheck` for
+/// distroless container healthchecks without requiring `curl`/`wget`).
+pub async fn probe_healthz(
+    url: &str,
+    ca_cert_path: Option<&Path>,
+    insecure_skip_verify: bool,
+    timeout_ms: u64,
+) -> Result<HealthzResponse> {
+    install_rustls_ring_provider();
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_millis(timeout_ms.max(100)));
+
+    if let Some(ca_path) = ca_cert_path {
+        let pem = fs::read(ca_path).map_err(|err| {
+            QdxError::Config(format!(
+                "failed reading CA certificate '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        let certs = Certificate::from_pem_bundle(&pem)
+            .or_else(|_| Certificate::from_pem(&pem).map(|single| vec![single]))
+            .map_err(|err| {
+                QdxError::Config(format!(
+                    "invalid PEM certificate '{}': {err}",
+                    ca_path.display()
+                ))
+            })?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    if insecure_skip_verify {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    let client = builder
+        .build()
+        .map_err(|err| QdxError::Connection(format!("failed building HTTP client: {err}")))?;
+    let resp = client
+        .get(url.trim())
+        .send()
+        .await
+        .map_err(|err| QdxError::Connection(format!("healthcheck request failed: {err}")))?;
+    decode_response(resp).await
+}
 
 /// `reqwest`-based [`RemoteConnector`] talking to a remote `qdx serve` / `RemoteApiDaemonHandle`
 /// over HTTP or HTTPS with Bearer API key authentication.

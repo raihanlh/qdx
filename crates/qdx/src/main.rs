@@ -18,7 +18,7 @@ use qdx_mongo::MongoDriverFactory;
 use qdx_pg::PgDriverFactory;
 use qdx_remote::{
     HttpRemoteConnector, RemoteServerConfig, TlsConfig, build_runtime_from_yaml, load_server_yaml,
-    run_remote_api_server, starter_server_yaml,
+    probe_healthz, run_remote_api_server, starter_server_yaml,
 };
 
 fn build_registry() -> Arc<DriverRegistry> {
@@ -40,20 +40,43 @@ fn build_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
 }
 
 fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
-    if let Some(ServeSubcommand::Init { output }) = args.action {
-        let template = starter_server_yaml();
-        if let Some(path) = output {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
+    if let Some(action) = args.action {
+        match action {
+            ServeSubcommand::Init { output } => {
+                let template = starter_server_yaml();
+                if let Some(path) = output {
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&path, template.as_bytes())?;
+                    println!("Wrote starter server config to {}", path.display());
+                } else {
+                    print!("{template}");
+                }
+                return Ok(());
             }
-            std::fs::write(&path, template.as_bytes())?;
-            println!("Wrote starter server config to {}", path.display());
-        } else {
-            print!("{template}");
+            ServeSubcommand::Healthcheck {
+                url,
+                ca_cert,
+                insecure_skip_verify,
+                timeout_ms,
+            } => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(QdxError::Io)?;
+                let health = rt.block_on(probe_healthz(
+                    &url,
+                    ca_cert.as_deref(),
+                    insecure_skip_verify,
+                    timeout_ms,
+                ))?;
+                println!("ok ({})", health.version);
+                return Ok(());
+            }
         }
-        return Ok(());
     }
 
     tracing_subscriber::fmt()
@@ -138,7 +161,15 @@ fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
         return Ok(());
     }
 
-    let rt = tokio::runtime::Runtime::new().map_err(QdxError::Io)?;
+    let threads = args
+        .worker_threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().min(4)))
+        .max(1);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .map_err(QdxError::Io)?;
     rt.block_on(run_remote_api_server(server_config, store, manager))
 }
 
@@ -183,9 +214,18 @@ fn main() {
 
     match cli.command {
         None => {
+            #[cfg(feature = "desktop")]
             if let Err(err) = qdx_ui::run_desktop(store, manager) {
                 eprintln!("error: {err}");
                 std::process::exit(1);
+            }
+            #[cfg(not(feature = "desktop"))]
+            {
+                let _ = (store, manager);
+                eprintln!(
+                    "qdx was built in headless mode (without desktop UI). Run 'qdx --help' for CLI and server commands."
+                );
+                std::process::exit(2);
             }
         }
         Some(Commands::Mcp(args)) => {
@@ -282,7 +322,10 @@ fn main() {
             }
         }
         Some(other) => {
-            let rt = match tokio::runtime::Runtime::new() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(err) => {
                     eprintln!("error starting runtime: {err}");

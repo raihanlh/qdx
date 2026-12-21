@@ -4,7 +4,8 @@ pub mod protocol;
 pub mod server;
 pub mod tls;
 
-pub use client::{HttpRemoteConnector, HttpRemoteDriver};
+pub use client::{HttpRemoteConnector, HttpRemoteDriver, probe_healthz};
+pub use protocol::HealthzResponse;
 pub use config::{
     DeclarativeApiKeyYaml, InlineConnectionYaml, PreparedServerRuntime, ServerSection,
     ServerTlsYaml, ServerYamlConfig, build_runtime_from_yaml, expand_env_vars,

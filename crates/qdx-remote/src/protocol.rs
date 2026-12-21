@@ -108,29 +108,49 @@ pub struct ApiErrorResponse {
 impl ApiErrorResponse {
     #[must_use]
     pub fn from_qdx_error(err: &QdxError) -> (StatusCode, Self) {
-        let (status, code) = match err {
-            QdxError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            QdxError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
-            QdxError::ReadOnlyViolation(_) => (StatusCode::FORBIDDEN, "readonly_violation"),
-            QdxError::ProfileNotFound(_) => (StatusCode::NOT_FOUND, "profile_not_found"),
-            QdxError::Config(_)
-            | QdxError::ProfileAlreadyExists(_)
-            | QdxError::InvalidProfileName(_)
-            | QdxError::InvalidUri(_)
-            | QdxError::UnsupportedDriver(_)
-            | QdxError::UnsupportedCapability(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            QdxError::Query(_) => (StatusCode::BAD_REQUEST, "query_error"),
-            QdxError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
-            QdxError::Connection(_) => (StatusCode::BAD_GATEWAY, "connection_error"),
-            QdxError::Keychain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "keychain_error"),
-            QdxError::Serialization(_) => (StatusCode::INTERNAL_SERVER_ERROR, "serialization_error"),
-            QdxError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io_error"),
+        let (status, code, message) = match err {
+            QdxError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "unauthorized", m.clone()),
+            QdxError::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m.clone()),
+            QdxError::ReadOnlyViolation(m) => {
+                (StatusCode::FORBIDDEN, "readonly_violation", m.clone())
+            }
+            QdxError::ProfileNotFound(m) => (StatusCode::NOT_FOUND, "profile_not_found", m.clone()),
+            QdxError::Config(m)
+            | QdxError::ProfileAlreadyExists(m)
+            | QdxError::InvalidProfileName(m)
+            | QdxError::InvalidUri(m)
+            | QdxError::UnsupportedDriver(m)
+            | QdxError::UnsupportedCapability(m) => {
+                (StatusCode::BAD_REQUEST, "invalid_request", m.clone())
+            }
+            QdxError::Query(m) => (StatusCode::BAD_REQUEST, "query_error", m.clone()),
+            QdxError::Timeout(ms) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                format!("query timed out after {ms} ms"),
+            ),
+            QdxError::Connection(m) => (StatusCode::BAD_GATEWAY, "connection_error", m.clone()),
+            QdxError::Keychain(m) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "keychain_error",
+                m.clone(),
+            ),
+            QdxError::Serialization(m) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serialization_error",
+                m.clone(),
+            ),
+            QdxError::Io(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                e.to_string(),
+            ),
         };
         (
             status,
             Self {
                 code: code.to_string(),
-                message: err.to_string(),
+                message,
             },
         )
     }

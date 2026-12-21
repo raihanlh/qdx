@@ -1,0 +1,34 @@
+version: 1
+
+server:
+  bind: "0.0.0.0:28432"
+  tls:
+    enabled: true
+    sans:
+      - "localhost"
+      - "127.0.0.1"
+  allow_insecure_http: false
+  allow_port_fallback: false
+  include_local_profiles: false
+  include_local_api_keys: false
+  exposed_connections:
+    - "prod-pg"
+  default_max_rows: 500
+  default_timeout_ms: 15000
+
+connections:
+  prod-pg:
+    driver: postgres
+    uri_env: QDX_PROD_PG_URI
+    env: prod
+    readonly: true
+    show_all_databases: true
+    tls_mode: disable
+
+api_keys:
+  - id: tls-ro
+    label: "TLS Read-Only"
+    key_env: QDX_RO_API_KEY
+    connections: ["prod-pg"]
+    allow_write: false
+    max_rows: 100
