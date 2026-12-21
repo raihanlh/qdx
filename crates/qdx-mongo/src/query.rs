@@ -7,7 +7,8 @@ use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
 use qdx_core::{
     BrowseRequest, DataValue, DocumentResult, ExecutionPolicy, ExplainNode, ExplainPlan,
     MongoCommand, MutationResult, QdxError, QueryResult, QueryResultKind, Result, StagedEdit,
-    parse_and_validate_mongo_command, redact_secrets, validate_mongo_filter_readonly,
+    parse_and_validate_mongo_command, parse_mongo_browse_filter, redact_secrets,
+    validate_mongo_filter_readonly,
 };
 use serde_json::Value;
 
@@ -291,9 +292,8 @@ pub async fn browse_object(
         .filter(|s| !s.is_empty())
     {
         Some(raw) => {
-            let val: Value = serde_json::from_str(raw)
-                .map_err(|err| QdxError::Query(format!("invalid MongoDB filter JSON: {err}")))?;
-            json_to_bson_doc(&val)?
+            let map = parse_mongo_browse_filter(raw, policy.readonly)?;
+            json_map_to_bson_doc(&map)?
         }
         None => doc! {},
     };
@@ -314,9 +314,8 @@ pub async fn browse_object(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let sort_val: Value = serde_json::from_str(order_raw)
-            .map_err(|err| QdxError::Query(format!("invalid MongoDB sort JSON: {err}")))?;
-        find = find.sort(json_to_bson_doc(&sort_val)?);
+        let sort_map = parse_mongo_browse_filter(order_raw, false)?;
+        find = find.sort(json_map_to_bson_doc(&sort_map)?);
     }
 
     let start = Instant::now();

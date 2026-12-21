@@ -3,8 +3,8 @@ use std::time::Instant;
 use futures::{TryStreamExt, pin_mut};
 use qdx_core::{
     BrowseRequest, ColumnMeta, DataValue, ExecutionPolicy, ExplainPlan, MutationResult, QdxError,
-    QueryResult, QueryResultKind, Result, StagedEdit, TabularResult, redact_secrets,
-    validate_sql_statements, validate_sql_where_clause,
+    QueryResult, QueryResultKind, Result, StagedEdit, TabularResult, build_sql_browse_query,
+    normalize_sql_where_clause, redact_secrets, validate_sql_statements, validate_sql_where_clause,
 };
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row};
@@ -16,8 +16,32 @@ pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-pub fn scrub(err: impl ToString, secret: &str) -> QdxError {
-    QdxError::Query(redact_secrets(&err.to_string(), &[secret]))
+/// Formats a `tokio_postgres::Error` with server severity, SQLSTATE code,
+/// message, detail, and hint when available instead of generic `"db error"`.
+pub fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db) = err.as_db_error() {
+        let mut msg = format!("{} ({}): {}", db.severity(), db.code().code(), db.message());
+        if let Some(detail) = db.detail().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!(" — {detail}"));
+        }
+        if let Some(hint) = db.hint().filter(|s| !s.is_empty()) {
+            msg.push_str(&format!(" (hint: {hint})"));
+        }
+        msg
+    } else {
+        let base = err.to_string();
+        if let Some(src) = std::error::Error::source(err) {
+            let src_str = src.to_string();
+            if !src_str.is_empty() && !base.contains(&src_str) {
+                return format!("{base}: {src_str}");
+            }
+        }
+        base
+    }
+}
+
+pub fn scrub(err: tokio_postgres::Error, secret: &str) -> QdxError {
+    QdxError::Query(redact_secrets(&format_pg_error(&err), &[secret]))
 }
 
 pub async fn execute_query(
@@ -236,30 +260,14 @@ pub async fn browse_object(
         quote_ident(&req.namespace),
         quote_ident(&req.container)
     );
-    let mut sql = format!("SELECT * FROM {target}");
-    if let Some(filter) = req
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sql.push_str(" WHERE ");
-        sql.push_str(filter);
-    }
-    if let Some(order_by) = req
-        .order_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sql.push_str(" ORDER BY ");
-        sql.push_str(order_by);
-    }
-    let fetch_limit = req.limit.min(policy.max_rows).saturating_add(1);
-    sql.push_str(&format!(" LIMIT {fetch_limit} OFFSET {}", req.offset));
-
-    // Validate full constructed browse SQL through the same AST policy gate.
-    validate_sql_statements(&sql, policy)?;
+    let effective_limit = req.limit.min(policy.max_rows);
+    let built = build_sql_browse_query(
+        &target,
+        req.filter.as_deref(),
+        req.order_by.as_deref(),
+        effective_limit,
+        req.offset,
+    )?;
 
     let start = Instant::now();
     let tx = client
@@ -275,12 +283,10 @@ pub async fn browse_object(
     .await
     .map_err(|err| scrub(err, secret_to_redact))?;
 
-    let rows = tx
-        .query(&sql, &[])
+    let rows = fetch_bounded_stream(&tx, &built.sql, effective_limit)
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
 
-    let effective_limit = req.limit.min(policy.max_rows);
     let tabular = rows_to_tabular(&rows, effective_limit)?;
     tx.rollback()
         .await
@@ -485,7 +491,10 @@ pub async fn count_rows(
 ) -> Result<u64> {
     let target = format!("{}.{}", quote_ident(namespace), quote_ident(name));
     let mut sql = format!("SELECT COUNT(*)::bigint FROM {target}");
-    if let Some(where_clause) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(where_clause) = filter
+        .map(normalize_sql_where_clause)
+        .filter(|s| !s.is_empty())
+    {
         validate_sql_where_clause(where_clause)?;
         sql.push_str(" WHERE ");
         sql.push_str(where_clause);

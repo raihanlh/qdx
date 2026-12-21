@@ -551,10 +551,118 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
     (QueryRiskLevel::SafeRead, verb.into())
 }
 
-/// Validates a SQL WHERE predicate (without `WHERE` keyword) so `count_rows` cannot
-/// execute stacked statements or data-modifying expressions.
+/// Result of building a validated read-only SQL browse query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltSqlBrowseQuery {
+    pub sql: String,
+    pub has_user_limit: bool,
+}
+
+fn strip_trailing_semicolons(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        match trimmed.strip_suffix(';') {
+            Some(rest) => s = rest,
+            None => return trimmed,
+        }
+    }
+}
+
+fn is_keyword_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => c.is_ascii_whitespace() || c == '(',
+    }
+}
+
+fn starts_with_keyword(s: &str, kw: &str) -> bool {
+    let Some(prefix) = s.get(..kw.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    let next = s[kw.len()..].chars().next();
+    is_keyword_boundary(next)
+}
+
+fn strip_leading_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let prefix = s.get(..kw.len())?;
+    if !prefix.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &s[kw.len()..];
+    let next = rest.chars().next()?;
+    if next.is_ascii_whitespace() || next == '(' {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn starts_with_two_word_clause(s: &str, first: &str, second: &str) -> bool {
+    let Some(rest) = strip_leading_keyword(s, first) else {
+        return false;
+    };
+    starts_with_keyword(rest, second)
+}
+
+fn starts_with_clause_keyword(s: &str) -> bool {
+    starts_with_keyword(s, "WHERE")
+        || starts_with_two_word_clause(s, "ORDER", "BY")
+        || starts_with_two_word_clause(s, "GROUP", "BY")
+        || starts_with_keyword(s, "HAVING")
+        || starts_with_keyword(s, "LIMIT")
+        || starts_with_keyword(s, "OFFSET")
+        || starts_with_keyword(s, "FETCH")
+}
+
+fn starts_with_full_query_keyword(s: &str) -> bool {
+    starts_with_keyword(s, "SELECT")
+        || starts_with_keyword(s, "WITH")
+        || starts_with_keyword(s, "TABLE")
+        || starts_with_keyword(s, "VALUES")
+}
+
+fn parse_single_readonly_query(sql: &str) -> Result<Query> {
+    let dialect = PostgreSqlDialect {};
+    let stmts = Parser::parse_sql(&dialect, sql)
+        .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
+    if stmts.len() != 1 {
+        return Err(QdxError::ReadOnlyViolation(
+            "browse query must contain a single SQL statement".into(),
+        ));
+    }
+    ensure_sql_statement_readonly(&stmts[0])?;
+    match stmts.into_iter().next() {
+        Some(Statement::Query(query)) => Ok(*query),
+        Some(other) => Err(QdxError::ReadOnlyViolation(format!(
+            "statement '{}' is not permitted in browse mode",
+            statement_label(&other)
+        ))),
+        None => Err(QdxError::Query("SQL query contains no statements".into())),
+    }
+}
+
+/// Strips trailing semicolons and optional leading `WHERE` / `AND` / `OR` keywords
+/// from a SQL filter predicate.
+pub fn normalize_sql_where_clause(filter: &str) -> &str {
+    let mut s = strip_trailing_semicolons(filter);
+    if let Some(rest) = strip_leading_keyword(s, "WHERE") {
+        s = rest;
+    }
+    if let Some(rest) = strip_leading_keyword(s, "AND") {
+        s = rest;
+    } else if let Some(rest) = strip_leading_keyword(s, "OR") {
+        s = rest;
+    }
+    s.trim()
+}
+
+/// Validates a SQL WHERE predicate (with or without a leading `WHERE` keyword)
+/// so `count_rows` cannot execute stacked statements or data-modifying expressions.
 pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
-    let trimmed = filter.trim();
+    let trimmed = normalize_sql_where_clause(filter);
     if trimmed.is_empty() {
         return Ok(());
     }
@@ -568,6 +676,335 @@ pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
         ));
     }
     ensure_sql_statement_readonly(&stmts[0])
+}
+
+/// Builds a validated, single-statement, read-only SQL query for the browse bar.
+///
+/// Accepts bare predicates (`status = 'active'`), leading `WHERE`/`AND`/`OR`,
+/// standalone clauses (`ORDER BY id DESC`, `LIMIT 10`, `OFFSET 5`, `GROUP BY ...`),
+/// combined clauses, trailing semicolons, and full read-only `SELECT`/`WITH`/`TABLE`/`VALUES` queries.
+pub fn build_sql_browse_query(
+    target_sql: &str,
+    filter: Option<&str>,
+    order_by: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<BuiltSqlBrowseQuery> {
+    let fetch_limit = limit.saturating_add(1);
+    let cleaned = filter.map(strip_trailing_semicolons).unwrap_or("");
+    let cleaned_order = order_by
+        .map(strip_trailing_semicolons)
+        .map(|s| {
+            if let Some(rest) = strip_leading_keyword(s, "ORDER")
+                && let Some(after_by) = strip_leading_keyword(rest, "BY")
+            {
+                after_by
+            } else {
+                s
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    if cleaned.is_empty() {
+        let mut sql = format!("SELECT * FROM {target_sql}");
+        if let Some(ord) = cleaned_order {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(ord);
+        }
+        sql.push_str(&format!(" LIMIT {fetch_limit} OFFSET {offset}"));
+        let _ = parse_single_readonly_query(&sql)?;
+        return Ok(BuiltSqlBrowseQuery {
+            sql,
+            has_user_limit: false,
+        });
+    }
+
+    let (base_sql, parsed_query) = if starts_with_full_query_keyword(cleaned) {
+        let q = parse_single_readonly_query(cleaned)?;
+        (cleaned.to_string(), q)
+    } else if starts_with_clause_keyword(cleaned) {
+        let clause_candidate = format!("SELECT * FROM {target_sql} {cleaned}");
+        match parse_single_readonly_query(&clause_candidate) {
+            Ok(q) => (clause_candidate, q),
+            Err(QdxError::ReadOnlyViolation(msg)) => {
+                return Err(QdxError::ReadOnlyViolation(msg));
+            }
+            Err(_) => {
+                let pred = normalize_sql_where_clause(cleaned);
+                if pred.is_empty() {
+                    let sql = format!("SELECT * FROM {target_sql}");
+                    let q = parse_single_readonly_query(&sql)?;
+                    (sql, q)
+                } else {
+                    let pred_candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
+                    let q = parse_single_readonly_query(&pred_candidate)?;
+                    (pred_candidate, q)
+                }
+            }
+        }
+    } else {
+        let pred = normalize_sql_where_clause(cleaned);
+        let pred_candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
+        let q = parse_single_readonly_query(&pred_candidate)?;
+        (pred_candidate, q)
+    };
+
+    let has_order_by = parsed_query.order_by.is_some();
+    let has_user_limit = parsed_query.limit_clause.is_some() || parsed_query.fetch.is_some();
+
+    let mut sql = base_sql;
+    let mut appended = false;
+    if !has_order_by
+        && let Some(ord) = cleaned_order
+    {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(ord);
+        appended = true;
+    }
+    if !has_user_limit {
+        sql.push_str(&format!(" LIMIT {fetch_limit} OFFSET {offset}"));
+        appended = true;
+    }
+    if appended {
+        let _ = parse_single_readonly_query(&sql)?;
+    }
+
+    Ok(BuiltSqlBrowseQuery {
+        sql,
+        has_user_limit,
+    })
+}
+
+fn find_top_level_char(s: &str, target: char) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut depth = 0usize;
+
+    for (idx, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            c if c == target && depth == 0 => positions.push(idx),
+            _ => {}
+        }
+    }
+    positions
+}
+
+fn normalize_relaxed_json_object(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0;
+    let mut expect_key = false;
+    let mut stack: Vec<char> = Vec::new();
+
+    while i < len {
+        let ch = chars[i];
+        match ch {
+            '"' => {
+                expect_key = false;
+                out.push('"');
+                i += 1;
+                let mut esc = false;
+                while i < len {
+                    let c = chars[i];
+                    out.push(c);
+                    i += 1;
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                expect_key = false;
+                out.push('"');
+                i += 1;
+                let mut esc = false;
+                while i < len {
+                    let c = chars[i];
+                    i += 1;
+                    if esc {
+                        esc = false;
+                        match c {
+                            '\'' => out.push('\''),
+                            '"' => out.push_str("\\\""),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '\'' {
+                        break;
+                    } else if c == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out.push('"');
+            }
+            '{' => {
+                out.push('{');
+                stack.push('{');
+                expect_key = true;
+                i += 1;
+            }
+            '[' => {
+                out.push('[');
+                stack.push('[');
+                expect_key = false;
+                i += 1;
+            }
+            '}' | ']' => {
+                out.push(ch);
+                stack.pop();
+                expect_key = false;
+                i += 1;
+            }
+            ',' => {
+                let mut j = i + 1;
+                while j < len && chars[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && (chars[j] == '}' || chars[j] == ']') {
+                    // Drop trailing comma before closing brace/bracket.
+                    i += 1;
+                } else {
+                    out.push(',');
+                    expect_key = stack.last() == Some(&'{');
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                out.push(c);
+                i += 1;
+            }
+            c if expect_key
+                && (c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' || c == '-') =>
+            {
+                let start = i;
+                while i < len
+                    && (chars[i].is_ascii_alphanumeric()
+                        || chars[i] == '_'
+                        || chars[i] == '$'
+                        || chars[i] == '.'
+                        || chars[i] == '-')
+                {
+                    i += 1;
+                }
+                let mut j = i;
+                while j < len && chars[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && chars[j] == ':' {
+                    out.push('"');
+                    for &kc in &chars[start..i] {
+                        out.push(kc);
+                    }
+                    out.push('"');
+                    expect_key = false;
+                } else {
+                    for &kc in &chars[start..i] {
+                        out.push(kc);
+                    }
+                }
+            }
+            _ => {
+                if ch == ':' {
+                    expect_key = false;
+                }
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Parses a MongoDB browse filter/sort document from strict JSON or relaxed syntax
+/// such as `{ status: 'active' }`, `status: 'active'`, or `status = 'active'`.
+pub fn parse_mongo_browse_filter(
+    raw: &str,
+    readonly: bool,
+) -> Result<serde_json::Map<String, Value>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+
+    let value: Value = if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        v
+    } else {
+        let wrapped = if trimmed.starts_with('{') {
+            trimmed.to_string()
+        } else if !find_top_level_char(trimmed, ':').is_empty() {
+            format!("{{{trimmed}}}")
+        } else {
+            let eq_positions = find_top_level_char(trimmed, '=');
+            if eq_positions.len() == 1 {
+                let eq_ix = eq_positions[0];
+                let lhs = trimmed[..eq_ix]
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                let rhs = trimmed[eq_ix + 1..].trim();
+                format!("{{\"{lhs}\": {rhs}}}")
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let normalized = normalize_relaxed_json_object(&wrapped);
+        serde_json::from_str::<Value>(&normalized)
+            .map_err(|err| QdxError::Query(format!("invalid MongoDB filter JSON: {err}")))?
+    };
+
+    let map = match value {
+        Value::Object(map) => map,
+        _ => {
+            return Err(QdxError::Query(
+                "MongoDB filter must be a JSON object (e.g. { \"status\": \"active\" })".into(),
+            ));
+        }
+    };
+
+    if readonly && has_mongo_js_map(&map) {
+        return Err(QdxError::ReadOnlyViolation(
+            "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
+        ));
+    }
+
+    Ok(map)
 }
 
 /// Parses SQL into statements and enforces [`ExecutionPolicy::readonly`].
@@ -1148,6 +1585,173 @@ mod tests {
     #[test]
     fn validate_sql_where_clause_accepts_predicates_and_rejects_injection() {
         assert!(validate_sql_where_clause("active = true AND age > 18").is_ok());
+        assert!(validate_sql_where_clause("WHERE active = true;").is_ok());
+        assert!(validate_sql_where_clause("AND status = 'active'").is_ok());
         assert!(validate_sql_where_clause("1 = 1; DROP TABLE users").is_err());
+    }
+
+    #[test]
+    fn build_sql_browse_query_handles_flexible_inputs_and_safety() {
+        let target = "\"public\".\"account_activations\"";
+
+        // Empty filter
+        let q = build_sql_browse_query(target, None, None, 100, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" LIMIT 101 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // Bare predicate (no WHERE)
+        let q = build_sql_browse_query(target, Some("status = 'active'"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE status = 'active' LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // Explicit WHERE + trailing semicolon
+        let q = build_sql_browse_query(target, Some("WHERE status = 'active';"), None, 50, 0)
+            .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE status = 'active' LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // Leading AND / OR
+        let q = build_sql_browse_query(target, Some("AND id > 10"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE id > 10 LIMIT 51 OFFSET 0"
+        );
+        let q = build_sql_browse_query(target, Some("OR id = 1"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE id = 1 LIMIT 51 OFFSET 0"
+        );
+
+        // ORDER BY only
+        let q = build_sql_browse_query(target, Some("ORDER BY id DESC"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" ORDER BY id DESC LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // Predicate + ORDER BY (merges without duplicating order_by arg)
+        let q = build_sql_browse_query(
+            target,
+            Some("id > 5 ORDER BY id DESC"),
+            Some("created_at ASC"),
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE id > 5 ORDER BY id DESC LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // LIMIT only (sets has_user_limit)
+        let q = build_sql_browse_query(target, Some("LIMIT 10"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" LIMIT 10"
+        );
+        assert!(q.has_user_limit);
+
+        // Combined WHERE + ORDER BY + LIMIT + OFFSET
+        let q = build_sql_browse_query(
+            target,
+            Some("WHERE id > 1 ORDER BY id DESC LIMIT 10 OFFSET 5;"),
+            None,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE id > 1 ORDER BY id DESC LIMIT 10 OFFSET 5"
+        );
+        assert!(q.has_user_limit);
+
+        // Column names starting with clause keywords must be treated as predicates
+        let q = build_sql_browse_query(target, Some("limit = 5"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE limit = 5 LIMIT 51 OFFSET 0"
+        );
+        let q = build_sql_browse_query(target, Some("order_id = 1"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE order_id = 1 LIMIT 51 OFFSET 0"
+        );
+        let q = build_sql_browse_query(target, Some("where_clause = 'x'"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE where_clause = 'x' LIMIT 51 OFFSET 0"
+        );
+
+        // order_by merging when filter has no ORDER BY
+        let q = build_sql_browse_query(
+            target,
+            Some("status = 'active'"),
+            Some("ORDER BY created_at DESC;"),
+            50,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"account_activations\" WHERE status = 'active' ORDER BY created_at DESC LIMIT 51 OFFSET 10"
+        );
+
+        // Full SELECT query
+        let q = build_sql_browse_query(
+            target,
+            Some("SELECT id, email FROM users WHERE active = true;"),
+            None,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT id, email FROM users WHERE active = true LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        // Rejections: injection, writes, FOR UPDATE
+        assert!(build_sql_browse_query(target, Some("1 = 1; DROP TABLE users"), None, 50, 0).is_err());
+        assert!(build_sql_browse_query(target, Some("DELETE FROM users"), None, 50, 0).is_err());
+        assert!(build_sql_browse_query(target, Some("id = 1 FOR UPDATE"), None, 50, 0).is_err());
+    }
+
+    #[test]
+    fn parse_mongo_browse_filter_supports_strict_and_relaxed_syntax() {
+        let strict = parse_mongo_browse_filter(r#"{"status": "active"}"#, true).unwrap();
+        assert_eq!(strict["status"], Value::String("active".into()));
+
+        let relaxed = parse_mongo_browse_filter("{ status: 'active', }", true).unwrap();
+        assert_eq!(relaxed["status"], Value::String("active".into()));
+
+        let unwrapped = parse_mongo_browse_filter("status: 'active'", true).unwrap();
+        assert_eq!(unwrapped["status"], Value::String("active".into()));
+
+        let eq = parse_mongo_browse_filter("status = 'active'", true).unwrap();
+        assert_eq!(eq["status"], Value::String("active".into()));
+
+        let eq_num = parse_mongo_browse_filter("count = 5", true).unwrap();
+        assert_eq!(eq_num["count"], serde_json::json!(5));
+
+        let op = parse_mongo_browse_filter("{ age: { $gt: 21 } }", true).unwrap();
+        assert_eq!(op["age"]["$gt"], serde_json::json!(21));
+
+        let sort = parse_mongo_browse_filter("created_at: -1", false).unwrap();
+        assert_eq!(sort["created_at"], serde_json::json!(-1));
+
+        assert!(parse_mongo_browse_filter(r#"{ $where: "this.a > 1" }"#, true).is_err());
     }
 }

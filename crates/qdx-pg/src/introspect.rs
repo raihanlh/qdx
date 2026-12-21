@@ -18,7 +18,12 @@ pub async fn list_databases(client: &Client) -> Result<Vec<String>> {
             &[],
         )
         .await
-        .map_err(|err| QdxError::Query(format!("listing databases failed: {err}")))?;
+        .map_err(|err| {
+            QdxError::Query(format!(
+                "listing databases failed: {}",
+                crate::query::format_pg_error(&err)
+            ))
+        })?;
 
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
@@ -46,7 +51,12 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaTree> {
             &[],
         )
         .await
-        .map_err(|err| QdxError::Query(format!("schema introspection failed: {err}")))?;
+        .map_err(|err| {
+            QdxError::Query(format!(
+                "schema introspection failed: {}",
+                crate::query::format_pg_error(&err)
+            ))
+        })?;
 
     let mut grouped: BTreeMap<String, Vec<ContainerNode>> = BTreeMap::new();
     for row in rows {
@@ -101,7 +111,7 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
             &[&namespace, &name],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?
         .ok_or_else(|| QdxError::Query(format!("object '{namespace}.{name}' not found")))?;
 
     let rel_oid: u32 = meta_row.get(0);
@@ -128,7 +138,7 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?;
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
     let primary_key: Vec<String> = pk_rows.into_iter().map(|r| r.get(0)).collect();
 
     // Columns
@@ -152,7 +162,7 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?;
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
 
     let fields = col_rows
         .into_iter()
@@ -192,7 +202,7 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?;
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
 
     let foreign_keys = fk_rows
         .into_iter()
@@ -227,7 +237,7 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?;
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
 
     let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
     let mut idx_order: Vec<String> = Vec::new();
@@ -284,7 +294,7 @@ pub async fn object_stats(client: &Client, namespace: &str, name: &str) -> Resul
             &[&namespace, &name],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?
         .ok_or_else(|| QdxError::Query(format!("object '{namespace}.{name}' not found")))?;
 
     let est_rows: Option<i64> = row.get(0);
@@ -336,7 +346,7 @@ pub async fn suggest_joins(
             &[&namespace, &object],
         )
         .await
-        .map_err(|err| QdxError::Query(err.to_string()))?;
+        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

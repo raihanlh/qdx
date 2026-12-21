@@ -117,7 +117,7 @@ impl QueryPaneView {
     ) -> Self {
         let browse_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("WHERE status = 'active' ORDER BY created_at DESC")
+                .placeholder("Filter SQL (e.g. id = 1, WHERE ..., ORDER BY id DESC, LIMIT 50)")
         });
         let result_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded rows…"));
@@ -270,8 +270,10 @@ impl QueryPaneView {
         self.suppress_editor_sync = true;
         if let Some(tab) = self.tabs.get(self.active_tab_ix).cloned() {
             let filter_placeholder = match tab.driver {
-                DriverKind::Postgres => "WHERE status = 'active' ORDER BY created_at DESC",
-                DriverKind::Mongo => r#"{ "event": "checkout" }"#,
+                DriverKind::Postgres => {
+                    "Filter SQL (e.g. id = 1, WHERE ..., ORDER BY id DESC, LIMIT 50)"
+                }
+                DriverKind::Mongo => "Filter JSON (e.g. { status: 'active' } or status: 'active')",
             };
             self.browse_filter_input.update(cx, |s, cx| {
                 s.set_placeholder(filter_placeholder, window, cx);

@@ -44,10 +44,11 @@ pub use model::{
 };
 pub use params::{extract_named_params, substitute_named_params};
 pub use policy::{
-    DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT_MS, ExecutionPolicy, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS,
-    MCP_SAMPLE_HARD_MAX_ROWS, MongoCommand, QueryClassification, QueryHazard, QueryRiskLevel,
-    classify_query, parse_and_validate_mongo_command, validate_mongo_filter_readonly,
-    validate_sql_statements, validate_sql_where_clause,
+    BuiltSqlBrowseQuery, DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT_MS, ExecutionPolicy,
+    MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS, MongoCommand,
+    QueryClassification, QueryHazard, QueryRiskLevel, build_sql_browse_query, classify_query,
+    normalize_sql_where_clause, parse_and_validate_mongo_command, parse_mongo_browse_filter,
+    validate_mongo_filter_readonly, validate_sql_statements, validate_sql_where_clause,
 };
 pub use profile::{
     AddProfileRequest, ConnectionProfile, DriverCatalogEntry, DriverKind, EnvironmentTag,
