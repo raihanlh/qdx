@@ -1062,91 +1062,132 @@ impl Render for QueryPaneView {
                         .flex_1()
                         .min_h_0()
                         .child(
-                            // Single-line inline filter + scratchpad toggle + Open in Query
-                            h_flex()
-                                .gap_2()
+                            // Two-line Postman-style browse header:
+                            // Row 1: database > object breadcrumb + secondary actions
+                            // Row 2: full-width inline filter input + primary Filter button
+                            v_flex()
+                                .gap_1p5()
                                 .px_3()
-                                .py_1p5()
+                                .py_2()
                                 .border_b_1()
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().group_box)
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
+                                        .w_full()
+                                        .justify_between()
                                         .items_center()
-                                        .when_some(tab.database.as_ref(), |row, db| {
-                                            row.child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .items_center()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(cx.theme().radius)
-                                                    .bg(cx.theme().muted)
-                                                    .child(
-                                                        Icon::new(LucideIcon::Database)
-                                                            .xsmall()
-                                                            .text_color(cx.theme().primary),
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .when_some(tab.database.as_ref(), |row, db| {
+                                                    row.child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(cx.theme().radius)
+                                                            .border_1()
+                                                            .border_color(cx.theme().border)
+                                                            .bg(cx.theme().muted)
+                                                            .child(
+                                                                Icon::new(LucideIcon::Database)
+                                                                    .xsmall()
+                                                                    .text_color(cx.theme().primary),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .child(db.clone()),
+                                                            ),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().foreground)
-                                                            .child(db.clone()),
-                                                    ),
-                                            )
-                                        })
+                                                        Icon::new(LucideIcon::ChevronRight)
+                                                            .xsmall()
+                                                            .flex_shrink_0()
+                                                            .text_color(cx.theme().muted_foreground),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(format!("{ns}.{cont}")),
+                                                ),
+                                        )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!("{ns}.{cont}")),
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("browse-toggle-scratchpad")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(tab.scratchpad_open)
+                                                        .icon(Icon::new(LucideIcon::Code).xsmall())
+                                                        .label("Scratchpad")
+                                                        .on_click(cx.listener(|_, _, _, cx| {
+                                                            cx.emit(QueryPaneEvent::ToggleScratchpad);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("browse-open-in-query")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(
+                                                            Icon::new(LucideIcon::ArrowUpRight)
+                                                                .xsmall(),
+                                                        )
+                                                        .label("Open in query")
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(QueryPaneEvent::OpenInQuery {
+                                                                namespace: ns.clone(),
+                                                                container: cont.clone(),
+                                                            });
+                                                        })),
+                                                ),
                                         ),
                                 )
                                 .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.browse_filter_input)
-                                            .id("browse-inline-filter")
-                                            .small()
-                                            .prefix(Icon::new(LucideIcon::Search).xsmall())
-                                            .cleanable(true),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("browse-apply-filter")
-                                        .outline()
-                                        .small()
-                                        .label("Filter")
-                                        .loading(tab.is_loading)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let text = this.browse_filter_input.read(cx).value().to_string();
-                                            cx.emit(QueryPaneEvent::RunBrowseFilter(text));
-                                        })),
-                                )
-                                .child(
-                                    Button::new("browse-toggle-scratchpad")
-                                        .ghost()
-                                        .small()
-                                        .selected(tab.scratchpad_open)
-                                        .icon(Icon::new(LucideIcon::Code).xsmall())
-                                        .label("Scratchpad")
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(QueryPaneEvent::ToggleScratchpad);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("browse-open-in-query")
-                                        .ghost()
-                                        .small()
-                                        .icon(Icon::new(LucideIcon::ArrowUpRight).xsmall())
-                                        .label("Open in query")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(QueryPaneEvent::OpenInQuery {
-                                                namespace: ns.clone(),
-                                                container: cont.clone(),
-                                            });
-                                        })),
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.browse_filter_input)
+                                                    .id("browse-inline-filter")
+                                                    .small()
+                                                    .prefix(Icon::new(LucideIcon::Search).xsmall())
+                                                    .cleanable(true),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("browse-apply-filter")
+                                                .primary()
+                                                .small()
+                                                .label("Filter")
+                                                .loading(tab.is_loading)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let text = this
+                                                        .browse_filter_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    cx.emit(QueryPaneEvent::RunBrowseFilter(text));
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(if tab.scratchpad_open {
