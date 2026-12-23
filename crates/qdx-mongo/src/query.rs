@@ -2,7 +2,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
-use mongodb::{Client, Cursor};
+use mongodb::{Client, Cursor, Database};
 use qdx_core::{
     BrowseRequest, DataValue, DocumentResult, ExecutionPolicy, ExplainNode, ExplainPlan,
     MongoCommand, MutationResult, QdxError, QueryResult, QueryResultKind, Result, StagedEdit,
@@ -285,13 +285,14 @@ pub async fn execute_query(
             collection,
             document,
         } => {
-            let coll = db.collection::<Document>(&collection);
             let doc_to_insert = json_map_to_bson_doc(&document)?;
-            bounded(max_time, policy.timeout_ms, async {
-                coll.insert_one(doc_to_insert)
-                    .await
-                    .map_err(|err| scrub(err, secret_to_redact))
-            })
+            run_write_command(
+                &db,
+                insert_command(&collection, doc_to_insert, policy.timeout_ms),
+                max_time,
+                policy.timeout_ms,
+                secret_to_redact,
+            )
             .await?;
             QueryResult {
                 statement_index: 0,
@@ -308,98 +309,74 @@ pub async fn execute_query(
             filter,
             update,
         } => {
-            let coll = db.collection::<Document>(&collection);
-            let res = bounded(max_time, policy.timeout_ms, async {
-                coll.update_one(
+            let reply = run_write_command(
+                &db,
+                update_command(
+                    &collection,
                     json_map_to_bson_doc(&filter)?,
                     json_map_to_bson_doc(&update)?,
-                )
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))
-            })
+                    false,
+                    policy.timeout_ms,
+                ),
+                max_time,
+                policy.timeout_ms,
+                secret_to_redact,
+            )
             .await?;
-            QueryResult {
-                statement_index: 0,
-                elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                result: QueryResultKind::Mutation(MutationResult {
-                    affected_rows: res.modified_count,
-                    summary: format!(
-                        "Matched {} document(s), modified {} in '{}'",
-                        res.matched_count, res.modified_count, collection
-                    ),
-                }),
-                warnings: Vec::new(),
-            }
+            update_result(&reply, &collection, start.elapsed())
         }
         MongoCommand::UpdateMany {
             collection,
             filter,
             update,
         } => {
-            let coll = db.collection::<Document>(&collection);
-            let res = bounded(max_time, policy.timeout_ms, async {
-                coll.update_many(
+            let reply = run_write_command(
+                &db,
+                update_command(
+                    &collection,
                     json_map_to_bson_doc(&filter)?,
                     json_map_to_bson_doc(&update)?,
-                )
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))
-            })
+                    true,
+                    policy.timeout_ms,
+                ),
+                max_time,
+                policy.timeout_ms,
+                secret_to_redact,
+            )
             .await?;
-            QueryResult {
-                statement_index: 0,
-                elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                result: QueryResultKind::Mutation(MutationResult {
-                    affected_rows: res.modified_count,
-                    summary: format!(
-                        "Matched {} document(s), modified {} in '{}'",
-                        res.matched_count, res.modified_count, collection
-                    ),
-                }),
-                warnings: Vec::new(),
-            }
+            update_result(&reply, &collection, start.elapsed())
         }
         MongoCommand::DeleteOne { collection, filter } => {
-            let coll = db.collection::<Document>(&collection);
-            let res = bounded(max_time, policy.timeout_ms, async {
-                coll.delete_one(json_map_to_bson_doc(&filter)?)
-                    .await
-                    .map_err(|err| scrub(err, secret_to_redact))
-            })
+            let reply = run_write_command(
+                &db,
+                delete_command(
+                    &collection,
+                    json_map_to_bson_doc(&filter)?,
+                    false,
+                    policy.timeout_ms,
+                ),
+                max_time,
+                policy.timeout_ms,
+                secret_to_redact,
+            )
             .await?;
-            QueryResult {
-                statement_index: 0,
-                elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                result: QueryResultKind::Mutation(MutationResult {
-                    affected_rows: res.deleted_count,
-                    summary: format!(
-                        "Deleted {} document(s) from '{}'",
-                        res.deleted_count, collection
-                    ),
-                }),
-                warnings: Vec::new(),
-            }
+            delete_result(&reply, &collection, start.elapsed())
         }
         MongoCommand::DeleteMany { collection, filter } => {
-            let coll = db.collection::<Document>(&collection);
-            let res = bounded(max_time, policy.timeout_ms, async {
-                coll.delete_many(json_map_to_bson_doc(&filter)?)
-                    .await
-                    .map_err(|err| scrub(err, secret_to_redact))
-            })
+            let reply = run_write_command(
+                &db,
+                delete_command(
+                    &collection,
+                    json_map_to_bson_doc(&filter)?,
+                    true,
+                    policy.timeout_ms,
+                ),
+                max_time,
+                policy.timeout_ms,
+                secret_to_redact,
+            )
             .await?;
-            QueryResult {
-                statement_index: 0,
-                elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                result: QueryResultKind::Mutation(MutationResult {
-                    affected_rows: res.deleted_count,
-                    summary: format!(
-                        "Deleted {} document(s) from '{}'",
-                        res.deleted_count, collection
-                    ),
-                }),
-                warnings: Vec::new(),
-            }
+            delete_result(&reply, &collection, start.elapsed())
         }
     };
 
@@ -456,6 +433,205 @@ fn build_doc_query_result(drained: DrainedDocs, limit: usize, elapsed: Duration)
             truncated,
         }),
         warnings,
+    }
+}
+
+// The writes in `execute_query` and `apply_staged_edits` go out as the wire commands the
+// driver's typed write APIs wrap, with `maxTimeMS` added: those APIs (`insert_one`,
+// `update_one`, `update_many`, `delete_one`, `delete_many`) expose no server-side time bound,
+// so a write the client had stopped waiting for used to run on in the server for as long as
+// it took.
+
+/// Largest `maxTimeMS` a wire command accepts. MongoDB takes the field as a signed 32-bit
+/// integer and refuses a larger value with `BadValue` instead of bounding the operation.
+const MAX_TIME_MS_CEILING: i64 = i32::MAX as i64;
+
+/// Clamps a policy timeout to the range a wire command accepts as `maxTimeMS`. Zero would
+/// lift the server-side bound, so it becomes the shortest real one; a budget above the
+/// ceiling is lowered to it.
+fn clamp_max_time_ms(timeout_ms: u64) -> i64 {
+    i64::try_from(timeout_ms)
+        .unwrap_or(i64::MAX)
+        .clamp(1, MAX_TIME_MS_CEILING)
+}
+
+/// Puts the server-side time bound on a wire command, overwriting any `maxTimeMS` it
+/// arrived with so that only the policy decides it.
+fn with_max_time_ms(mut cmd: Document, timeout_ms: u64) -> Document {
+    cmd.insert("maxTimeMS", clamp_max_time_ms(timeout_ms));
+    cmd
+}
+
+/// The wire form of `insert_one`.
+fn insert_command(collection: &str, document: Document, timeout_ms: u64) -> Document {
+    with_max_time_ms(
+        doc! {
+            "insert": collection,
+            "documents": vec![document],
+            "ordered": true,
+        },
+        timeout_ms,
+    )
+}
+
+/// The wire form of `update_one` (`multi` off) and `update_many` (`multi` on).
+fn update_command(
+    collection: &str,
+    filter: Document,
+    update: Document,
+    multi: bool,
+    timeout_ms: u64,
+) -> Document {
+    let statement = doc! {
+        "q": filter,
+        "u": update,
+        "upsert": false,
+        "multi": multi,
+    };
+    with_max_time_ms(
+        doc! {
+            "update": collection,
+            "updates": vec![statement],
+            "ordered": true,
+        },
+        timeout_ms,
+    )
+}
+
+/// The wire form of `delete_one` (`multi` off) and `delete_many` (`multi` on). One
+/// statement removes either a single document (`limit` 1) or every match (`limit` 0).
+fn delete_command(collection: &str, filter: Document, multi: bool, timeout_ms: u64) -> Document {
+    let limit: i32 = if multi { 0 } else { 1 };
+    let statement = doc! { "q": filter, "limit": limit };
+    with_max_time_ms(
+        doc! {
+            "delete": collection,
+            "deletes": vec![statement],
+            "ordered": true,
+        },
+        timeout_ms,
+    )
+}
+
+/// Sends a write wire command under both time bounds and checks its reply. The command
+/// carries the server-side bound from its builder, which stops the write at the policy
+/// deadline even once the client has given up on it; `bounded` holds the client-side one,
+/// which that bound cannot replace: a stalled reply would otherwise hold the handler and its
+/// pooled connection indefinitely.
+async fn run_write_command(
+    db: &Database,
+    cmd: Document,
+    timeout: Duration,
+    timeout_ms: u64,
+    secret_to_redact: &str,
+) -> Result<Document> {
+    let reply = bounded(timeout, timeout_ms, async {
+        db.run_command(cmd)
+            .await
+            .map_err(|err| scrub(err, secret_to_redact))
+    })
+    .await?;
+    check_write_reply(&reply, secret_to_redact)?;
+    Ok(reply)
+}
+
+/// Rejects a write command's reply when the write failed, which `run_command` alone does
+/// not do: it turns an `ok: 0` reply into an error, but `insert`, `update` and `delete`
+/// report a failed statement under `writeErrors` and an unmet write concern under
+/// `writeConcernError`, both inside an `ok: 1` reply.
+fn check_write_reply(reply: &Document, secret_to_redact: &str) -> Result<()> {
+    let statement_error = reply
+        .get("writeErrors")
+        .and_then(Bson::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(Bson::as_document);
+    let concern_error = reply.get("writeConcernError").and_then(Bson::as_document);
+    if let Some(err) = statement_error {
+        return Err(write_failure("write", err, secret_to_redact));
+    }
+    if let Some(err) = concern_error {
+        return Err(write_failure("write concern", err, secret_to_redact));
+    }
+    // A reply that is not `ok` got past `run_command` somehow: report it rather than count
+    // the write as done.
+    if !reply_is_ok(reply) {
+        return Err(write_failure("write", reply, secret_to_redact));
+    }
+    Ok(())
+}
+
+/// Whether a wire reply says `ok: 1`. The server sends `ok` as a double; an integer or a
+/// boolean means the same.
+fn reply_is_ok(reply: &Document) -> bool {
+    match reply.get("ok") {
+        Some(Bson::Double(ok)) => *ok == 1.0,
+        Some(Bson::Int32(ok)) => *ok == 1,
+        Some(Bson::Int64(ok)) => *ok == 1,
+        Some(Bson::Boolean(ok)) => *ok,
+        _ => false,
+    }
+}
+
+/// The error for a write the server reports as failed, quoting its description of the
+/// failure (`code`, `codeName` and `errmsg`, minus the connection secret) for the user to
+/// act on.
+fn write_failure(kind: &str, err: &Document, secret_to_redact: &str) -> QdxError {
+    let code = match (err.get("code"), err.get_str("codeName").ok()) {
+        (Some(code), Some(name)) => format!(" ({code}, {name})"),
+        (Some(code), None) => format!(" ({code})"),
+        (None, Some(name)) => format!(" ({name})"),
+        (None, None) => String::new(),
+    };
+    let message = err.get_str("errmsg").unwrap_or("no error message");
+    scrub(format!("MongoDB {kind} failed{code}: {message}"), secret_to_redact)
+}
+
+/// Reads a document count out of a wire reply. MongoDB sends counts as `int` on some server
+/// versions and `long` on others, so unlike `Document::get_i64` this accepts either; `None`
+/// covers a reply that does not carry the field.
+fn reply_count(reply: &Document, key: &str) -> Option<u64> {
+    match reply.get(key)? {
+        Bson::Int32(n) => u64::try_from(*n).ok(),
+        Bson::Int64(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Result of an `update` reply, whose `n` counts the matched documents and `nModified` the
+/// ones the update changed. The reply has passed [`check_write_reply`], so the write is done:
+/// a count it does not carry is reported as zero rather than as a failure, which would invite
+/// repeating a write that already happened.
+fn update_result(reply: &Document, collection: &str, elapsed: Duration) -> QueryResult {
+    let matched_count = reply_count(reply, "n").unwrap_or(0);
+    let modified_count = reply_count(reply, "nModified").unwrap_or(0);
+    QueryResult {
+        statement_index: 0,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        result: QueryResultKind::Mutation(MutationResult {
+            affected_rows: modified_count,
+            summary: format!(
+                "Matched {} document(s), modified {} in '{}'",
+                matched_count, modified_count, collection
+            ),
+        }),
+        warnings: Vec::new(),
+    }
+}
+
+/// Result of a `delete` reply, whose `n` counts the documents removed.
+fn delete_result(reply: &Document, collection: &str, elapsed: Duration) -> QueryResult {
+    let deleted_count = reply_count(reply, "n").unwrap_or(0);
+    QueryResult {
+        statement_index: 0,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        result: QueryResultKind::Mutation(MutationResult {
+            affected_rows: deleted_count,
+            summary: format!(
+                "Deleted {} document(s) from '{}'",
+                deleted_count, collection
+            ),
+        }),
+        warnings: Vec::new(),
     }
 }
 
@@ -721,7 +897,6 @@ pub async fn apply_staged_edits(
     let mut total_modified = 0u64;
     for edit in edits {
         let db = client.database(&edit.namespace);
-        let coll = db.collection::<Document>(&edit.container);
 
         let mut filter = Document::new();
         for (pk_col, pk_val) in &edit.primary_key {
@@ -743,16 +918,21 @@ pub async fn apply_staged_edits(
             }
         };
 
-        // The `Update` action has no server-side `maxTimeMS` option, so the policy timeout is
-        // enforced client-side: a write that has not answered within it fails as a timeout
-        // instead of holding the connection (and the UI) indefinitely.
-        let res = bounded(policy_timeout(policy), policy.timeout_ms, async {
-            coll.update_one(filter, update)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))
-        })
+        // The `Update` action has no server-side `maxTimeMS` option, so the write goes out
+        // as the wire command carrying it: the server stops the write at the policy deadline
+        // even after the client has given up on it. `bounded` keeps the client-side bound as
+        // well: a write that has not answered within it fails as a timeout instead of
+        // holding the connection (and the UI) indefinitely.
+        let reply = run_write_command(
+            &db,
+            update_command(&edit.container, filter, update, false, policy.timeout_ms),
+            policy_timeout(policy),
+            policy.timeout_ms,
+            secret_to_redact,
+        )
         .await?;
-        total_modified = total_modified.saturating_add(res.modified_count);
+        total_modified = total_modified
+            .saturating_add(reply_count(&reply, "nModified").unwrap_or(0));
     }
 
     Ok(MutationResult {
@@ -1065,5 +1245,201 @@ mod tests {
         assert_eq!(MAX_RESULT_BYTES, 16 * 1024 * 1024);
         assert_eq!(MAX_CELL_BYTES, 1024 * 1024);
         assert_eq!(MAX_DOCUMENT_BYTES, 4 * 1024 * 1024);
+    }
+
+    fn mutation_of(result: &QueryResult) -> &MutationResult {
+        match &result.result {
+            QueryResultKind::Mutation(mutation) => mutation,
+            _ => panic!("expected a mutation result"),
+        }
+    }
+
+    /// Stands in for the connection secret a write failure must never echo.
+    const SECRET: &str = "X9mP2qL7vR4tZ8wK";
+
+    /// One entry of a reply's `writeErrors`, as the server describes a failed statement.
+    fn write_error(code: i32, code_name: &str, errmsg: &str) -> Document {
+        doc! {
+            "index": 0_i32,
+            "code": code,
+            "codeName": code_name,
+            "errmsg": errmsg,
+        }
+    }
+
+    #[test]
+    fn max_time_ms_is_clamped_to_what_a_wire_command_accepts() {
+        let ceiling = u64::try_from(i32::MAX).expect("i32::MAX is non-negative");
+        assert_eq!(MAX_TIME_MS_CEILING, i64::from(i32::MAX));
+        assert_eq!(clamp_max_time_ms(ceiling), MAX_TIME_MS_CEILING);
+        // Zero would lift the server-side bound, so it is raised to the shortest real one.
+        assert_eq!(clamp_max_time_ms(0), 1);
+        assert_eq!(clamp_max_time_ms(2_500), 2_500);
+        // Above the ceiling the server refuses the value instead of bounding the command,
+        // so the budget is lowered to the ceiling rather than sent as is.
+        assert_eq!(clamp_max_time_ms(ceiling + 1), MAX_TIME_MS_CEILING);
+        assert_eq!(clamp_max_time_ms(u64::MAX), MAX_TIME_MS_CEILING);
+    }
+
+    #[test]
+    fn with_max_time_ms_bounds_a_wire_command_and_only_the_policy_decides_it() {
+        let cmd = with_max_time_ms(doc! { "ping": 1 }, 7_000);
+        assert_eq!(cmd.get_i64("maxTimeMS"), Ok(7_000));
+        assert_eq!(cmd.len(), 2);
+
+        // A command that arrived with its own `maxTimeMS` is re-bounded, not trusted.
+        let cmd = with_max_time_ms(doc! { "maxTimeMS": 1_i64 }, 9_000);
+        assert_eq!(cmd.len(), 1);
+        assert_eq!(cmd.get_i64("maxTimeMS"), Ok(9_000));
+    }
+
+    #[test]
+    fn insert_command_is_insert_one_under_max_time_ms() {
+        let document = doc! { "_id": 1, "name": "ada" };
+        let cmd = insert_command("users", document.clone(), 2_500);
+
+        assert_eq!(cmd.get_str("insert"), Ok("users"));
+        assert_eq!(cmd.get_bool("ordered"), Ok(true));
+        assert_eq!(cmd.get_i64("maxTimeMS"), Ok(2_500));
+        let documents = cmd.get_array("documents").expect("documents");
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].as_document(), Some(&document));
+    }
+
+    #[test]
+    fn update_command_is_update_one_or_update_many_under_max_time_ms() {
+        for multi in [false, true] {
+            let filter = doc! { "status": "active" };
+            let update = doc! { "$set": { "status": "idle" } };
+            let cmd = update_command("users", filter.clone(), update.clone(), multi, 2_500);
+
+            assert_eq!(cmd.get_str("update"), Ok("users"));
+            assert_eq!(cmd.get_bool("ordered"), Ok(true));
+            assert_eq!(cmd.get_i64("maxTimeMS"), Ok(2_500));
+            let statements = cmd.get_array("updates").expect("updates");
+            assert_eq!(statements.len(), 1);
+            let statement = statements[0].as_document().expect("one update statement");
+            assert_eq!(statement.get_document("q"), Ok(&filter));
+            assert_eq!(statement.get_document("u"), Ok(&update));
+            assert_eq!(statement.get_bool("multi"), Ok(multi));
+            assert_eq!(statement.get_bool("upsert"), Ok(false));
+        }
+    }
+
+    #[test]
+    fn delete_command_is_delete_one_or_delete_many_under_max_time_ms() {
+        // One statement, removing either a single document or every match.
+        for (multi, limit) in [(false, 1), (true, 0)] {
+            let filter = doc! { "status": "inactive" };
+            let cmd = delete_command("users", filter.clone(), multi, 2_500);
+
+            assert_eq!(cmd.get_str("delete"), Ok("users"));
+            assert_eq!(cmd.get_bool("ordered"), Ok(true));
+            assert_eq!(cmd.get_i64("maxTimeMS"), Ok(2_500));
+            let statements = cmd.get_array("deletes").expect("deletes");
+            assert_eq!(statements.len(), 1);
+            let statement = statements[0].as_document().expect("one delete statement");
+            assert_eq!(statement.get_document("q"), Ok(&filter));
+            assert_eq!(statement.get_i32("limit"), Ok(limit));
+        }
+    }
+
+    #[test]
+    fn reply_counts_are_read_whether_the_server_sent_them_as_int_or_long() {
+        assert_eq!(reply_count(&doc! { "n": 3_i32 }, "n"), Some(3));
+        assert_eq!(reply_count(&doc! { "n": 3_i64 }, "n"), Some(3));
+        // Not carried, carried as text, or negative.
+        assert_eq!(reply_count(&doc! { "n": 3_i32 }, "nModified"), None);
+        assert_eq!(reply_count(&doc! { "n": "3" }, "n"), None);
+        assert_eq!(reply_count(&doc! { "n": -3_i32 }, "n"), None);
+    }
+
+    #[test]
+    fn mutation_results_report_the_counts_of_the_write_reply() {
+        let reply = doc! { "n": 7_i32, "nModified": 2_i64, "ok": 1.0 };
+        let result = update_result(&reply, "users", Duration::from_millis(5));
+        let mutation = mutation_of(&result);
+        assert_eq!(mutation.affected_rows, 2);
+        assert_eq!(mutation.summary, "Matched 7 document(s), modified 2 in 'users'");
+        assert_eq!(result.elapsed_ms, 5);
+
+        let result = delete_result(&doc! { "n": 4_i64, "ok": 1.0 }, "users", Duration::ZERO);
+        let mutation = mutation_of(&result);
+        assert_eq!(mutation.affected_rows, 4);
+        assert_eq!(mutation.summary, "Deleted 4 document(s) from 'users'");
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_write_reply_that_reports_no_failure_is_accepted() {
+        for reply in [
+            doc! { "n": 1_i32, "ok": 1.0 },
+            doc! { "n": 1_i64, "nModified": 0_i32, "ok": 1 },
+            doc! { "n": 0_i32, "ok": true },
+        ] {
+            assert!(check_write_reply(&reply, SECRET).is_ok(), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_statement_inside_an_ok_reply_is_reported_as_the_write_failing() {
+        // A write command answers `ok: 1` even when its statement failed, and describes the
+        // failure under `writeErrors`.
+        let errors = vec![write_error(
+            11000,
+            "DuplicateKey",
+            "E11000 duplicate key error collection: shop.users index: _id_ dup key: { _id: 1 }",
+        )];
+        let reply = doc! { "n": 0_i32, "writeErrors": errors, "ok": 1.0 };
+        let message = check_write_reply(&reply, SECRET).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "query error: MongoDB write failed (11000, DuplicateKey): E11000 duplicate key error collection: shop.users index: _id_ dup key: { _id: 1 }"
+        );
+    }
+
+    #[test]
+    fn an_unmet_write_concern_is_reported_as_the_write_failing() {
+        let concern_error = doc! {
+            "code": 100_i32,
+            "codeName": "UnsatisfiableWriteConcern",
+            "errmsg": "Not enough data-bearing nodes",
+        };
+        let reply = doc! { "n": 1_i32, "writeConcernError": concern_error, "ok": 1.0 };
+        let message = check_write_reply(&reply, SECRET).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "query error: MongoDB write concern failed (100, UnsatisfiableWriteConcern): Not enough data-bearing nodes"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_is_not_ok_is_reported_as_the_write_failing() {
+        // `run_command` rejects this one first; the check must not count it as done either.
+        let reply = doc! {
+            "ok": 0.0,
+            "code": 50_i32,
+            "codeName": "MaxTimeMSExpired",
+            "errmsg": "operation exceeded time limit",
+        };
+        let message = check_write_reply(&reply, SECRET).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "query error: MongoDB write failed (50, MaxTimeMSExpired): operation exceeded time limit"
+        );
+    }
+
+    #[test]
+    fn write_failures_do_not_echo_the_connection_secret() {
+        let errors = vec![write_error(
+            18,
+            "AuthenticationFailed",
+            &format!("bad password {SECRET} for user 'app'"),
+        )];
+        let reply = doc! { "n": 0_i32, "writeErrors": errors, "ok": 1.0 };
+        let message = check_write_reply(&reply, SECRET).unwrap_err().to_string();
+
+        assert!(message.contains("AuthenticationFailed"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
     }
 }

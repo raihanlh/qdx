@@ -1,16 +1,17 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::serve::Listener;
 use qdx_core::{QdxError, Result, write_private_file};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
@@ -21,6 +22,16 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on TLS handshakes in flight at the same time. Connections that arrive while the
 /// budget is exhausted are closed immediately rather than queued.
 const MAX_IN_FLIGHT_HANDSHAKES: usize = 64;
+
+/// Upper bound on the TLS handshakes one client address may have in flight at the same time, so
+/// a peer stalling its handshakes cannot take every slot of [`MAX_IN_FLIGHT_HANDSHAKES`] and
+/// keep every other client out.
+const MAX_IN_FLIGHT_HANDSHAKES_PER_PEER: usize = 8;
+
+/// Upper bound on the addresses a [`PeerBudget`] tracks. Addresses without a slot in flight are
+/// forgotten once it is reached, so peers scattering their connections over many addresses (a
+/// whole IPv6 range, for example) cannot grow the table without limit.
+const MAX_TRACKED_PEERS: usize = 4_096;
 
 /// Pause (in milliseconds) before retrying `accept` after a transient listener error such as
 /// `EMFILE`.
@@ -54,6 +65,10 @@ impl LogThrottle {
 }
 
 static HANDSHAKE_BUDGET_WARN_THROTTLE: LogThrottle =
+    LogThrottle::new(HANDSHAKE_BUDGET_WARN_INTERVAL_SECS);
+
+/// Same gate for the per-address handshake budget.
+static PEER_HANDSHAKE_BUDGET_WARN_THROTTLE: LogThrottle =
     LogThrottle::new(HANDSHAKE_BUDGET_WARN_INTERVAL_SECS);
 
 /// Minimum delay between two warnings sharing one [`claim_warn_slot`] static, so a condition hit
@@ -97,6 +112,58 @@ fn warn_handshake_budget_exhausted(addr: SocketAddr) {
             %addr,
             "qdx remote API TLS listener: too many pending handshakes, closing connection"
         );
+    }
+}
+
+/// Warns about a connection closed for exhausting the handshake budget of its address, at most
+/// once per [`HANDSHAKE_BUDGET_WARN_INTERVAL_SECS`].
+fn warn_peer_handshake_budget_exhausted(addr: SocketAddr, max_per_peer: usize) {
+    if PEER_HANDSHAKE_BUDGET_WARN_THROTTLE.claim(epoch_secs()) {
+        tracing::warn!(
+            %addr,
+            max = max_per_peer,
+            "qdx remote API TLS listener: too many pending handshakes from this address, closing connection"
+        );
+    }
+}
+
+/// Slots granted per client address, so one peer can never take more than its share of a
+/// global budget, whichever listener hands the slots out.
+///
+/// Every address gets a semaphore of `max_per_peer` permits. Addresses without a slot in
+/// flight are forgotten once the table reaches [`MAX_TRACKED_PEERS`]; one holding a slot never
+/// is, since its budget would otherwise be rebuilt from scratch.
+#[derive(Debug)]
+pub(crate) struct PeerBudget {
+    semaphores: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
+    max_per_peer: usize,
+}
+
+impl PeerBudget {
+    pub(crate) fn new(max_per_peer: usize) -> Self {
+        Self {
+            semaphores: Mutex::new(HashMap::new()),
+            max_per_peer,
+        }
+    }
+
+    /// Takes one of `peer`'s slots, or `None` while they are all taken. The slot is returned
+    /// as soon as the returned permit is dropped.
+    pub(crate) fn try_acquire(&self, peer: IpAddr) -> Option<OwnedSemaphorePermit> {
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !semaphores.contains_key(&peer) && semaphores.len() >= MAX_TRACKED_PEERS {
+            // The table holds one handle per address; an address with a slot taken holds more.
+            semaphores.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+        }
+        semaphores
+            .entry(peer)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_peer)))
+            .clone()
+            .try_acquire_owned()
+            .ok()
     }
 }
 
@@ -211,11 +278,29 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccept
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
+/// Caps of the handshakes a [`TlsListener`] keeps in flight.
+#[derive(Debug, Clone, Copy)]
+struct HandshakeLimits {
+    /// Handshakes in flight at the same time, whichever their address.
+    max_in_flight: usize,
+    /// Handshakes in flight at the same time for one client address.
+    max_per_peer: usize,
+}
+
+impl HandshakeLimits {
+    /// Caps of the remote API server.
+    const SERVER: Self = Self {
+        max_in_flight: MAX_IN_FLIGHT_HANDSHAKES,
+        max_per_peer: MAX_IN_FLIGHT_HANDSHAKES_PER_PEER,
+    };
+}
+
 /// Non-blocking TLS `Listener` adapter for `axum::serve`.
 ///
-/// A dedicated task accepts TCP connections, bounds and times out the handshakes, and forwards
-/// the established TLS streams over a channel. Dropping the listener aborts that task, so a
-/// stopped server never keeps accepting connections in the background.
+/// A dedicated task accepts TCP connections, bounds (globally and per client address) and
+/// times out the handshakes, and forwards the established TLS streams over a channel. Dropping
+/// the listener aborts that task, so a stopped server never keeps accepting connections in the
+/// background.
 pub struct TlsListener {
     local_addr: SocketAddr,
     rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
@@ -224,9 +309,19 @@ pub struct TlsListener {
 
 impl TlsListener {
     pub fn bind_existing(tcp: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
+        Self::bind_with_limits(tcp, acceptor, HandshakeLimits::SERVER)
+    }
+
+    /// [`TlsListener::bind_existing`] with explicit handshake caps.
+    fn bind_with_limits(
+        tcp: TcpListener,
+        acceptor: TlsAcceptor,
+        limits: HandshakeLimits,
+    ) -> io::Result<Self> {
         let local_addr = tcp.local_addr()?;
-        let (tx, rx) = mpsc::channel(MAX_IN_FLIGHT_HANDSHAKES);
-        let handshake_budget = Arc::new(Semaphore::new(MAX_IN_FLIGHT_HANDSHAKES));
+        let (tx, rx) = mpsc::channel(limits.max_in_flight);
+        let handshake_budget = Arc::new(Semaphore::new(limits.max_in_flight));
+        let peer_budget = Arc::new(PeerBudget::new(limits.max_per_peer));
         let accept_task = tokio::spawn(async move {
             loop {
                 // A failed `accept` (EMFILE, ECONNABORTED, ...) is transient: log it and keep
@@ -247,12 +342,19 @@ impl TlsListener {
                     warn_handshake_budget_exhausted(addr);
                     continue;
                 };
+                let Some(peer_permit) = peer_budget.try_acquire(addr.ip()) else {
+                    // `stream` and `permit` are dropped here, which closes the connection at
+                    // once and returns the global slot it had taken.
+                    warn_peer_handshake_budget_exhausted(addr, limits.max_per_peer);
+                    continue;
+                };
                 let acc = acceptor.clone();
                 let sender = tx.clone();
                 tokio::spawn(async move {
                     // Held until the handshake finished (or timed out), so peers that never
-                    // send a ClientHello cannot exceed the in-flight budget.
+                    // send a ClientHello can exceed neither budget.
                     let _permit = permit;
+                    let _peer_permit = peer_permit;
                     match timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
                         Ok(Ok(tls_stream)) => {
                             let _ = sender.send((tls_stream, addr)).await;
@@ -313,6 +415,7 @@ impl Listener for TlsListener {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use std::time::Instant;
 
     use rustls::pki_types::ServerName;
@@ -320,16 +423,18 @@ mod tests {
 
     use super::*;
 
-    /// Binds a listener backed by a fresh self-signed certificate and returns it with its
-    /// address, the certificate path (for trusting clients) and a handle to the accept task.
+    /// Binds a listener with `limits`, backed by a fresh self-signed certificate, and returns
+    /// it with its address, the certificate path (for trusting clients) and a handle to the
+    /// accept task.
     async fn bound_listener(
         dir: &Path,
+        limits: HandshakeLimits,
     ) -> (TlsListener, SocketAddr, PathBuf, tokio::task::AbortHandle) {
         let (cert_path, key_path) = ensure_remote_self_signed_tls_files(dir, &[]).unwrap();
         let acceptor = build_tls_acceptor(&cert_path, &key_path).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let listener = TlsListener::bind_existing(tcp, acceptor).unwrap();
+        let listener = TlsListener::bind_with_limits(tcp, acceptor, limits).unwrap();
         let accept_task = listener.accept_task.abort_handle();
         (listener, addr, cert_path, accept_task)
     }
@@ -448,10 +553,49 @@ mod tests {
         assert_eq!(granted, 1, "exactly one concurrent caller must win");
     }
 
+    #[test]
+    fn peer_budget_caps_the_slots_of_one_address_and_frees_them_when_dropped() {
+        let budget = PeerBudget::new(3);
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+        let mut held: Vec<_> = (0..3)
+            .map(|_| budget.try_acquire(peer).expect("within the budget"))
+            .collect();
+        assert!(
+            budget.try_acquire(peer).is_none(),
+            "the budget of the address is exhausted"
+        );
+        assert!(
+            budget.try_acquire(other).is_some(),
+            "another address has a budget of its own"
+        );
+
+        // Dropping the permit returns its slot.
+        drop(held.pop());
+        let reacquired = budget.try_acquire(peer).expect("the freed slot is reusable");
+        assert!(budget.try_acquire(peer).is_none());
+
+        // A full table forgets the addresses without a slot in flight, never one holding a
+        // slot: its budget would otherwise be rebuilt from scratch.
+        for i in 0..MAX_TRACKED_PEERS {
+            let address = IpAddr::V4(Ipv4Addr::from(u32::try_from(i).unwrap()));
+            drop(budget.try_acquire(address));
+        }
+        let table = budget.semaphores.lock().unwrap();
+        assert!(table.len() <= MAX_TRACKED_PEERS);
+        assert!(table.contains_key(&peer));
+        assert!(!table.contains_key(&other));
+        drop(table);
+        assert!(budget.try_acquire(peer).is_none());
+        drop(reacquired);
+    }
+
     #[tokio::test]
     async fn forwards_completed_handshakes_and_cleans_up_on_drop() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (mut listener, addr, cert_path, accept_task) = bound_listener(dir.path()).await;
+        let (mut listener, addr, cert_path, accept_task) =
+            bound_listener(dir.path(), HandshakeLimits::SERVER).await;
         assert_eq!(Listener::local_addr(&listener).unwrap(), addr);
 
         let client_config = client_config_trusting(&cert_path);
@@ -483,15 +627,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connections_over_the_handshake_budget_are_closed_immediately() {
+    async fn connections_over_the_global_handshake_budget_are_closed_immediately() {
+        // The per-address cap sits far above the global one, so only the global budget can
+        // refuse a connection here.
+        const LIMITS: HandshakeLimits = HandshakeLimits {
+            max_in_flight: 3,
+            max_per_peer: 1_000,
+        };
         let dir = tempfile::TempDir::new().unwrap();
-        let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path()).await;
+        let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path(), LIMITS).await;
 
         // Peers that never send a ClientHello each hold one in-flight permit.
         let mut stalled = Vec::new();
-        for _ in 0..MAX_IN_FLIGHT_HANDSHAKES {
+        for _ in 0..LIMITS.max_in_flight {
             stalled.push(TcpStream::connect(addr).await.unwrap());
         }
+        sleep(Duration::from_millis(100)).await;
         let mut over_budget = TcpStream::connect(addr).await.unwrap();
         let mut byte = [0u8; 1];
         let read = tokio::time::timeout(Duration::from_secs(5), over_budget.read(&mut byte))
@@ -506,6 +657,66 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        drop(listener);
+        assert_accept_task_aborted(accept_task).await;
+    }
+
+    #[tokio::test]
+    async fn handshakes_of_one_address_over_their_budget_are_closed_immediately() {
+        // The global budget sits far above the per-address one, so only the per-address cap
+        // can refuse a connection here.
+        const LIMITS: HandshakeLimits = HandshakeLimits {
+            max_in_flight: 1_000,
+            max_per_peer: 2,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path(), LIMITS).await;
+        let mut byte = [0u8; 1];
+
+        // Two connections of one address that never send a ClientHello hold both of its
+        // slots...
+        let mut stalled = Vec::new();
+        for _ in 0..LIMITS.max_per_peer {
+            stalled.push(TcpStream::connect(addr).await.unwrap());
+        }
+        sleep(Duration::from_millis(100)).await;
+
+        // ...so a third one from it is closed at once, although the global budget is free.
+        let mut over_budget = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), over_budget.read(&mut byte))
+            .await
+            .expect("a handshake over the budget of its address must be closed without waiting for the timeout")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // The in-budget connections are still parked on their handshake, not closed.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stalled[0].read(&mut byte))
+                .await
+                .is_err()
+        );
+
+        // Closing one of them frees its slot: a new handshake of the address is admitted again
+        // and, like the others, stays parked instead of being closed.
+        drop(stalled.pop());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut admitted = None;
+        while admitted.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "a freed slot must admit a new handshake of the address"
+            );
+            sleep(Duration::from_millis(20)).await;
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            if timeout(Duration::from_millis(200), conn.read(&mut byte))
+                .await
+                .is_err()
+            {
+                admitted = Some(conn);
+            }
+        }
+        drop(admitted);
 
         drop(listener);
         assert_accept_task_aborted(accept_task).await;

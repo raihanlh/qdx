@@ -37,10 +37,13 @@ pub const MAX_SQL_INPUT_BYTES: usize = 128 * 1024;
 /// Hard ceiling on `(`/`[` nesting accepted before parsing, counted outside string literals
 /// and comments. The readonly walker's own depth limit only applies after the parse.
 pub const MAX_SQL_PAREN_DEPTH: usize = 64;
-/// Hard ceiling on operator tokens outside string literals and comments: the symbol operators
-/// `+ - * / % ^ || = <> != < > <= >= ::` and the keyword operators `AND OR NOT LIKE ILIKE IN IS
-/// BETWEEN SIMILAR`. A flat chain (`1+1+1+...`) opens no bracket, yet the parser builds a
-/// left-leaning expression tree one level per operator, so the chain is bounded before parsing.
+/// Hard ceiling on operator tokens outside string literals and comments: every symbol operator
+/// (`+ - * / % ^ = < > | & # ~ ? @ !` and the two-character `|| <> != <= >= ::`) and every
+/// operator keyword (`AND OR NOT LIKE ILIKE IN IS BETWEEN SIMILAR ISNULL NOTNULL OVERLAPS
+/// COLLATE AT TIME ZONE UNION INTERSECT EXCEPT CASE CAST`). A flat chain (`1+1+1+...`,
+/// `'a' COLLATE "C" COLLATE "C"...`, `SELECT 1 UNION SELECT 1 ...`) opens no bracket, yet the
+/// parser builds a left-leaning tree one level per operator, so the chain is bounded before
+/// parsing.
 pub const MAX_SQL_OPERATOR_TOKENS: usize = 128;
 
 /// Hard ceiling on nesting depth accepted by the readonly SQL walker. Every descent into a
@@ -51,6 +54,8 @@ const MAX_READONLY_WALK_DEPTH: u32 = 64;
 
 /// The only functions a readonly statement may call. Matched against the final, lowercased,
 /// unquoted name segment, so `pg_catalog.pg_sleep` and `"PG_Sleep"` resolve to `pg_sleep`.
+/// The call itself must be unqualified or qualified through `pg_catalog` only (see
+/// [`ensure_function_allowed`]): any other qualifier names a user-defined function.
 ///
 /// Every other function is refused: builtins that mutate server/session state, cancel or signal
 /// backends, promote a standby, reset statistics, write server files, or make outbound requests
@@ -1440,8 +1445,14 @@ fn sql_paren_depth(sql: &str) -> usize {
 
 /// Keyword operators counted by [`count_sql_operator_tokens`]: matched ASCII-case-insensitively
 /// as whole words, so `android`, `is_active`, and the quoted column `"and"` are not operators.
+///
+/// Every keyword that is an operator is listed, not only the boolean ones: the postfix
+/// `COLLATE`, the set operators, and the `CASE` / `CAST` expression forms each nest one AST
+/// level per keyword without opening a bracket. All of them are reserved words in PostgreSQL,
+/// so counting them never misreads a column name.
 const SQL_KEYWORD_OPERATORS: &[&str] = &[
-    "AND", "OR", "NOT", "LIKE", "ILIKE", "IN", "IS", "BETWEEN", "SIMILAR",
+    "AND", "OR", "NOT", "LIKE", "ILIKE", "IN", "IS", "BETWEEN", "SIMILAR", "ISNULL", "NOTNULL",
+    "OVERLAPS", "COLLATE", "UNION", "INTERSECT", "EXCEPT", "CASE", "CAST",
 ];
 
 /// Operator tokens in `sql` outside string literals and comments, scanned under both backslash
@@ -1470,11 +1481,45 @@ fn two_character_operator(code: &[u8]) -> Option<&'static [u8]> {
         .find(|operator| code.starts_with(*operator))
 }
 
+/// Length of the identifier-like word at the start of `code`.
+fn word_len(code: &[u8]) -> usize {
+    code.iter()
+        .position(|byte| !is_identifier_byte(*byte))
+        .unwrap_or(code.len())
+}
+
+/// True when `word` (one identifier-like word) is one of [`SQL_KEYWORD_OPERATORS`].
+fn is_keyword_operator(word: &[u8]) -> bool {
+    SQL_KEYWORD_OPERATORS
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword.as_bytes()))
+}
+
+/// Length of the postfix operator `AT TIME ZONE` at the start of `code`, which must already
+/// begin with the word `AT`. `None` unless the words `TIME` and then `ZONE` follow, each after
+/// whitespace: on their own, `at`, `time`, and `zone` are ordinary column names.
+fn at_time_zone_len(code: &[u8]) -> Option<usize> {
+    let mut offset = word_len(code);
+    for expected in ["TIME", "ZONE"] {
+        offset += code[offset..]
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())?;
+        let len = word_len(&code[offset..]);
+        if !code[offset..offset + len].eq_ignore_ascii_case(expected.as_bytes()) {
+            return None;
+        }
+        offset += len;
+    }
+    Some(offset)
+}
+
 /// Operator tokens among the code bytes [`scan_sql_code`] reports: symbol operators matched
-/// longest-first (`<>` is one token, `||` is one token) and keyword operators matched as whole
-/// identifier-like words.
+/// longest-first (`<>` and `||` are one token each) and keyword operators matched as whole
+/// identifier-like words. Every symbol PostgreSQL uses as an operator is counted, including the
+/// bitwise, regex, and JSON ones (`|`, `&`, `#`, `~`, `?`, `@`, `!`), so no operator chain
+/// reaches the parser unbounded; multi-symbol operators such as `->>` count once per symbol.
 fn count_operator_tokens(code: &[u8]) -> usize {
-    const ONE_CHARACTER: &[u8] = b"+-*/%^=<>";
+    const ONE_CHARACTER: &[u8] = b"+-*/%^=<>|&~?@!#";
 
     let mut count = 0;
     let mut i = 0;
@@ -1487,17 +1532,18 @@ fn count_operator_tokens(code: &[u8]) -> usize {
             count += 1;
             i += 1;
         } else if is_identifier_byte(rest[0]) {
-            let word_end = rest
-                .iter()
-                .position(|byte| !is_identifier_byte(*byte))
-                .unwrap_or(rest.len());
-            if SQL_KEYWORD_OPERATORS
-                .iter()
-                .any(|keyword| rest[..word_end].eq_ignore_ascii_case(keyword.as_bytes()))
+            let len = word_len(rest);
+            if is_keyword_operator(&rest[..len]) {
+                count += 1;
+                i += len;
+            } else if rest[..len].eq_ignore_ascii_case(b"AT")
+                && let Some(len) = at_time_zone_len(rest)
             {
                 count += 1;
+                i += len;
+            } else {
+                i += len;
             }
-            i += word_end;
         } else {
             i += 1;
         }
@@ -1549,7 +1595,9 @@ pub fn check_sql_input_limits(sql: &str) -> Result<()> {
 
 /// Parses SQL into statements and enforces [`ExecutionPolicy::readonly`].
 ///
-/// Returns individual SQL statement strings ready for execution.
+/// Returns individual SQL statement strings ready for execution. Each one is the `Display`
+/// rendering of the validated AST, re-verified by parsing it back: the rendered text, not the
+/// input, is what runs, so it must re-parse to exactly the validated statement.
 pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Vec<String>> {
     // Checked on the raw input: whitespace is trimmed only afterwards, so padding cannot keep an
     // oversized query under the byte cap.
@@ -1585,7 +1633,52 @@ pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Ve
         }
     }
 
-    Ok(statements.into_iter().map(|s| s.to_string()).collect())
+    let mut rendered = Vec::with_capacity(statements.len());
+    for stmt in &statements {
+        let text = stmt.to_string();
+        ensure_rendered_statement_matches(stmt, &text, policy.readonly)?;
+        rendered.push(text);
+    }
+    Ok(rendered)
+}
+
+fn rendered_statement_error(detail: impl std::fmt::Display) -> QdxError {
+    QdxError::ReadOnlyViolation(format!(
+        "rendered SQL cannot be re-verified as the validated statement: {detail}"
+    ))
+}
+
+/// Fails closed unless `rendered` (the `Display` form of `stmt`) parses back into exactly one
+/// statement that re-validates under the readonly rules (when `readonly`) and is the very same
+/// AST. The policy checks ran on the parsed tree, so they cover the executed text only if the
+/// rendering cannot change its meaning: a form that re-parses differently, into a batch, or not
+/// at all is refused under every policy.
+fn ensure_rendered_statement_matches(
+    stmt: &Statement,
+    rendered: &str,
+    readonly: bool,
+) -> Result<()> {
+    let dialect = PostgreSqlDialect {};
+    let mut reparsed = Parser::parse_sql(&dialect, rendered)
+        .map_err(|err| rendered_statement_error(format!("re-parsing failed: {err}")))?;
+    if reparsed.len() != 1 {
+        return Err(rendered_statement_error(format!(
+            "re-parses into {} statements, expected exactly 1",
+            reparsed.len()
+        )));
+    }
+    let Some(reparsed) = reparsed.pop() else {
+        return Err(rendered_statement_error("re-parses into no statements"));
+    };
+    if readonly {
+        ensure_sql_statement_readonly(&reparsed)?;
+    }
+    if reparsed != *stmt {
+        return Err(rendered_statement_error(
+            "re-parses into a different statement",
+        ));
+    }
+    Ok(())
 }
 
 /// Depth bound for a statement under a read-write policy: the statement's own query, or the
@@ -1641,15 +1734,23 @@ fn statement_label(stmt: &Statement) -> &'static str {
 }
 
 fn ensure_query_readonly(query: &Query) -> Result<()> {
+    ensure_query_readonly_at(query, 0)
+}
+
+/// Depth-tracked body of [`ensure_query_readonly`]. Every descent into a CTE or a set
+/// expression advances the depth, exactly like the function walk below, so a flat `UNION`
+/// chain (which opens no bracket) is bounded before this recursion follows it.
+fn ensure_query_readonly_at(query: &Query, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
     ensure_no_locks(query)?;
 
     if let Some(with) = &query.with {
         for Cte { query: cte_q, .. } in &with.cte_tables {
-            ensure_query_readonly(cte_q)?;
+            ensure_query_readonly_at(cte_q, depth)?;
         }
     }
 
-    ensure_set_expr_readonly(&query.body)
+    ensure_set_expr_readonly(&query.body, depth)
 }
 
 /// Rejects every row-locking clause (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`,
@@ -1664,7 +1765,8 @@ fn ensure_no_locks(query: &Query) -> Result<()> {
     Ok(())
 }
 
-fn ensure_set_expr_readonly(expr: &SetExpr) -> Result<()> {
+fn ensure_set_expr_readonly(expr: &SetExpr, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
     match expr {
         SetExpr::Select(select) => {
             if select.into.is_some() {
@@ -1674,10 +1776,10 @@ fn ensure_set_expr_readonly(expr: &SetExpr) -> Result<()> {
             }
             Ok(())
         }
-        SetExpr::Query(inner) => ensure_query_readonly(inner),
+        SetExpr::Query(inner) => ensure_query_readonly_at(inner, depth),
         SetExpr::SetOperation { left, right, .. } => {
-            ensure_set_expr_readonly(left)?;
-            ensure_set_expr_readonly(right)
+            ensure_set_expr_readonly(left, depth)?;
+            ensure_set_expr_readonly(right, depth)
         }
         SetExpr::Values(_) | SetExpr::Table(_) => Ok(()),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
@@ -1712,17 +1814,55 @@ fn denied_function_error(name: impl std::fmt::Display) -> QdxError {
     ))
 }
 
-/// Fails closed: a function is permitted only when its leaf name is explicitly allow-listed.
-/// Skipped entirely by depth-only walks (see [`WalkRules`]).
+fn schema_qualified_function_error(name: &ObjectName) -> QdxError {
+    QdxError::ReadOnlyViolation(format!(
+        "function '{name}' is schema-qualified; readonly mode permits only unqualified calls \
+         or calls qualified through pg_catalog"
+    ))
+}
+
+/// True when `part` names the `pg_catalog` schema. An unquoted identifier folds to lower
+/// case, so `PG_CATALOG` is `pg_catalog`; a quoted one is matched exactly, because
+/// `"PG_CATALOG"` is a different schema that anyone with CREATE may define functions in.
+fn is_pg_catalog_qualifier(part: &ObjectNamePart) -> bool {
+    match part {
+        ObjectNamePart::Identifier(ident) => match ident.quote_style {
+            None => ident.value.eq_ignore_ascii_case("pg_catalog"),
+            Some(_) => ident.value == "pg_catalog",
+        },
+        ObjectNamePart::Function(_) => false,
+    }
+}
+
+/// True when `name` is an unqualified call (`count`) or qualified through `pg_catalog` only
+/// (`pg_catalog.count`). PostgreSQL resolves every builtin in `pg_catalog`, so both spellings
+/// are the same function; any other qualifier (`public.lower`, `evil.count`) is a
+/// user-defined function, whatever allow-listed leaf it shadows.
+fn is_unqualified_or_pg_catalog_qualified(name: &ObjectName) -> bool {
+    match name.0.as_slice() {
+        [_] => true,
+        [qualifier, _] => is_pg_catalog_qualifier(qualifier),
+        _ => false,
+    }
+}
+
+/// Fails closed: a function is permitted only when its leaf name is explicitly allow-listed
+/// and the call is unqualified or qualified through `pg_catalog`. Skipped entirely by
+/// depth-only walks (see [`WalkRules`]).
 fn ensure_function_allowed(name: &ObjectName) -> Result<()> {
     if !walk_enforces_readonly_rules() {
         return Ok(());
     }
-    match function_leaf_ident(name) {
-        Some(leaf) if is_allowed_function_leaf(&leaf.value) => Ok(()),
-        Some(_) => Err(denied_function_error(name)),
-        None => Err(denied_function_error("<unnamed function>")),
+    let Some(leaf) = function_leaf_ident(name) else {
+        return Err(denied_function_error("<unnamed function>"));
+    };
+    if !is_allowed_function_leaf(&leaf.value) {
+        return Err(denied_function_error(name));
     }
+    if !is_unqualified_or_pg_catalog_qualified(name) {
+        return Err(schema_qualified_function_error(name));
+    }
+    Ok(())
 }
 
 /// What a walk of a parsed query refuses besides excess depth.
@@ -3712,7 +3852,7 @@ mod tests {
             );
         }
 
-        // Allow-listed leaves pass however they are qualified, quoted, or nested.
+        // Allow-listed leaves pass unqualified or pg_catalog-qualified, quoted, and nested.
         for sql in [
             "SELECT count(*) FROM users",
             "SELECT lower(name) FROM users",
@@ -3961,6 +4101,255 @@ mod tests {
     }
 
     #[test]
+    fn sql_operator_limit_counts_every_operator_token() {
+        // Bitwise, regex, and JSON symbols count one token per symbol, longest-first.
+        assert_eq!(count_sql_operator_tokens("a | b & c # d ~ e ? f @ g ! h ^ i"), 8);
+        assert_eq!(count_sql_operator_tokens("a || b | c"), 2);
+        assert_eq!(count_sql_operator_tokens("a != b ! c"), 2);
+
+        // Postfix, set, and expression-form operator keywords.
+        assert_eq!(count_sql_operator_tokens("SELECT 'a' COLLATE \"C\""), 1);
+        assert_eq!(
+            count_sql_operator_tokens(
+                "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 EXCEPT SELECT 4"
+            ),
+            3
+        );
+        assert_eq!(count_sql_operator_tokens("CASE WHEN a THEN CAST(b AS int) END"), 2);
+
+        // `AT TIME ZONE` is one operator whatever its case or spacing; `at`, `time`, and
+        // `zone` on their own are ordinary identifiers.
+        assert_eq!(
+            count_sql_operator_tokens("now() AT TIME ZONE 'UTC' at\ntime  zone 'UTC'"),
+            2
+        );
+        assert_eq!(
+            count_sql_operator_tokens("SELECT at, time, zone FROM t AT TIME"),
+            0
+        );
+        assert_eq!(
+            count_sql_operator_tokens("SELECT AT TIMEZONE, AT TIME ZONK FROM t"),
+            0
+        );
+
+        // Operators inside string literals are data, not code.
+        assert_eq!(count_sql_operator_tokens("SELECT '|&~?@!# COLLATE UNION'"), 0);
+    }
+
+    #[test]
+    fn deep_operator_chains_without_brackets_are_rejected_cleanly() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+
+        // One token past the cap: the pre-parse guard refuses every bracket-free chain before
+        // the recursive descent parser (or the AST drop) sees it, under either policy.
+        for chain in [
+            format!("SELECT 1{}", " | 1".repeat(MAX_SQL_OPERATOR_TOKENS + 1)),
+            format!(
+                "SELECT 'a'{}",
+                " COLLATE \"C\"".repeat(MAX_SQL_OPERATOR_TOKENS + 1)
+            ),
+            format!(
+                "SELECT 1{}",
+                " UNION SELECT 1".repeat(MAX_SQL_OPERATOR_TOKENS + 1)
+            ),
+            format!(
+                "SELECT now(){}",
+                " AT TIME ZONE 'UTC'".repeat(MAX_SQL_OPERATOR_TOKENS + 1)
+            ),
+        ] {
+            assert!(
+                matches!(
+                    check_sql_input_limits(&chain),
+                    Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                ),
+                "{chain:.32}"
+            );
+            for policy in [&ro, &rw] {
+                assert!(
+                    matches!(
+                        validate_sql_statements(&chain, policy),
+                        Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                    ),
+                    "{chain:.32}"
+                );
+            }
+        }
+
+        // Within the token cap but twice the walk depth, the parsed chain is refused before
+        // anything renders it: the readonly walk reports a readonly violation and the
+        // depth-only walk of a read-write policy a query error.
+        for chain in [
+            format!("SELECT 1{}", " | 1".repeat(MAX_SQL_OPERATOR_TOKENS)),
+            format!(
+                "SELECT 'a'{}",
+                " COLLATE \"C\"".repeat(MAX_SQL_OPERATOR_TOKENS)
+            ),
+            format!("SELECT 1{}", " UNION SELECT 1".repeat(MAX_SQL_OPERATOR_TOKENS)),
+        ] {
+            assert!(check_sql_input_limits(&chain).is_ok(), "{chain:.32}");
+            assert!(
+                matches!(
+                    validate_sql_statements(&chain, &ro),
+                    Err(QdxError::ReadOnlyViolation(msg))
+                        if msg.contains("nesting exceeds the readonly limit")
+                ),
+                "{chain:.32}"
+            );
+            assert!(
+                matches!(
+                    validate_sql_statements(&chain, &rw),
+                    Err(QdxError::Query(msg)) if msg.contains("nesting exceeds the limit")
+                ),
+                "{chain:.32}"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_bounds_set_operation_depth_before_the_function_walk() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let dialect = PostgreSqlDialect {};
+
+        // A modest chain is a plain readonly query.
+        let modest = format!("SELECT 1{}", " UNION SELECT 1".repeat(8));
+        assert!(validate_sql_statements(&modest, &ro).is_ok());
+
+        // Twice the walk depth, still within the token cap: `ensure_query_readonly` refuses it
+        // on its own, so the set-operation recursion is bounded before the function walk runs.
+        let deep = format!(
+            "SELECT 1{}",
+            " UNION SELECT 1".repeat(MAX_READONLY_WALK_DEPTH as usize * 2)
+        );
+        assert!(check_sql_input_limits(&deep).is_ok());
+        let statements = Parser::parse_sql(&dialect, &deep).unwrap();
+        let Statement::Query(query) = &statements[0] else {
+            unreachable!("a UNION chain parses as a single query");
+        };
+        assert!(matches!(
+            ensure_query_readonly(query),
+            Err(QdxError::ReadOnlyViolation(msg))
+                if msg.contains("nesting exceeds the readonly limit")
+        ));
+        assert!(matches!(
+            validate_sql_statements(&deep, &ro),
+            Err(QdxError::ReadOnlyViolation(msg))
+                if msg.contains("nesting exceeds the readonly limit")
+        ));
+    }
+
+    #[test]
+    fn validate_sql_statements_reverifies_the_rendered_statement() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+        let dialect = PostgreSqlDialect {};
+
+        // Rendering may normalise keywords; the re-parsed AST must still be the validated one.
+        assert_eq!(
+            validate_sql_statements("select lower('a') as x; SELECT 1", &ro).unwrap(),
+            vec!["SELECT lower('a') AS x".to_string(), "SELECT 1".to_string()]
+        );
+        assert_eq!(
+            validate_sql_statements("select 1 from t for share", &rw).unwrap(),
+            vec!["SELECT 1 FROM t FOR SHARE".to_string()]
+        );
+
+        let stmt = |sql: &str| Parser::parse_sql(&dialect, sql).unwrap().remove(0);
+        let select_one = stmt("SELECT 1");
+        assert!(ensure_rendered_statement_matches(&select_one, "SELECT 1", true).is_ok());
+        assert!(ensure_rendered_statement_matches(&select_one, "SELECT 1", false).is_ok());
+
+        // A rendering that re-parses into another statement, a batch, or nothing at all is
+        // refused under both policies: the text that executes is not the text validated.
+        for rendered in ["SELECT 2", "SELECT 1; DROP TABLE t", "SELECT", ""] {
+            for readonly in [true, false] {
+                assert!(
+                    matches!(
+                        ensure_rendered_statement_matches(&select_one, rendered, readonly),
+                        Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("re-verified")
+                    ),
+                    "{rendered:?} (readonly={readonly})"
+                );
+            }
+        }
+
+        // Under readonly the rendering must also re-validate on its own.
+        let locked = stmt("SELECT 1 FROM t FOR UPDATE");
+        let rendered = "SELECT 1 FROM t FOR UPDATE";
+        assert!(matches!(
+            ensure_rendered_statement_matches(&locked, rendered, true),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("row-locking")
+        ));
+        assert!(ensure_rendered_statement_matches(&locked, rendered, false).is_ok());
+    }
+
+    #[test]
+    fn readonly_function_allow_list_refuses_schema_qualified_calls() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        // Unqualified and pg_catalog-qualified calls name the same builtin to PostgreSQL.
+        for sql in [
+            "SELECT lower('a')",
+            "SELECT pg_catalog.lower('a')",
+            "SELECT PG_CATALOG.lower('a')",
+            "SELECT \"pg_catalog\".lower('a')",
+            "SELECT * FROM pg_catalog.generate_series(1, 2)",
+            "SELECT count(*) FROM users",
+        ] {
+            assert!(validate_sql_statements(sql, &policy).is_ok(), "{sql}");
+        }
+
+        // Any other qualifier names a user-defined function, whatever allow-listed leaf it
+        // shadows; a three-part name and a case-different quoted schema are refused too.
+        for sql in [
+            "SELECT public.lower('a')",
+            "SELECT evil.count(*)",
+            "SELECT public.pg_catalog.count(*)",
+            "SELECT \"PG_CATALOG\".count(*)",
+            "SELECT * FROM public.generate_series(1, 2)",
+        ] {
+            assert!(
+                matches!(
+                    validate_sql_statements(sql, &policy),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("schema-qualified")
+                ),
+                "{sql}"
+            );
+            let classified = classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{sql}");
+        }
+
+        // The rule only governs readonly policies.
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..policy
+        };
+        assert!(validate_sql_statements("SELECT public.lower('a')", &rw).is_ok());
+    }
+
+    #[test]
     fn readwrite_policy_bounds_query_depth_before_rendering() {
         let rw = ExecutionPolicy {
             readonly: false,
@@ -3968,8 +4357,9 @@ mod tests {
             timeout_ms: 5000,
         };
 
-        // A flat `UNION` chain opens no bracket and has no operator token, so only the AST walk
-        // sees its depth. It must be refused before `to_string()` recurses over it.
+        // A flat `UNION` chain opens no bracket and, this short, stays within the operator
+        // token cap, so only the AST walk sees its depth. It must be refused before
+        // `to_string()` recurses over it.
         let chain = format!(
             "SELECT 1{}",
             " UNION SELECT 1".repeat(MAX_READONLY_WALK_DEPTH as usize + 1)

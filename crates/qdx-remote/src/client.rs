@@ -72,7 +72,8 @@ pub async fn probe_healthz(
 }
 
 /// `reqwest`-based [`RemoteConnector`] talking to a remote `qdx serve` / `RemoteApiDaemonHandle`
-/// over HTTP or HTTPS with Bearer API key authentication.
+/// over HTTPS, or over plaintext HTTP only when `insecure_skip_verify` explicitly allows it,
+/// with Bearer API key authentication.
 #[derive(Debug, Default, Clone)]
 pub struct HttpRemoteConnector;
 
@@ -85,6 +86,15 @@ impl HttpRemoteConnector {
 
     fn build_client(remote: &RemoteHostConfig) -> Result<Client> {
         install_rustls_ring_provider();
+        // Every request carries the bearer key, so it is never sent over plaintext `http://`,
+        // not even to loopback, unless the user explicitly opted in.
+        if is_plaintext_http(&remote.url) && !remote.insecure_skip_verify {
+            return Err(QdxError::Config(format!(
+                "refusing to send the API key of remote host '{}' over plaintext HTTP ({}): use an https:// URL and trust its certificate with ca_cert_path, or set insecure_skip_verify to allow plaintext",
+                remote.name,
+                remote.url.trim()
+            )));
+        }
         let mut builder = Client::builder()
             .use_rustls_tls()
             // Never follow redirects: a remote host must not be able to point this client and
@@ -122,6 +132,15 @@ impl HttpRemoteConnector {
             .build()
             .map_err(|err| QdxError::Connection(format!("failed building HTTP client: {err}")))
     }
+}
+
+/// Whether `url` addresses its host over plaintext HTTP.
+///
+/// The URL is parsed by the very parser `reqwest` uses, so the scheme read here is the one the
+/// request would be sent with, whatever the letter case or the surrounding whitespace. A URL
+/// that cannot be parsed is not plaintext: no request can ever leave on it.
+fn is_plaintext_http(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|url| url.scheme() == "http")
 }
 
 #[async_trait]
@@ -599,6 +618,7 @@ mod tests {
                 "HTTP/1.1 302 Found\r\nLocation: http://{collector_addr}/api/v1/connections\r\nContent-Length: 0\r\n\r\n"
             ))
             .await,
+            "insecure_skip_verify": true,
             "created_at": "1970-01-01T00:00:00Z",
             "updated_at": "1970-01-01T00:00:00Z",
         }))
@@ -620,6 +640,107 @@ mod tests {
                 .await
                 .is_err(),
             "the redirect target must never be contacted"
+        );
+    }
+
+    /// A remote host record pointing at `url`, allowing plaintext or not per the opt-in.
+    fn remote_host(url: &str, insecure_skip_verify: bool) -> RemoteHostConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "test-host",
+            "url": url,
+            "insecure_skip_verify": insecure_skip_verify,
+            "created_at": "1970-01-01T00:00:00Z",
+            "updated_at": "1970-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    /// Whether `err` is the refusal to send the key over plaintext HTTP, pointing at `https://`
+    /// together with `ca_cert_path`.
+    fn plaintext_refusal(err: &QdxError) -> bool {
+        matches!(err, QdxError::Config(message)
+            if message.contains("https://") && message.contains("ca_cert_path"))
+    }
+
+    #[test]
+    fn is_plaintext_http_reads_the_scheme_like_the_request_would() {
+        for url in [
+            "http://127.0.0.1:4747",
+            "HTTP://localhost:4747",
+            " http://[::1]:4747 ",
+            "\thttp://example.test",
+        ] {
+            assert!(is_plaintext_http(url), "{url:?}");
+        }
+        for url in [
+            "https://127.0.0.1:4747",
+            "HTTPS://example.test",
+            "localhost:4747",
+            "not a url",
+        ] {
+            assert!(!is_plaintext_http(url), "{url:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn build_client_refuses_plaintext_http_unless_explicitly_allowed() {
+        // Plaintext is refused, on loopback too, as long as the opt-in is not set...
+        for url in [
+            "http://127.0.0.1:4747",
+            "HTTP://localhost:4747",
+            " http://[::1]:4747 ",
+        ] {
+            let err = HttpRemoteConnector::build_client(&remote_host(url, false))
+                .err()
+                .expect("plaintext HTTP must be refused");
+            assert!(plaintext_refusal(&err), "{url}: {err:?}");
+        }
+
+        // ...even with a CA certificate configured, which plaintext HTTP cannot use...
+        let mut configured = remote_host("http://127.0.0.1:4747", false);
+        configured.ca_cert_path = Some("host-cert.pem".into());
+        let err = HttpRemoteConnector::build_client(&configured)
+            .err()
+            .expect("plaintext HTTP must be refused");
+        assert!(plaintext_refusal(&err), "{err:?}");
+
+        // ...while the explicit opt-in admits plaintext, and HTTPS needs none.
+        assert!(
+            HttpRemoteConnector::build_client(&remote_host("http://127.0.0.1:4747", true)).is_ok()
+        );
+        assert!(
+            HttpRemoteConnector::build_client(&remote_host("https://127.0.0.1:4747", false))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn plaintext_remote_is_refused_before_any_request_leaves() {
+        // A collector records any request that would be sent, bearer key included...
+        let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = collector.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = collector.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+        });
+
+        let remote = remote_host(&format!("http://{addr}"), false);
+        let err = HttpRemoteConnector
+            .discover_connections(&remote, &SecretString::new("secret-token"))
+            .await
+            .err()
+            .expect("plaintext HTTP must be refused");
+        assert!(plaintext_refusal(&err), "{err:?}");
+
+        // ...so the refusal happens before a connection is even opened.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx)
+                .await
+                .is_err(),
+            "no request must be sent over plaintext HTTP"
         );
     }
 }

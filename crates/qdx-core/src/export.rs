@@ -638,6 +638,35 @@ fn quote_sql_table(table: &str) -> String {
         .join(".")
 }
 
+/// Quotes `value` as a PostgreSQL string literal that parses to the same value whether the
+/// server's `standard_conforming_strings` setting is `on` or `off`.
+///
+/// A value without a backslash is emitted with the standard `'...'` form and doubled single
+/// quotes; that form is unambiguous in both modes, so plain values keep their existing
+/// output. A value that contains a backslash is emitted with the escape-string form
+/// `E'...'`, in which backslashes are always escape characters regardless of the server
+/// setting: every `\` is doubled, `'` is doubled, and raw line breaks are written as the
+/// `\r` and `\n` escapes so the literal always stays on a single line.
+fn quote_sql_string(value: &str) -> String {
+    if !value.contains('\\') {
+        return format!("'{}'", value.replace('\'', "''"));
+    }
+
+    let mut out = String::with_capacity(value.len() * 2 + 3);
+    out.push_str("E'");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn quote_sql_literal(value: &DataValue) -> String {
     match value {
         DataValue::Null => "NULL".to_string(),
@@ -665,20 +694,20 @@ fn quote_sql_literal(value: &DataValue) -> String {
             {
                 trimmed.to_string()
             } else {
-                format!("'{}'", trimmed.replace('\'', "''"))
+                quote_sql_string(trimmed)
             }
         }
         DataValue::String(s)
         | DataValue::Timestamp(s)
         | DataValue::Uuid(s)
-        | DataValue::ObjectId(s) => format!("'{}'", s.replace('\'', "''")),
+        | DataValue::ObjectId(s) => quote_sql_string(s),
         DataValue::Bytes(bytes) => {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             format!("'\\x{hex}'")
         }
         DataValue::Json(v) => {
             let json = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
-            format!("'{}'", json.replace('\'', "''"))
+            quote_sql_string(&json)
         }
     }
 }
@@ -1193,5 +1222,66 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(md, expected);
+    }
+
+    #[test]
+    fn sql_string_literals_with_backslashes_use_postgres_escape_string_syntax() {
+        // A trailing backslash would otherwise escape the closing quote when the server has
+        // `standard_conforming_strings` off, so the literal could never terminate cleanly.
+        let trailing = quote_sql_literal(&DataValue::String("C:\\Users\\alice\\".into()));
+        assert_eq!(trailing, r"E'C:\\Users\\alice\\'");
+
+        let only_backslash = quote_sql_literal(&DataValue::String("\\".into()));
+        assert_eq!(only_backslash, r"E'\\'");
+
+        // A backslash-escaped quote would otherwise swallow the closing quote and let the
+        // rest of the statement be read as part of the string.
+        let escaped_quote = quote_sql_literal(&DataValue::String(r"\'".into()));
+        assert_eq!(escaped_quote, r"E'\\'''");
+
+        // Inside `E'...'` every backslash is doubled, quotes are doubled, and raw line
+        // breaks become `\r` / `\n` so the literal always stays on one line.
+        let mixed = quote_sql_literal(&DataValue::String("a\\b'c\r\nd".into()));
+        assert_eq!(mixed, r"E'a\\b''c\r\nd'");
+
+        // The same quoting covers every text-like variant and other data-derived text.
+        let uuid = quote_sql_literal(&DataValue::Uuid(r"\'".into()));
+        assert_eq!(uuid, r"E'\\'''");
+        let decimal = quote_sql_literal(&DataValue::Decimal(r"1\2".into()));
+        assert_eq!(decimal, r"E'1\\2'");
+        let json_text = quote_sql_string(r#"{"path":"C:\\tmp"}"#);
+        assert_eq!(json_text, r#"E'{"path":"C:\\\\tmp"}'"#);
+    }
+
+    #[test]
+    fn sql_string_literals_without_backslashes_keep_standard_quoting() {
+        let quoted = quote_sql_literal(&DataValue::String("O'Brien".into()));
+        assert_eq!(quoted, "'O''Brien'");
+
+        // Raw line breaks in plain strings are left exactly as they are.
+        let multiline = quote_sql_literal(&DataValue::String("line1\nline2".into()));
+        assert_eq!(multiline, "'line1\nline2'");
+
+        let empty = quote_sql_literal(&DataValue::String(String::new()));
+        assert_eq!(empty, "''");
+
+        let sql = export_result_to_string(
+            &cells_result(vec![
+                DataValue::String("C:\\dir\\".into()),
+                DataValue::String(r"\'".into()),
+                DataValue::String("O'Brien".into()),
+            ]),
+            &ExportOptions {
+                format: ExportFormat::Sql,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = concat!(
+            "INSERT INTO \"export_table\" (\"c0\", \"c1\", \"c2\") VALUES",
+            "\n  ",
+            r"(E'C:\\dir\\', E'\\''', 'O''Brien');"
+        );
+        assert_eq!(sql, expected);
     }
 }

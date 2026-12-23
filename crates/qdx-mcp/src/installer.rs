@@ -1,9 +1,17 @@
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use qdx_core::{QdxError, Result, write_private_file};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::tls::is_valid_dns_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpConfigFormat {
@@ -185,6 +193,78 @@ pub enum McpClientEndpoint {
     },
 }
 
+/// Opt-ins for installing the qdx MCP entry into a client configuration. Every field defaults
+/// to the safe choice, so [`InstallOptions::default`] refuses everything the installer guards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// `--allow-insecure-http`: accept an HTTP entry without the installer's checks. Without it
+    /// the installer refuses to write the bearer token into a plaintext `http://` entry, and
+    /// refuses to point a client at an endpoint that does not answer like the qdx daemon.
+    pub allow_insecure_http: bool,
+}
+
+/// Refuses an HTTP entry that embeds the bearer token unless the client would reach it over an
+/// encrypted transport, or the operator opted in through [`InstallOptions::allow_insecure_http`].
+/// Entries without a token and `stdio` entries are not its business.
+pub fn check_http_token_install(
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
+) -> Result<()> {
+    let McpClientEndpoint::Http {
+        url,
+        bearer_token: Some(_),
+    } = endpoint
+    else {
+        return Ok(());
+    };
+    if options.allow_insecure_http {
+        return Ok(());
+    }
+    match url_scheme(url) {
+        HttpScheme::Encrypted => Ok(()),
+        HttpScheme::Plaintext => Err(QdxError::Config(format!(
+            "refused to write the qdx MCP bearer token into the plaintext endpoint '{url}': the \
+             token would be sent unencrypted; prefer `--transport stdio` for local clients or \
+             `--tls` for HTTP, or pass `--allow-insecure-http` to accept this"
+        ))),
+        HttpScheme::Unknown => Err(QdxError::Config(format!(
+            "refused to write the qdx MCP bearer token into '{url}': the URL has no http:// or \
+             https:// scheme, so the token's transport cannot be verified; pass \
+             `--allow-insecure-http` to accept this"
+        ))),
+    }
+}
+
+/// How a client would reach an HTTP URL, as far as the bearer token is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpScheme {
+    Plaintext,
+    Encrypted,
+    /// No scheme, an unknown one, or a malformed URL: nothing is assumed about it.
+    Unknown,
+}
+
+fn url_scheme(url: &str) -> HttpScheme {
+    let Some((scheme, _)) = url.split_once("://") else {
+        return HttpScheme::Unknown;
+    };
+    if !is_uri_scheme(scheme) {
+        return HttpScheme::Unknown;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => HttpScheme::Plaintext,
+        "https" => HttpScheme::Encrypted,
+        _ => HttpScheme::Unknown,
+    }
+}
+
+/// RFC 3986 scheme syntax: a letter followed by letters, digits, `+`, `-` or `.`.
+fn is_uri_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Resolves the active `qdx` executable path when running as a real `qdx` binary
 /// (skipping Cargo test binaries under `target/.../deps/`), falling back to `"qdx"`.
 #[must_use]
@@ -363,9 +443,21 @@ fn install_notices(endpoint: &McpClientEndpoint, path: &Path) -> Vec<String> {
     }
 }
 
+/// Installs with every guard in place: the default [`InstallOptions`] refuses to embed the
+/// bearer token in a plaintext `http://` entry.
 pub fn install_client(
     target: McpClientTarget,
     endpoint: &McpClientEndpoint,
+) -> Result<InstallOutcome> {
+    install_client_with_options(target, endpoint, InstallOptions::default())
+}
+
+/// [`install_client`] with explicit opt-ins; nothing is written when
+/// [`check_http_token_install`] refuses the endpoint.
+pub fn install_client_with_options(
+    target: McpClientTarget,
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
 ) -> Result<InstallOutcome> {
     let path = client_config_path(target).ok_or_else(|| {
         QdxError::Config(format!(
@@ -373,7 +465,7 @@ pub fn install_client(
             target.display_name()
         ))
     })?;
-    install_client_at_path(target, &path, endpoint)
+    install_client_at_path_with_options(target, &path, endpoint, options)
 }
 
 /// Writes the qdx entry into `path` and reports what was written. The result carries the
@@ -384,6 +476,18 @@ pub fn install_client_at_path(
     path: &Path,
     endpoint: &McpClientEndpoint,
 ) -> Result<InstallOutcome> {
+    install_client_at_path_with_options(target, path, endpoint, InstallOptions::default())
+}
+
+/// [`install_client_at_path`] with explicit opt-ins; nothing is written when
+/// [`check_http_token_install`] refuses the endpoint.
+pub fn install_client_at_path_with_options(
+    target: McpClientTarget,
+    path: &Path,
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
+) -> Result<InstallOutcome> {
+    check_http_token_install(endpoint, options)?;
     match target.format_kind() {
         McpConfigFormat::CodexToml => install_codex_toml(path, endpoint),
         McpConfigFormat::JsonMcpServers => install_json_key(
@@ -627,6 +731,278 @@ fn install_codex_toml(path: &Path, endpoint: &McpClientEndpoint) -> Result<()> {
     write_private_file(path, encoded.as_bytes())
 }
 
+/// How long the installer waits for the endpoint to accept a connection, and then to answer.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `401 Unauthorized`: the only answer the daemon gives a request without a bearer token.
+const UNAUTHORIZED: u16 = 401;
+/// What to do when the endpoint check fails.
+const PROBE_ADVICE: &str = "start the qdx MCP daemon first (`qdx mcp serve --transport http`), \
+     or pass --allow-insecure-http to install without verifying the endpoint";
+
+/// Installs the qdx entry once its endpoint has been verified. On top of
+/// [`install_client_with_options`], an HTTP entry is only written when the qdx daemon answers
+/// at it ([`verify_http_endpoint`]), because a client sends its bearer token to whatever
+/// listens there. [`InstallOptions::allow_insecure_http`] opts out of that check together with
+/// the plaintext one. `ca_cert` is the daemon's certificate, through which an `https` endpoint
+/// is verified.
+pub async fn install_client_verified(
+    target: McpClientTarget,
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
+    ca_cert: Option<&Path>,
+) -> Result<InstallOutcome> {
+    let path = client_config_path(target).ok_or_else(|| {
+        QdxError::Config(format!(
+            "cannot resolve home directory for {}",
+            target.display_name()
+        ))
+    })?;
+    install_client_at_path_verified(target, &path, endpoint, options, ca_cert).await
+}
+
+/// [`install_client_verified`] into an explicit `path`.
+pub async fn install_client_at_path_verified(
+    target: McpClientTarget,
+    path: &Path,
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
+    ca_cert: Option<&Path>,
+) -> Result<InstallOutcome> {
+    check_http_token_install(endpoint, options)?;
+    if !options.allow_insecure_http
+        && let McpClientEndpoint::Http { url, bearer_token } = endpoint
+    {
+        verify_http_endpoint(url, bearer_token.as_deref(), ca_cert).await?;
+    }
+    install_client_at_path_with_options(target, path, endpoint, options)
+}
+
+/// Checks that the qdx MCP daemon answers at `url`: a `GET` without a bearer token must be
+/// refused with `401`, and one with `bearer_token` (when given) must not be, so the listener is
+/// the daemon that owns the token rather than whatever else may sit at that address. An
+/// `https` endpoint is verified against the daemon's certificate `ca_cert`, without which it
+/// cannot be verified at all.
+pub async fn verify_http_endpoint(
+    url: &str,
+    bearer_token: Option<&str>,
+    ca_cert: Option<&Path>,
+) -> Result<()> {
+    let target = parse_http_url(url).ok_or_else(|| {
+        QdxError::Config(format!(
+            "cannot verify MCP endpoint '{url}': not an http:// or https:// URL"
+        ))
+    })?;
+    let tls = if target.encrypted {
+        let ca_cert = ca_cert.ok_or_else(|| {
+            QdxError::Config(format!(
+                "cannot verify https MCP endpoint '{url}': the daemon's certificate is unavailable"
+            ))
+        })?;
+        Some(connector_trusting(ca_cert)?)
+    } else {
+        None
+    };
+
+    let unauthenticated = get_mcp_status(&target, None, tls.as_ref()).await?;
+    if unauthenticated != UNAUTHORIZED {
+        return Err(QdxError::Config(format!(
+            "MCP endpoint '{url}' does not answer like the qdx MCP daemon (HTTP \
+             {unauthenticated} without a bearer token, expected {UNAUTHORIZED}), so a client \
+             would send its token elsewhere; {PROBE_ADVICE}"
+        )));
+    }
+    if let Some(token) = bearer_token {
+        let authenticated = get_mcp_status(&target, Some(token), tls.as_ref()).await?;
+        if authenticated == UNAUTHORIZED {
+            return Err(QdxError::Config(format!(
+                "MCP endpoint '{url}' rejected the qdx MCP bearer token, so it is not the \
+                 daemon that issued it; {PROBE_ADVICE}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An `http://` or `https://` URL split into the parts needed to send it a request.
+#[derive(Debug, PartialEq, Eq)]
+struct HttpTarget {
+    encrypted: bool,
+    /// The host without brackets, as used for connecting and for SNI.
+    host: String,
+    port: u16,
+    /// The path with its query, always starting with `/`.
+    path: String,
+}
+
+impl HttpTarget {
+    /// The URL's authority, as sent in the `Host` header.
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Splits an MCP endpoint URL. `None` for anything a client config should not carry: another
+/// scheme, userinfo, a fragment, whitespace, or a host that is neither an IP address nor a
+/// DNS name.
+fn parse_http_url(url: &str) -> Option<HttpTarget> {
+    let (scheme, rest) = url.split_once("://")?;
+    let encrypted = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    if !is_uri_scheme(scheme) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_string()),
+    };
+    let (authority, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port.parse::<u16>().ok()?)),
+        None => (authority, None),
+    };
+    let host = authority
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(authority);
+    if authority.contains('@') || path.contains('#') {
+        return None;
+    }
+    let is_address = host.parse::<IpAddr>().is_ok();
+    if host.is_empty() || host.contains(['[', ']']) || !(is_address || is_valid_dns_name(host)) {
+        return None;
+    }
+    Some(HttpTarget {
+        encrypted,
+        host: host.to_string(),
+        port: port.unwrap_or(if encrypted { 443 } else { 80 }),
+        path,
+    })
+}
+
+/// Opens a connection to `target` and returns the status code of its answer to one `GET` for
+/// the target's path, with `token` as the bearer token when given.
+async fn get_mcp_status(
+    target: &HttpTarget,
+    token: Option<&str>,
+    tls: Option<&tokio_rustls::TlsConnector>,
+) -> Result<u16> {
+    let authority = target.authority();
+    let connect = TcpStream::connect((target.host.as_str(), target.port));
+    let stream = tokio::time::timeout(PROBE_CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| {
+            QdxError::Connection(format!(
+                "MCP endpoint '{authority}' did not accept a connection within {} s; \
+                 {PROBE_ADVICE}",
+                PROBE_CONNECT_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|err| {
+            QdxError::Connection(format!(
+                "MCP endpoint '{authority}' is not reachable ({err}); {PROBE_ADVICE}"
+            ))
+        })?;
+    if let Some(connector) = tls {
+        let server_name = ServerName::try_from(target.host.clone())
+            .map_err(|_| QdxError::Config(format!("'{}' is not a valid server name", target.host)))?;
+        let mut stream = connector.connect(server_name, stream).await.map_err(|err| {
+            QdxError::Connection(format!(
+                "TLS handshake with MCP endpoint '{authority}' failed ({err}); {PROBE_ADVICE}"
+            ))
+        })?;
+        request_status(&mut stream, target, token).await
+    } else {
+        let mut stream = stream;
+        request_status(&mut stream, target, token).await
+    }
+}
+
+/// Sends one `GET` for `target`'s path over `stream` and returns the HTTP status code. Only
+/// the status line is needed, so reading stops at the end of the headers; a server that keeps
+/// its answer open (an SSE stream) is cut off by the timeout instead of waited for.
+async fn request_status<S>(stream: &mut S, target: &HttpTarget, token: Option<&str>) -> Result<u16>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let authority = target.authority();
+    let mut request = format!(
+        "GET {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",
+        target.path
+    );
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut response = Vec::new();
+    let head = tokio::time::timeout(PROBE_RESPONSE_TIMEOUT, async {
+        loop {
+            let mut chunk = [0u8; 1024];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            response.extend_from_slice(&chunk[..read]);
+            if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                return Ok::<(), std::io::Error>(());
+            }
+        }
+    })
+    .await;
+    if let Ok(result) = head {
+        result?;
+    }
+    status_code(&response).ok_or_else(|| {
+        QdxError::Connection(format!(
+            "MCP endpoint '{authority}' did not answer with an HTTP status line within {} s; \
+             {PROBE_ADVICE}",
+            PROBE_RESPONSE_TIMEOUT.as_secs()
+        ))
+    })
+}
+
+/// Status code of the HTTP response starting in `head`, when its first line is a status line.
+fn status_code(head: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(head).ok()?.lines().next()?;
+    let mut words = line.split_whitespace();
+    if !words.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    words.next()?.parse().ok()
+}
+
+/// TLS client that trusts exactly the daemon's certificate in `ca_cert`, and nothing else.
+fn connector_trusting(ca_cert: &Path) -> Result<tokio_rustls::TlsConnector> {
+    #[expect(
+        deprecated,
+        reason = "uses ring crypto provider matching qdx-pg and mongodb"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca_cert)
+        .map_err(|err| QdxError::Config(format!("failed to read TLS cert PEM: {err}")))?
+    {
+        roots
+            .add(cert.map_err(|err| QdxError::Config(format!("invalid TLS cert PEM: {err}")))?)
+            .map_err(|err| QdxError::Config(format!("invalid TLS cert: {err}")))?;
+    }
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| QdxError::Config(format!("TLS protocol error: {err}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
+}
+
 /// Builds a manual setup snippet (with bearer secrets redacted) for a given config format.
 #[must_use]
 pub fn manual_setup_snippet_for(format: McpConfigFormat, endpoint: &McpClientEndpoint) -> String {
@@ -683,7 +1059,27 @@ pub fn manual_setup_snippet(endpoint: &McpClientEndpoint) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        MCP_TOKEN_KEYCHAIN_KEY, McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon,
+    };
+    use qdx_core::{
+        ConnectionManager, DriverRegistry, MemorySecretStore, ProfileStore, SecretString,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use tempfile::TempDir;
+
+    /// `--allow-insecure-http`: every check the installer would otherwise do is skipped.
+    const INSECURE: InstallOptions = InstallOptions {
+        allow_insecure_http: true,
+    };
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn http_endpoint(url: &str, bearer_token: Option<&str>) -> McpClientEndpoint {
+        McpClientEndpoint::Http {
+            url: url.to_string(),
+            bearer_token: bearer_token.map(str::to_string),
+        }
+    }
 
     #[test]
     fn installs_and_removes_json_codex_opencode_and_vscode_configs_preserving_neighbors() {
@@ -737,7 +1133,14 @@ mod tests {
             url: "http://127.0.0.1:28430/mcp".into(),
             bearer_token: Some("tok_123".into()),
         };
-        install_client_at_path(McpClientTarget::OpenCode, &opencode_path, &http_ep).unwrap();
+        // The plaintext entry with its token is only written on an explicit opt-in.
+        install_client_at_path_with_options(
+            McpClientTarget::OpenCode,
+            &opencode_path,
+            &http_ep,
+            INSECURE,
+        )
+        .unwrap();
         assert!(is_client_installed_at_path(
             McpClientTarget::OpenCode,
             &opencode_path
@@ -800,10 +1203,11 @@ mod tests {
             bearer_token: Some("tok_123".into()),
         };
 
-        // Every supported client format embeds the token the same way.
+        // Every supported client format embeds the token the same way once the operator opted in.
         for target in McpClientTarget::all() {
             let path = dir.path().join(format!("{}.cfg", target.id()));
-            let outcome = install_client_at_path(*target, &path, &http_ep).unwrap();
+            let outcome =
+                install_client_at_path_with_options(*target, &path, &http_ep, INSECURE).unwrap();
             assert_eq!(outcome.path, path);
             assert_eq!(outcome.notices.len(), 1, "one warning per install");
             let notice = &outcome.notices[0];
@@ -868,7 +1272,13 @@ mod tests {
             url: "http://127.0.0.1:28430/mcp".into(),
             bearer_token: Some("tok_123".into()),
         };
-        install_client_at_path(McpClientTarget::Antigravity, &cfg_path, &http_ep).unwrap();
+        install_client_at_path_with_options(
+            McpClientTarget::Antigravity,
+            &cfg_path,
+            &http_ep,
+            INSECURE,
+        )
+        .unwrap();
 
         let body: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert!(body["mcpServers"]["tableplus"].is_object());

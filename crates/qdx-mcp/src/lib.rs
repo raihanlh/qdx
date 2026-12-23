@@ -3,11 +3,12 @@ pub mod server;
 pub mod tls;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -36,7 +37,8 @@ use uuid::Uuid;
 
 use crate::server::QdxMcpServer;
 use crate::tls::{
-    ConnectionLimitedListener, TlsListener, build_tls_acceptor, ensure_self_signed_tls_files,
+    ConnectionLimitedListener, TlsListener, build_tls_acceptor, ensure_self_signed_tls_files_for,
+    parse_tls_sans,
 };
 
 pub const MCP_TOKEN_KEYCHAIN_KEY: &str = "mcp:access_token";
@@ -72,6 +74,10 @@ pub struct McpServerConfig {
     pub default_timeout_ms: Option<u64>,
     pub auto_generate_token: bool,
     pub allow_port_fallback: bool,
+    /// Extra DNS names or IP addresses the self-signed certificate has to cover beyond the
+    /// loopback names and the bind address (`--tls-san`). They are validated with
+    /// [`tls::parse_tls_sans`]; an invalid one makes the daemon refuse to start.
+    pub tls_sans: Vec<String>,
     pub transport: McpTransport,
 }
 
@@ -83,6 +89,7 @@ impl Default for McpServerConfig {
             default_timeout_ms: None,
             auto_generate_token: true,
             allow_port_fallback: false,
+            tls_sans: Vec::new(),
             transport: McpTransport::Stdio,
         }
     }
@@ -95,6 +102,9 @@ pub struct McpDaemonHandle {
     active_requests: Arc<AtomicUsize>,
     activity: Arc<ActivityLogStore>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// `true` for exactly as long as the background task serving the daemon runs; see
+    /// [`McpDaemonHandle::is_alive`].
+    alive: Arc<AtomicBool>,
 }
 
 impl McpDaemonHandle {
@@ -108,6 +118,14 @@ impl McpDaemonHandle {
         self.tls
     }
 
+    /// Whether the background task serving the daemon is still running. It is `false` once that
+    /// task has exited, whether through [`Self::shutdown`], a dropped handle or a serve error,
+    /// so a holder of the handle can tell a live daemon from one that died on its own.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     #[must_use]
     pub fn active_clients(&self) -> usize {
         self.active_requests.load(Ordering::Relaxed)
@@ -116,6 +134,11 @@ impl McpDaemonHandle {
     #[must_use]
     pub fn activity_store(&self) -> &Arc<ActivityLogStore> {
         &self.activity
+    }
+
+    #[cfg(test)]
+    fn alive_flag(&self) -> &Arc<AtomicBool> {
+        &self.alive
     }
 
     #[must_use]
@@ -431,6 +454,32 @@ fn build_http_router(
         ))
 }
 
+/// Serves `serve` in a background task and reports through `alive` for how long it runs: the
+/// flag is set to `false` the moment that task exits, whether it completed a graceful shutdown,
+/// failed, or was dropped with its runtime, so a holder of the flag never mistakes a dead
+/// daemon for a live one.
+fn spawn_serving_task<F>(alive: &Arc<AtomicBool>, serve: F)
+where
+    F: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    /// Drop guard marking the serving task as gone.
+    struct Serving(Arc<AtomicBool>);
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let serving = Serving(Arc::clone(alive));
+    tokio::spawn(async move {
+        let _serving = serving;
+        if let Err(err) = serve.await {
+            tracing::error!(error = %err, "qdx MCP HTTP daemon stopped");
+        }
+    });
+}
+
 /// Starts the MCP Streamable HTTP daemon in the background and returns its live [`McpDaemonHandle`].
 pub async fn start_http_daemon(
     config: McpServerConfig,
@@ -453,6 +502,10 @@ pub async fn start_http_daemon(
     } else {
         bind_req
     };
+
+    // Names the certificate has to cover beyond the loopback ones. An invalid one is refused
+    // here, before the keychain or a port is touched, rather than left out of the certificate.
+    let tls_sans = parse_tls_sans(&config.tls_sans)?;
 
     // Fail closed: the HTTP transport never serves without a usable bearer token. The token
     // itself is re-resolved on every request by `bearer_auth_middleware`, so after resolving
@@ -480,6 +533,8 @@ pub async fn start_http_daemon(
     );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // `true` for exactly as long as the serving task below runs.
+    let alive = Arc::new(AtomicBool::new(true));
 
     // Both transports attach the peer address, which is what makes the bearer failure tracker
     // per client IP. `SocketAddr` is only `Connected` to `TcpListener` streams and to
@@ -488,16 +543,22 @@ pub async fn start_http_daemon(
     // misconfigured client's failures would throttle the others' failed attempts as well.
     let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
     if use_tls {
-        let (cert_path, key_path) = ensure_self_signed_tls_files(store.config_dir())?;
+        // The certificate has to cover the address clients are told to connect to, so one that
+        // lacks a requested name is replaced before anything is served.
+        let (cert_path, key_path) = ensure_self_signed_tls_files_for(
+            store.config_dir(),
+            Some(effective_bind.ip()),
+            &tls_sans,
+        )?;
         let acceptor = build_tls_acceptor(&cert_path, &key_path)?;
         let tls_listener = TlsListener::bind_existing(listener, acceptor)?;
         tracing::info!("qdx MCP Streamable HTTP (TLS) listening on https://{bound_addr}/mcp");
-        tokio::spawn(async move {
-            let _ = axum::serve(tls_listener.tap_io(|_| {}), make_service)
+        spawn_serving_task(&alive, async move {
+            axum::serve(tls_listener.tap_io(|_| {}), make_service)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 })
-                .await;
+                .await
         });
     } else {
         // The plaintext twin of the limits above, so a local process cannot exhaust the
@@ -505,12 +566,12 @@ pub async fn start_http_daemon(
         // served at once and a silent one is closed after 30 seconds.
         let listener = ConnectionLimitedListener::new(listener).tap_io(|_| {});
         tracing::info!("qdx MCP Streamable HTTP listening on http://{bound_addr}/mcp");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, make_service)
+        spawn_serving_task(&alive, async move {
+            axum::serve(listener, make_service)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 })
-                .await;
+                .await
         });
     }
 
@@ -519,6 +580,7 @@ pub async fn start_http_daemon(
         tls: use_tls,
         active_requests,
         activity,
+        alive,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -849,6 +911,7 @@ mod tests {
                 default_timeout_ms: None,
                 auto_generate_token: true,
                 allow_port_fallback: true,
+                tls_sans: Vec::new(),
                 transport: McpTransport::Stdio,
             },
         );
@@ -1075,6 +1138,7 @@ mod tests {
             default_timeout_ms: None,
             auto_generate_token: true,
             allow_port_fallback: true,
+            tls_sans: Vec::new(),
             transport: McpTransport::StreamableHttp {
                 bind: occupied_addr,
                 tls: false,
@@ -1131,6 +1195,7 @@ mod tests {
             default_timeout_ms: None,
             auto_generate_token: true,
             allow_port_fallback: false,
+            tls_sans: Vec::new(),
             transport: McpTransport::StreamableHttp { bind, tls },
         }
     }
@@ -1624,5 +1689,131 @@ mod tests {
             "the valid token must still be served, got {status}"
         );
         handle.shutdown();
+    }
+
+    /// Connects to `addr` asserting `server_name`, with a client that verifies the daemon's
+    /// certificate in `cert_path`. `true` once the handshake completed, i.e. the certificate
+    /// covers that name.
+    async fn tls_handshake_as(addr: SocketAddr, cert_path: &Path, server_name: &str) -> bool {
+        let connector = client_connector_trusting(cert_path);
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from(server_name.to_string()).expect("valid server name");
+        matches!(
+            tokio::time::timeout(Duration::from_secs(10), connector.connect(name, tcp)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Waits until `addr` can be bound again, i.e. the daemon that served it has let it go.
+    async fn wait_for_port_release(addr: SocketAddr) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while TcpListener::bind(addr).await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "port {addr} must be released by the previous daemon"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_reports_whether_the_serving_task_is_still_running() {
+        for tls in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = empty_store(&dir, Arc::new(MemorySecretStore::new()));
+            let manager = Arc::new(ConnectionManager::new(
+                Arc::clone(&store),
+                Arc::new(DriverRegistry::new()),
+            ));
+            let bind = SocketAddr::new(LOOPBACK, free_loopback_port().await);
+            let handle = start_http_daemon(http_config(bind, tls), Arc::clone(&store), manager)
+                .await
+                .unwrap();
+            let alive = Arc::clone(handle.alive_flag());
+            assert!(
+                handle.is_alive(),
+                "the serving task runs as soon as the daemon started (tls = {tls})"
+            );
+
+            // Shutting the daemon down ends its serving task, which reports that it is gone.
+            handle.shutdown();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while alive.load(Ordering::Relaxed) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the serving task must exit once shut down (tls = {tls})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_certificate_covers_the_requested_sans_across_restarts() {
+        let dir = TempDir::new().unwrap();
+        let store = empty_store(&dir, Arc::new(MemorySecretStore::new()));
+        let manager = Arc::new(ConnectionManager::new(
+            Arc::clone(&store),
+            Arc::new(DriverRegistry::new()),
+        ));
+        let bind = SocketAddr::new(LOOPBACK, free_loopback_port().await);
+        let cert_path = dir.path().join("tls").join("mcp-cert.pem");
+        let mut config = http_config(bind, true);
+
+        // Without extra SANs the certificate covers the loopback names and nothing else.
+        let handle = start_http_daemon(config.clone(), Arc::clone(&store), Arc::clone(&manager))
+            .await
+            .unwrap();
+        assert!(
+            tls_handshake_as(handle.bound_addr(), &cert_path, "localhost").await,
+            "the built-in loopback names are covered"
+        );
+        assert!(
+            !tls_handshake_as(handle.bound_addr(), &cert_path, "box.example.com").await,
+            "a name that was never requested is not covered"
+        );
+        let original = std::fs::read(&cert_path).unwrap();
+        handle.shutdown();
+        wait_for_port_release(bind).await;
+
+        // Asking for names the certificate lacks replaces it with one that covers them, while
+        // the loopback names stay covered.
+        config.tls_sans = vec!["box.example.com".into(), "10.0.0.5".into()];
+        let handle = start_http_daemon(config.clone(), Arc::clone(&store), Arc::clone(&manager))
+            .await
+            .unwrap();
+        assert!(
+            tls_handshake_as(handle.bound_addr(), &cert_path, "box.example.com").await,
+            "the requested DNS name is covered"
+        );
+        assert!(
+            tls_handshake_as(handle.bound_addr(), &cert_path, "10.0.0.5").await,
+            "the requested IP address is covered"
+        );
+        assert!(
+            tls_handshake_as(handle.bound_addr(), &cert_path, "localhost").await,
+            "the built-in loopback names are still covered"
+        );
+        let replaced = std::fs::read(&cert_path).unwrap();
+        assert_ne!(replaced, original);
+        handle.shutdown();
+        wait_for_port_release(bind).await;
+
+        // Restarting with the same request keeps that certificate, so clients that were given
+        // it keep trusting the daemon.
+        let handle = start_http_daemon(config.clone(), Arc::clone(&store), Arc::clone(&manager))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&cert_path).unwrap(), replaced);
+        handle.shutdown();
+        wait_for_port_release(bind).await;
+
+        // A name that is neither an IP address nor a DNS name is refused, not silently skipped.
+        config.tls_sans = vec!["box.example.com".into(), "https://10.0.0.5".into()];
+        let err = start_http_daemon(config, store, manager)
+            .await
+            .err()
+            .expect("an invalid SAN is refused");
+        assert!(err.to_string().contains("https://10.0.0.5"), "{err}");
     }
 }

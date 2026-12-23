@@ -460,6 +460,11 @@ pub enum McpSubcommand {
         /// Use HTTPS (`https://`) when `--transport http` is selected.
         #[arg(long)]
         tls: bool,
+        /// Accept an HTTP entry without the installer's checks: the bearer token may be
+        /// written into a plaintext `http://` entry, and the qdx MCP daemon is not verified
+        /// to answer at the endpoint. Off by default.
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
 }
 
@@ -490,6 +495,10 @@ pub struct McpArgs {
     /// Enable self-signed TLS for remote Streamable HTTP MCP connections.
     #[arg(long)]
     pub tls: bool,
+    /// Additional SAN hostnames or IP addresses for the self-signed TLS certificate
+    /// (repeatable; comma lists are split by the daemon).
+    #[arg(long = "tls-san")]
+    pub tls_sans: Vec<String>,
     /// Disable OS keychain auto-token rotation (reads QDX_MCP_ACCESS_TOKEN instead).
     #[arg(long)]
     pub no_auto_token: bool,

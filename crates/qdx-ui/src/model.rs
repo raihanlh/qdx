@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use qdx_core::{DriverKind, ExplainPlan, ObjectSchema, QueryDraft, QueryResult};
@@ -226,6 +227,121 @@ pub fn build_mcp_config_snippet(profile_names: &[String]) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_default()
 }
 
+/// Splits the comma-separated TLS SAN entry of the settings dialog into certificate names.
+///
+/// Entries are trimmed, blanks are dropped and duplicates (compared without regard to ASCII
+/// case, the way DNS names compare) collapse to their first spelling. Every remaining entry
+/// has to be a name a client can connect to (an IP address or a DNS name, optionally
+/// `*.`-wildcarded), because a pasted URL or `host:port` would otherwise be signed into the
+/// certificate as a name that never matches. The error names the first offending entry.
+pub fn parse_tls_sans(input: &str) -> Result<Vec<String>, String> {
+    let mut sans = Vec::new();
+    push_tls_sans(&mut sans, input.split(','))?;
+    Ok(sans)
+}
+
+/// Renders a SAN list back into the comma-separated form the settings dialog edits.
+#[must_use]
+pub fn format_tls_sans(sans: &[String]) -> String {
+    sans.join(", ")
+}
+
+/// The entries of a stored SAN list that can go into a certificate, trimmed and
+/// de-duplicated like typed input. Entries that cannot be are left out here; they are also
+/// what keeps a non-loopback TLS server from starting at all
+/// ([`remote_tls_start_refusal`]).
+#[must_use]
+pub fn usable_tls_sans(sans: &[String]) -> Vec<String> {
+    let mut usable = Vec::new();
+    for san in sans {
+        let _ = push_tls_sans(&mut usable, [san.as_str()]);
+    }
+    usable
+}
+
+/// Refuses to serve TLS on an address other machines can reach unless the certificate names
+/// at least one of them: a self-signed certificate without SANs is valid for loopback
+/// addresses only, so every remote client would be pushed into turning verification off.
+///
+/// Returns the reason to show instead of starting, or `None` when the server may start. A
+/// loopback bind is never refused (a loopback-only certificate is the right one there), and
+/// neither is a server that does not serve TLS.
+#[must_use]
+pub fn remote_tls_start_refusal(
+    bind: IpAddr,
+    tls_enabled: bool,
+    tls_sans: &[String],
+) -> Option<String> {
+    if !tls_enabled || bind.is_loopback() {
+        return None;
+    }
+    let mut sans = Vec::new();
+    if let Err(reason) = push_tls_sans(&mut sans, tls_sans.iter().map(String::as_str)) {
+        return Some(format!(
+            "the 'Remote API TLS SANs' list on the Remote Access page cannot go into the certificate: {reason}."
+        ));
+    }
+    if !sans.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "'Allow remote access (TLS)' binds {bind}, but no TLS SANs are configured: the self-signed certificate would be valid for loopback addresses only, so no remote client could verify it. Add at least one DNS name or IP under 'Remote API TLS SANs' on the Remote Access page, or turn 'Allow remote access (TLS)' off."
+    ))
+}
+
+/// Adds each trimmed, non-blank entry of `entries` to `sans`, refusing the first one that is
+/// not a name a client can connect to (see [`check_tls_san`]).
+fn push_tls_sans<'a>(
+    sans: &mut Vec<String>,
+    entries: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    for entry in entries {
+        let san = entry.trim();
+        if san.is_empty() {
+            continue;
+        }
+        check_tls_san(san)?;
+        if !sans.iter().any(|known| known.eq_ignore_ascii_case(san)) {
+            sans.push(san.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `san` can be a certificate SAN: an IP address, or a DNS name whose dot-separated
+/// labels use letters, digits, `-` and `_`, with an optional leading `*.`. Anything carrying
+/// a scheme, path, port or brackets (a pasted URL, `host:port`, `[::1]`), whitespace, or
+/// non-ASCII characters (an international name has to be given in punycode) is not.
+fn check_tls_san(san: &str) -> Result<(), String> {
+    let not_a_san = |hint: &str| format!("'{san}' is not a DNS name or IP address: {hint}");
+    if san.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if san.contains(':') {
+        return Err(not_a_san(
+            "drop the port and brackets, as in 10.0.0.5 or db.internal",
+        ));
+    }
+    let name = san.strip_prefix("*.").unwrap_or(san);
+    if name.is_empty() || name.contains('*') {
+        return Err(not_a_san(
+            "'*' is only allowed as the whole first label, as in *.example.com",
+        ));
+    }
+    let bad_label = name.split('.').find(|label| {
+        label.is_empty()
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    match bad_label {
+        Some(_) => Err(not_a_san(
+            "use letters, digits, '-' and '_' in dot-separated labels, and punycode for international names",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Quick query templates exposed in the Query Panel toolbar.
 #[must_use]
 pub fn query_templates(driver: DriverKind) -> Vec<(&'static str, &'static str)> {
@@ -273,5 +389,97 @@ mod tests {
             "\"users\"\"; DROP TABLE orders; --\""
         );
         assert_eq!(quote_pg_ident("\""), "\"\"\"\"");
+    }
+
+    #[test]
+    fn tls_sans_are_trimmed_deduplicated_and_checked() {
+        assert_eq!(parse_tls_sans(""), Ok(Vec::new()));
+        assert_eq!(
+            parse_tls_sans(" db.internal ,, 10.0.0.5, DB.internal,2001:db8::1, *.example.com"),
+            Ok(vec![
+                "db.internal".to_string(),
+                "10.0.0.5".to_string(),
+                "2001:db8::1".to_string(),
+                "*.example.com".to_string(),
+            ])
+        );
+        assert_eq!(
+            format_tls_sans(&["db.internal".into(), "10.0.0.5".into()]),
+            "db.internal, 10.0.0.5"
+        );
+        assert_eq!(format_tls_sans(&[]), "");
+
+        // Nothing a client can connect to as written is signed into the certificate.
+        for bad in [
+            "db.internal:28431",
+            "https://db.internal:28431/",
+            "[::1]",
+            "db internal",
+            "*",
+            "a.*.b",
+            "db..internal",
+            "db.",
+            "ünïcode.example",
+        ] {
+            let err = parse_tls_sans(bad).unwrap_err();
+            assert!(err.contains(bad), "{bad}: {err}");
+            // One bad entry keeps the whole list from being saved, not just that entry.
+            assert!(parse_tls_sans(&format!("db.internal, {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tls_server_on_a_reachable_address_needs_a_usable_san() {
+        use std::net::Ipv4Addr;
+
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let none: Vec<String> = Vec::new();
+        let sans = vec!["db.internal".to_string(), "10.0.0.5".to_string()];
+
+        // Loopback never needs one, and a server that does not serve TLS has no certificate.
+        assert_eq!(remote_tls_start_refusal(loopback, true, &none), None);
+        assert_eq!(remote_tls_start_refusal(any, false, &none), None);
+        // A reachable TLS server whose certificate names the host may start.
+        assert_eq!(remote_tls_start_refusal(any, true, &sans), None);
+
+        // Without a name the certificate is loopback-only: refused, with the reason to show.
+        let refusal = remote_tls_start_refusal(any, true, &none).unwrap();
+        assert!(refusal.contains("'Remote API TLS SANs'"), "{refusal}");
+        assert!(refusal.contains("0.0.0.0"), "{refusal}");
+
+        // Blank and whitespace-only entries are no names at all.
+        for blanks in [&[""][..], &[" "], &["", " "], &["  \t "]] {
+            let stored: Vec<String> = blanks.iter().map(|s| s.to_string()).collect();
+            assert!(
+                remote_tls_start_refusal(any, true, &stored).is_some(),
+                "{blanks:?}"
+            );
+        }
+        // One real name, trimmed, among the blanks is enough.
+        assert_eq!(
+            remote_tls_start_refusal(any, true, &[" ".to_string(), " db.internal ".to_string()]),
+            None
+        );
+
+        // An entry that cannot be a SAN is refused by name rather than dropped on its way
+        // into the certificate.
+        let refusal =
+            remote_tls_start_refusal(any, true, &["".to_string(), "db.internal:28431".into()])
+                .unwrap();
+        assert!(refusal.contains("db.internal:28431"), "{refusal}");
+    }
+
+    #[test]
+    fn usable_tls_sans_keeps_only_entries_that_can_be_signed() {
+        let stored = [
+            " db.internal ".to_string(),
+            String::new(),
+            "10.0.0.5:443".to_string(),
+            "DB.internal".to_string(),
+            "10.0.0.5".to_string(),
+        ];
+        assert_eq!(usable_tls_sans(&stored), ["db.internal", "10.0.0.5"]);
+        assert!(usable_tls_sans(&[]).is_empty());
     }
 }

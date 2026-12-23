@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::{TryStreamExt, pin_mut};
 use qdx_core::{
@@ -114,27 +114,59 @@ pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// Maximum bytes kept from a PostgreSQL error's primary message.
+const MAX_PG_ERROR_MESSAGE_BYTES: usize = 4096;
+/// Maximum bytes kept from secondary error fields (`detail`, `hint`).
+const MAX_PG_ERROR_FIELD_BYTES: usize = 1024;
+/// Maximum bytes returned by [`format_pg_error`] overall.
+const MAX_PG_ERROR_TOTAL_BYTES: usize = 8192;
+const TRUNCATED_SUFFIX: &str = "… [truncated]";
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    out.push_str(&s[..end]);
+    out.push_str(TRUNCATED_SUFFIX);
+    out
+}
+
 /// Formats a `tokio_postgres::Error` with server severity, SQLSTATE code,
 /// message, detail, and hint when available instead of generic `"db error"`.
+/// Every field and the combined string are bounded to avoid unbounded allocation
+/// from oversized database error text.
 pub fn format_pg_error(err: &tokio_postgres::Error) -> String {
     if let Some(db) = err.as_db_error() {
-        let mut msg = format!("{} ({}): {}", db.severity(), db.code().code(), db.message());
+        let severity = truncate_utf8_bytes(db.severity(), MAX_PG_ERROR_FIELD_BYTES);
+        let code = truncate_utf8_bytes(db.code().code(), MAX_PG_ERROR_FIELD_BYTES);
+        let message = truncate_utf8_bytes(db.message(), MAX_PG_ERROR_MESSAGE_BYTES);
+        let mut msg = format!("{severity} ({code}): {message}");
         if let Some(detail) = db.detail().filter(|s| !s.is_empty()) {
-            msg.push_str(&format!(" — {detail}"));
+            let detail = truncate_utf8_bytes(detail, MAX_PG_ERROR_FIELD_BYTES);
+            msg.push_str(" — ");
+            msg.push_str(&detail);
         }
         if let Some(hint) = db.hint().filter(|s| !s.is_empty()) {
-            msg.push_str(&format!(" (hint: {hint})"));
+            let hint = truncate_utf8_bytes(hint, MAX_PG_ERROR_FIELD_BYTES);
+            msg.push_str(" (hint: ");
+            msg.push_str(&hint);
+            msg.push(')');
         }
-        msg
+        truncate_utf8_bytes(&msg, MAX_PG_ERROR_TOTAL_BYTES)
     } else {
-        let base = err.to_string();
+        let base = truncate_utf8_bytes(&err.to_string(), MAX_PG_ERROR_MESSAGE_BYTES);
         if let Some(src) = std::error::Error::source(err) {
-            let src_str = src.to_string();
+            let src_str = truncate_utf8_bytes(&src.to_string(), MAX_PG_ERROR_FIELD_BYTES);
             if !src_str.is_empty() && !base.contains(&src_str) {
-                return format!("{base}: {src_str}");
+                return truncate_utf8_bytes(&format!("{base}: {src_str}"), MAX_PG_ERROR_TOTAL_BYTES);
             }
         }
-        base
+        truncate_utf8_bytes(&base, MAX_PG_ERROR_TOTAL_BYTES)
     }
 }
 
@@ -149,6 +181,29 @@ pub async fn execute_query(
     secret_to_redact: &str,
 ) -> Result<Vec<QueryResult>> {
     let statements = validate_sql_statements(sql, policy)?;
+    let total_budget_ms = policy
+        .timeout_ms
+        .saturating_mul(u64::try_from(statements.len().max(1)).unwrap_or(1));
+    let deadline = Duration::from_millis(total_budget_ms.max(1));
+
+    tokio::time::timeout(
+        deadline,
+        execute_query_inner(client, &statements, policy, secret_to_redact),
+    )
+    .await
+    .map_err(|_| {
+        QdxError::Query(format!(
+            "query batch exceeded total timeout of {total_budget_ms}ms"
+        ))
+    })?
+}
+
+async fn execute_query_inner(
+    client: &mut Client,
+    statements: &[String],
+    policy: &ExecutionPolicy,
+    secret_to_redact: &str,
+) -> Result<Vec<QueryResult>> {
     let mut results = Vec::with_capacity(statements.len());
 
     let tx_builder = client.build_transaction().read_only(policy.readonly);
@@ -163,6 +218,15 @@ pub async fn execute_query(
         .map_err(|err| scrub(err, secret_to_redact))?;
 
     for (ix, stmt) in statements.iter().enumerate() {
+        // Re-assert `statement_timeout` before every caller statement so a prior
+        // `SET statement_timeout = 0` or `RESET ALL` in a write-mode batch cannot
+        // disable timeouts for subsequent statements.
+        if !policy.readonly && ix > 0 {
+            if let Err(err) = tx.batch_execute(&timeout_stmt).await {
+                let _ = tx.rollback().await;
+                return Err(scrub(err, secret_to_redact));
+            }
+        }
         let start = Instant::now();
         if !looks_like_row_returning(stmt) {
             let affected = match tx.execute(stmt, &[]).await {
@@ -879,5 +943,22 @@ mod tests {
             err.to_string(),
             format!("query error: too many staged edits: {too_many} {expected_tail} per transaction")
         );
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_bounds_multibyte_error_text() {
+        let huge_ascii = "x".repeat(2 * 1024 * 1024);
+        let bounded = truncate_utf8_bytes(&huge_ascii, MAX_PG_ERROR_MESSAGE_BYTES);
+        assert!(bounded.ends_with(TRUNCATED_SUFFIX));
+        assert!(bounded.len() <= MAX_PG_ERROR_MESSAGE_BYTES + TRUNCATED_SUFFIX.len());
+
+        // Multibyte UTF-8 boundary must never panic or split a code point.
+        let huge_utf8 = "é".repeat(MAX_PG_ERROR_MESSAGE_BYTES);
+        let bounded_utf8 = truncate_utf8_bytes(&huge_utf8, MAX_PG_ERROR_MESSAGE_BYTES - 1);
+        assert!(bounded_utf8.ends_with(TRUNCATED_SUFFIX));
+        assert!(bounded_utf8.len() <= MAX_PG_ERROR_MESSAGE_BYTES + TRUNCATED_SUFFIX.len());
+
+        let short = "short error";
+        assert_eq!(truncate_utf8_bytes(short, MAX_PG_ERROR_MESSAGE_BYTES), short);
     }
 }

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -42,22 +42,50 @@ const BUDGET_WARN_INTERVAL: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const TLS_LISTENER_CLOSED: &str = "TLS listener closed";
 
+/// Names every self-signed certificate covers, so local clients can always connect.
+const BUILTIN_SANS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+/// Extra names one certificate is given at most, so a repeated `--tls-san` cannot grow it
+/// without bound.
+const MAX_EXTRA_TLS_SANS: usize = 64;
+
 /// Ensures a local self-signed TLS certificate (`mcp-cert.pem`) and private key (`mcp-key.pem`)
-/// exist in `config_dir` (stored with `0o600` permissions on Unix).
+/// exist in `config_dir` (stored with `0o600` permissions on Unix), covering the built-in
+/// loopback names. See [`ensure_self_signed_tls_files_for`] for a certificate that also has to
+/// cover other names.
 pub fn ensure_self_signed_tls_files(config_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    ensure_self_signed_tls_files_for(config_dir, None, &[])
+}
+
+/// Ensures the local self-signed certificate and private key exist in `config_dir` (stored with
+/// `0o600` permissions on Unix) and cover every requested name: the built-in loopback names,
+/// `bind_ip` when it is a specific address, and the validated `extra_sans`. An existing
+/// certificate is kept while it covers them all and replaced when it lacks one, so a name added
+/// through `--tls-san` takes effect while the trust clients placed in the certificate survives
+/// every other restart.
+pub fn ensure_self_signed_tls_files_for(
+    config_dir: &Path,
+    bind_ip: Option<IpAddr>,
+    extra_sans: &[String],
+) -> Result<(PathBuf, PathBuf)> {
     let tls_dir = config_dir.join("tls");
     let cert_path = tls_dir.join("mcp-cert.pem");
     let key_path = tls_dir.join("mcp-key.pem");
+    let sans = requested_sans(bind_ip, extra_sans)?;
 
     if cert_path.exists() && key_path.exists() {
-        return Ok((cert_path, key_path));
+        match coverage_of(&cert_path, &sans) {
+            Coverage::Complete => return Ok((cert_path, key_path)),
+            Coverage::Missing(missing) => tracing::info!(
+                missing = ?missing,
+                "replacing the self-signed MCP certificate, which lacks requested SANs"
+            ),
+            Coverage::Unknown(reason) => tracing::warn!(
+                reason = %reason,
+                "replacing the self-signed MCP certificate, which cannot be read"
+            ),
+        }
     }
 
-    let sans = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "::1".to_string(),
-    ];
     let certified = rcgen::generate_simple_self_signed(sans)
         .map_err(|err| QdxError::Config(format!("failed to generate self-signed cert: {err}")))?;
     let cert_pem = certified.cert.pem();
@@ -66,6 +94,254 @@ pub fn ensure_self_signed_tls_files(config_dir: &Path) -> Result<(PathBuf, PathB
     write_private_file(&cert_path, cert_pem.as_bytes())?;
     write_private_file(&key_path, key_pem.as_bytes())?;
     Ok((cert_path, key_path))
+}
+
+/// The names a certificate generated for this daemon has to cover, validated and without
+/// duplicates: the built-in loopback names, then `bind_ip` unless it is unspecified (clients
+/// never connect to `0.0.0.0` or `::`), then `extra_sans`.
+fn requested_sans(bind_ip: Option<IpAddr>, extra_sans: &[String]) -> Result<Vec<String>> {
+    let mut sans: Vec<String> = BUILTIN_SANS.iter().map(|san| (*san).to_string()).collect();
+    if let Some(ip) = bind_ip
+        && !ip.is_unspecified()
+    {
+        push_unique(&mut sans, ip.to_string());
+    }
+    for san in parse_tls_sans(extra_sans)? {
+        push_unique(&mut sans, san);
+    }
+    Ok(sans)
+}
+
+fn push_unique(sans: &mut Vec<String>, san: String) {
+    if !sans.contains(&san) {
+        sans.push(san);
+    }
+}
+
+/// Validates and normalizes extra SANs as an operator supplies them (`--tls-san`): each item
+/// may itself be a comma-separated list and surrounding whitespace is ignored. A name that is
+/// neither an IP address nor a valid DNS name is an error rather than silently left out, since
+/// a certificate entry no client could match would look like working configuration.
+pub fn parse_tls_sans<I>(raw: I) -> Result<Vec<String>>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    let mut sans = Vec::new();
+    for item in raw {
+        for part in item.as_ref().split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let san = normalize_tls_san(part)
+                .map_err(|reason| QdxError::Config(format!("invalid --tls-san value: {reason}")))?;
+            push_unique(&mut sans, san);
+        }
+    }
+    if sans.len() > MAX_EXTRA_TLS_SANS {
+        return Err(QdxError::Config(format!(
+            "at most {MAX_EXTRA_TLS_SANS} extra TLS SANs are supported, got {}",
+            sans.len()
+        )));
+    }
+    Ok(sans)
+}
+
+/// One SAN in the form it is generated and compared in: an IP address in its canonical textual
+/// form, a DNS name in lowercase.
+fn normalize_tls_san(raw: &str) -> std::result::Result<String, String> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    // One trailing dot names the same absolute name; anything else malformed is rejected.
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if !is_valid_dns_name(name) {
+        return Err(format!(
+            "'{raw}' is neither an IP address nor a valid DNS name"
+        ));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+/// Whether `name` is a host name a TLS client can match: dot-separated labels of 1–63 ASCII
+/// letters, digits and hyphens, at most 253 characters in total, optionally starting with a
+/// single `*.` wildcard label. Case does not matter.
+pub(crate) fn is_valid_dns_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let name = name.strip_prefix("*.").unwrap_or(name);
+    name.split('.').all(is_valid_dns_label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// Whether the certificate in a file covers the names requested of it.
+#[derive(Debug, PartialEq, Eq)]
+enum Coverage {
+    Complete,
+    /// The names the certificate lacks.
+    Missing(Vec<String>),
+    /// Nothing is assumed about a certificate that cannot be read; `reason` says why.
+    Unknown(&'static str),
+}
+
+fn coverage_of(cert_path: &Path, requested: &[String]) -> Coverage {
+    let Some(der) = pem_certificate_der(cert_path) else {
+        return Coverage::Unknown("the file holds no readable PEM certificate");
+    };
+    let Some(existing) = certificate_sans(der.as_ref()) else {
+        return Coverage::Unknown("the certificate has no readable subjectAltName extension");
+    };
+    let existing: Vec<String> = existing.iter().map(|san| san.to_ascii_lowercase()).collect();
+    let missing: Vec<String> = requested
+        .iter()
+        .filter(|san| !existing.contains(&san.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        Coverage::Complete
+    } else {
+        Coverage::Missing(missing)
+    }
+}
+
+/// The first certificate in the PEM file `cert_path`, when there is a readable one.
+fn pem_certificate_der(cert_path: &Path) -> Option<CertificateDer<'static>> {
+    Some(CertificateDer::pem_file_iter(cert_path).ok()?.next()?.ok()?)
+}
+
+const DER_SEQUENCE: u8 = 0x30;
+const DER_OID: u8 = 0x06;
+const DER_OCTET_STRING: u8 = 0x04;
+/// `[3] EXPLICIT`: the extensions field of a TBSCertificate.
+const DER_EXTENSIONS: u8 = 0xA3;
+/// `subjectAltName`, OID 2.5.29.17.
+const DER_SUBJECT_ALT_NAME_OID: &[u8] = &[0x55, 0x1D, 0x11];
+/// `[2] IMPLICIT IA5String`: `dNSName`.
+const DER_DNS_NAME: u8 = 0x82;
+/// `[7] IMPLICIT OCTET STRING`: `iPAddress`.
+const DER_IP_ADDRESS: u8 = 0x87;
+
+/// Subject alternative names of the certificate in `der`: DNS names as written in it and IP
+/// addresses in their textual form. `None` unless the bytes are a certificate with a
+/// subjectAltName extension that could be read in full, so a caller never mistakes unreadable
+/// bytes for a certificate that covers something.
+fn certificate_sans(der: &[u8]) -> Option<Vec<String>> {
+    let (certificate, _) = read_element(der)?;
+    if certificate.tag != DER_SEQUENCE {
+        return None;
+    }
+    let (tbs_certificate, _) = read_element(certificate.content)?;
+    if tbs_certificate.tag != DER_SEQUENCE {
+        return None;
+    }
+    let extensions = elements(tbs_certificate.content)
+        .find(|element| element.tag == DER_EXTENSIONS)?;
+    // The `[3]` tag wraps the SEQUENCE OF Extension.
+    let (extension_list, _) = read_element(extensions.content)?;
+    if extension_list.tag != DER_SEQUENCE {
+        return None;
+    }
+
+    let mut sans = None;
+    for extension in elements(extension_list.content) {
+        if extension.tag != DER_SEQUENCE {
+            continue;
+        }
+        let mut fields = elements(extension.content);
+        let Some(oid) = fields.next() else {
+            continue;
+        };
+        if oid.tag != DER_OID || oid.content != DER_SUBJECT_ALT_NAME_OID {
+            continue;
+        }
+        // A `critical BOOLEAN DEFAULT FALSE` precedes the value only when true.
+        let value = fields.find(|element| element.tag == DER_OCTET_STRING)?;
+        let (general_names, _) = read_element(value.content)?;
+        if general_names.tag != DER_SEQUENCE {
+            return None;
+        }
+        let mut names = Vec::new();
+        for general_name in elements(general_names.content) {
+            match general_name.tag {
+                DER_DNS_NAME => {
+                    names.push(String::from_utf8(general_name.content.to_vec()).ok()?);
+                }
+                DER_IP_ADDRESS => names.push(ip_address_san(general_name.content)?.to_string()),
+                // Other name kinds (e-mail addresses, directory names, ...) are not names a
+                // client connects by.
+                _ => {}
+            }
+        }
+        sans = Some(names);
+    }
+    sans
+}
+
+/// The address an `iPAddress` general name carries: 4 bytes for IPv4, 16 for IPv6.
+fn ip_address_san(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => <[u8; 4]>::try_from(bytes)
+            .ok()
+            .map(|octets| IpAddr::V4(Ipv4Addr::from(octets))),
+        16 => <[u8; 16]>::try_from(bytes)
+            .ok()
+            .map(|segments| IpAddr::V6(Ipv6Addr::from(segments))),
+        _ => None,
+    }
+}
+
+/// One DER element: its identifier octet and contents octets.
+#[derive(Clone, Copy)]
+struct DerElement<'a> {
+    tag: u8,
+    content: &'a [u8],
+}
+
+/// Reads the element at the start of `der` and returns it with the bytes after it.
+fn read_element(der: &[u8]) -> Option<(DerElement<'_>, &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = match first {
+        short @ 0x00..=0x7f => (usize::from(short), rest),
+        // Indefinite lengths are BER, not DER.
+        0x80 => return None,
+        long => {
+            let count = usize::from(long & 0x7f);
+            if count > std::mem::size_of::<usize>() {
+                return None;
+            }
+            let (bytes, rest) = rest.split_at_checked(count)?;
+            let mut length = 0usize;
+            for &byte in bytes {
+                length = length.checked_shl(8)?.checked_add(usize::from(byte))?;
+            }
+            (length, rest)
+        }
+    };
+    let (content, rest) = rest.split_at_checked(length)?;
+    Some((DerElement { tag, content }, rest))
+}
+
+/// Iterates the elements directly contained in a constructed value, such as a SEQUENCE.
+fn elements(content: &[u8]) -> impl Iterator<Item = DerElement<'_>> {
+    let mut rest = content;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (element, tail) = read_element(rest)?;
+        rest = tail;
+        Some(element)
+    })
 }
 
 /// Exports ONLY the public certificate PEM (`mcp-cert.pem`) so remote clients can trust the
@@ -914,5 +1190,138 @@ mod tests {
             rebound,
             "port {addr} must be released after the listener is dropped"
         );
+    }
+
+    /// SANs of the certificate in `path`, sorted so comparisons do not depend on their order.
+    fn cert_sans_of(path: &Path) -> Vec<String> {
+        let der = pem_certificate_der(path).expect("PEM certificate");
+        let mut sans = certificate_sans(der.as_ref()).expect("a readable subjectAltName extension");
+        sans.sort();
+        sans
+    }
+
+    #[test]
+    fn extra_sans_are_validated_and_normalized() {
+        // Repeatable or comma-separated, trimmed either way; IP addresses are canonicalized
+        // and DNS names lowercased.
+        assert_eq!(
+            parse_tls_sans(["box.example.com", "10.0.0.5,FE80::1", " *.Example.COM "]).unwrap(),
+            ["box.example.com", "10.0.0.5", "fe80::1", "*.example.com"]
+        );
+        // Blank items only separate names, and duplicates collapse.
+        assert_eq!(parse_tls_sans(["", " ,", "a.com,A.COM"]).unwrap(), ["a.com"]);
+
+        // A name no client could match is an error, not something silently left out.
+        let long_label = format!("{}.com", "a".repeat(64));
+        for bad in [
+            "https://box.example.com",
+            "box example.com",
+            "under_score.example.com",
+            "box..example.com",
+            "box.example.com..",
+            "-box.example.com",
+            "box-.example.com",
+            "*",
+            "*.*.example.com",
+            "例え.jp",
+            long_label.as_str(),
+        ] {
+            let err = parse_tls_sans([bad]).unwrap_err();
+            assert!(err.to_string().contains(bad), "{err}");
+            assert!(err.to_string().contains("--tls-san"), "{err}");
+        }
+
+        let too_many = (0..=MAX_EXTRA_TLS_SANS).map(|i| format!("host{i}.example.com"));
+        assert!(
+            parse_tls_sans(too_many).is_err(),
+            "the number of extra SANs is bounded"
+        );
+    }
+
+    #[test]
+    fn certificate_covers_extra_sans_and_a_specific_bind_address() {
+        let dir = TempDir::new().unwrap();
+        let bind_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        let extra = parse_tls_sans(["box.example.com,192.0.2.10"]).unwrap();
+
+        let (cert_path, key_path) =
+            ensure_self_signed_tls_files_for(dir.path(), Some(bind_ip), &extra).unwrap();
+
+        assert_eq!(
+            cert_sans_of(&cert_path),
+            [
+                "127.0.0.1",
+                "192.0.2.10",
+                "192.0.2.7",
+                "::1",
+                "box.example.com",
+                "localhost",
+            ]
+        );
+        build_tls_acceptor(&cert_path, &key_path).unwrap();
+    }
+
+    #[test]
+    fn certificate_is_replaced_only_when_it_lacks_a_requested_name() {
+        let dir = TempDir::new().unwrap();
+        let (cert_path, _) = ensure_self_signed_tls_files(dir.path()).unwrap();
+        let original = fs::read(&cert_path).unwrap();
+
+        // Asking again, for a loopback or unspecified bind address, keeps the certificate, so
+        // clients that were given it keep trusting the daemon.
+        for bind_ip in [
+            None,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        ] {
+            let (cert, _) = ensure_self_signed_tls_files_for(dir.path(), bind_ip, &[]).unwrap();
+            assert_eq!(fs::read(&cert).unwrap(), original, "{bind_ip:?}");
+        }
+
+        // A name the certificate lacks gets it replaced ...
+        let extra = parse_tls_sans(["box.example.com"]).unwrap();
+        let (cert, key) = ensure_self_signed_tls_files_for(dir.path(), None, &extra).unwrap();
+        let replaced = fs::read(&cert).unwrap();
+        assert_ne!(replaced, original);
+        assert!(cert_sans_of(&cert).contains(&"box.example.com".to_string()));
+        build_tls_acceptor(&cert, &key).unwrap();
+
+        // ... as does binding a specific address ...
+        let bind_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+        let (cert, key) =
+            ensure_self_signed_tls_files_for(dir.path(), Some(bind_ip), &extra).unwrap();
+        let rebound = fs::read(&cert).unwrap();
+        assert_ne!(rebound, replaced);
+        assert!(cert_sans_of(&cert).contains(&"2001:db8::7".to_string()));
+        build_tls_acceptor(&cert, &key).unwrap();
+
+        // ... while a later start that asks for less keeps the wider certificate.
+        let (cert, _) = ensure_self_signed_tls_files(dir.path()).unwrap();
+        assert_eq!(fs::read(&cert).unwrap(), rebound);
+
+        // A file that is not a readable certificate is replaced rather than trusted.
+        fs::write(&cert_path, "not a certificate").unwrap();
+        assert!(matches!(coverage_of(&cert_path, &[]), Coverage::Unknown(_)));
+        assert!(matches!(
+            coverage_of(&dir.path().join("missing.pem"), &[]),
+            Coverage::Unknown(_)
+        ));
+        let (cert, _) = ensure_self_signed_tls_files(dir.path()).unwrap();
+        assert_eq!(cert_sans_of(&cert), ["127.0.0.1", "::1", "localhost"]);
+    }
+
+    #[test]
+    fn subject_alt_names_are_read_from_the_certificate_bytes() {
+        let dir = TempDir::new().unwrap();
+        let (cert_path, _) = ensure_self_signed_tls_files(dir.path()).unwrap();
+        let der = pem_certificate_der(&cert_path).unwrap();
+        let mut sans = certificate_sans(der.as_ref()).unwrap();
+        sans.sort();
+        assert_eq!(sans, ["127.0.0.1", "::1", "localhost"]);
+
+        // Bytes that are not a whole certificate report nothing, so they never count as covered.
+        assert_eq!(certificate_sans(b"not a certificate"), None);
+        let half = der.as_ref().len() / 2;
+        assert_eq!(certificate_sans(&der.as_ref()[..half]), None);
     }
 }

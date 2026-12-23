@@ -265,12 +265,17 @@ fn build_host_store(dir: &TempDir) -> (Arc<ProfileStore>, Arc<ConnectionManager>
     (store, manager, state)
 }
 
+/// Builds the client-side manager with one remote host `remote_name`.
+///
+/// `insecure_skip_verify` is the explicit opt-in without which the connector refuses plaintext
+/// `http://` URLs, loopback included.
 fn build_client_manager(
     dir: &TempDir,
     remote_name: &str,
     url: &str,
     api_key: &str,
     ca_cert_path: Option<String>,
+    insecure_skip_verify: bool,
 ) -> Arc<ConnectionManager> {
     let secrets = Arc::new(MemorySecretStore::new());
     let profile_store = Arc::new(ProfileStore::with_path_and_secrets(
@@ -288,7 +293,7 @@ fn build_client_manager(
             api_key: Some(SecretString::new(api_key)),
             api_key_env: None,
             ca_cert_path,
-            insecure_skip_verify: false,
+            insecure_skip_verify,
             replace: true,
         })
         .unwrap();
@@ -353,7 +358,9 @@ async fn e2e_scoped_api_keys_readonly_write_revocation_and_db_override() {
     let healthz = reqwest::get(format!("{base_url}/healthz")).await.unwrap();
     assert!(healthz.status().is_success());
 
-    // Client 1: ro-local key only discovers local-pg (prod-pg hidden!) and cannot write
+    // Client 1: ro-local key only discovers local-pg (prod-pg hidden!) and cannot write.
+    // This daemon serves plaintext loopback HTTP, which the client only talks to when the
+    // opt-in is explicit (see `e2e_plaintext_loopback_is_refused_unless_the_client_opts_in`).
     let client1_dir = TempDir::new().unwrap();
     let client1 = build_client_manager(
         &client1_dir,
@@ -361,6 +368,7 @@ async fn e2e_scoped_api_keys_readonly_write_revocation_and_db_override() {
         &base_url,
         ro_scoped.raw_key.expose(),
         None,
+        true,
     );
     let sync1 = client1.sync_remote("bastion").await.unwrap();
     assert_eq!(sync1.connections.len(), 1);
@@ -424,6 +432,7 @@ async fn e2e_scoped_api_keys_readonly_write_revocation_and_db_override() {
         &base_url,
         rw_all.raw_key.expose(),
         None,
+        true,
     );
     let sync2 = client2.sync_remote("bastion").await.unwrap();
     assert_eq!(sync2.connections.len(), 2);
@@ -579,6 +588,7 @@ api_keys:
         &url,
         raw_key,
         Some(exported_cert.display().to_string()),
+        false,
     );
 
     let sync = client.sync_remote("tls-host").await.unwrap();
@@ -599,6 +609,7 @@ api_keys:
         &url,
         "qdx_ak_expired",
         Some(exported_cert.display().to_string()),
+        false,
     );
     let err = expired_client.sync_remote("tls-host").await.unwrap_err();
     assert!(matches!(err, QdxError::Unauthorized(_)));
@@ -609,6 +620,80 @@ api_keys:
         connection_name: "yaml-pg".into(),
         base_url: url,
     };
+
+    handle.shutdown();
+}
+
+/// Whether `err` is the connector's refusal to send its key over plaintext HTTP.
+fn plaintext_refusal(err: &QdxError) -> bool {
+    matches!(err, QdxError::Config(message)
+        if message.contains("https://") && message.contains("ca_cert_path"))
+}
+
+#[tokio::test]
+async fn e2e_plaintext_loopback_is_refused_unless_the_client_opts_in() {
+    let host_dir = TempDir::new().unwrap();
+    let (host_store, host_manager, _state) = build_host_store(&host_dir);
+    let key_store = Arc::new(ApiKeyStore::with_dir(host_dir.path()));
+    let key = key_store
+        .create(CreateApiKeyRequest {
+            id: Some("loopback".into()),
+            label: "Loopback".into(),
+            connections: vec!["*".into()],
+            allow_write: false,
+            max_rows: None,
+            timeout_ms: None,
+            expires_at: None,
+        })
+        .unwrap();
+
+    // A daemon bound to loopback without TLS serves plaintext HTTP...
+    let handle = start_remote_api_daemon(
+        RemoteServerConfig {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tls: TlsConfig::Disabled,
+            allow_insecure_http: false,
+            allow_port_fallback: false,
+            exposed_connections: Vec::new(),
+            default_max_rows: 10_000,
+            default_timeout_ms: 30_000,
+            static_api_keys: Vec::new(),
+            dynamic_key_store: Some(key_store.clone()),
+            config_dir: Some(host_dir.path().to_path_buf()),
+        },
+        host_store,
+        host_manager,
+    )
+    .await
+    .unwrap();
+    let base_url = handle.endpoint_url();
+    assert!(base_url.starts_with("http://127.0.0.1"), "{base_url}");
+
+    // ...but no client sends its key there without the explicit opt-in...
+    let strict_dir = TempDir::new().unwrap();
+    let strict = build_client_manager(
+        &strict_dir,
+        "bastion",
+        &base_url,
+        key.raw_key.expose(),
+        None,
+        false,
+    );
+    let err = strict.sync_remote("bastion").await.unwrap_err();
+    assert!(plaintext_refusal(&err), "{err:?}");
+
+    // ...which keeps plaintext loopback usable for whoever chooses it.
+    let lenient_dir = TempDir::new().unwrap();
+    let lenient = build_client_manager(
+        &lenient_dir,
+        "bastion",
+        &base_url,
+        key.raw_key.expose(),
+        None,
+        true,
+    );
+    let sync = lenient.sync_remote("bastion").await.unwrap();
+    assert_eq!(sync.connections.len(), 2);
 
     handle.shutdown();
 }

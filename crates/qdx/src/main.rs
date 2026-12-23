@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -10,7 +11,8 @@ use qdx_core::{
 use qdx_mcp::{
     McpServerConfig, McpTransport, current_mcp_bearer_token,
     installer::{
-        McpClientEndpoint, McpClientTarget, install_client, remove_client, resolve_qdx_command,
+        InstallOptions, InstallOutcome, McpClientEndpoint, McpClientTarget,
+        check_http_token_install, install_client_verified, remove_client, resolve_qdx_command,
     },
     run_mcp_server,
 };
@@ -198,6 +200,50 @@ fn map_client(c: McpClientArg) -> McpClientTarget {
     }
 }
 
+/// The self-signed certificate the MCP daemon serves `--tls` with, which an `https` install is
+/// verified against. This mirrors where [`qdx_mcp::tls::ensure_self_signed_tls_files_for`]
+/// keeps it; nothing is generated here, because an install must not mint key material for a
+/// daemon that may not be running at all.
+fn daemon_tls_cert_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("tls").join("mcp-cert.pem")
+}
+
+/// Installs the qdx MCP entry into `target`'s configuration with every guard in place.
+///
+/// Unless `options` opts out, the installer refuses to embed the bearer token in a plaintext
+/// `http://` entry, and only writes an HTTP entry once the qdx MCP daemon has answered at the
+/// endpoint, so a client never sends its token to whatever else may sit at that address. An
+/// `https` endpoint is verified against `ca_cert`, the daemon's own certificate
+/// ([`daemon_tls_cert_path`]).
+fn install_mcp_client(
+    target: McpClientTarget,
+    endpoint: &McpClientEndpoint,
+    options: InstallOptions,
+    ca_cert: Option<&Path>,
+) -> qdx_core::Result<InstallOutcome> {
+    // Purely local refusals come first, before a runtime is started or the client's home
+    // directory is resolved.
+    check_http_token_install(endpoint, options)?;
+    // Without the certificate an `https` endpoint cannot be verified, and it only exists once
+    // the daemon has served with `--tls`.
+    if let Some(cert) = ca_cert
+        && !cert.exists()
+    {
+        return Err(QdxError::Config(format!(
+            "cannot verify the HTTPS MCP endpoint: the qdx MCP certificate '{}' does not exist \
+             yet, so the daemon has not served with --tls; start it first (`qdx mcp \
+             --transport http --tls`), or pass --allow-insecure-http to install without \
+             verifying the endpoint",
+            cert.display()
+        )));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(QdxError::Io)?;
+    rt.block_on(install_client_verified(target, endpoint, options, ca_cert))
+}
+
 /// Formats a fatal error for stderr with terminal control characters escaped, so text chosen
 /// by a remote host or database server (embedded in the error message) cannot smuggle escape
 /// sequences into the operator's terminal. Line breaks are kept.
@@ -252,6 +298,7 @@ fn main() {
                 transport,
                 port,
                 tls,
+                allow_insecure_http,
             }) = args.action
             {
                 let target = map_client(client);
@@ -285,13 +332,28 @@ fn main() {
                             }
                         }
                     };
-                    match install_client(target, &endpoint) {
+                    // The guards stay on unless the operator opts out: the bearer token is
+                    // never written into a plaintext `http://` entry, and an HTTP entry is
+                    // only written once the qdx MCP daemon has answered at the endpoint.
+                    let options = InstallOptions { allow_insecure_http };
+                    // A `--transport http --tls` endpoint is verified against the daemon's own
+                    // certificate; the opt-out skips that verification, so none is needed then.
+                    let is_http = matches!(endpoint, McpClientEndpoint::Http { .. });
+                    let ca_cert = (!allow_insecure_http && is_http && tls)
+                        .then(|| daemon_tls_cert_path(store.config_dir()));
+                    match install_mcp_client(target, &endpoint, options, ca_cert.as_deref()) {
                         Ok(outcome) => {
                             println!(
                                 "Installed qdx MCP configuration for {} at {}",
                                 target.display_name(),
                                 outcome.path.display()
                             );
+                            if allow_insecure_http && is_http {
+                                eprintln!(
+                                    "warning: the HTTP endpoint was installed without checking \
+                                     that the qdx MCP daemon answers at it (--allow-insecure-http)"
+                                );
+                            }
                             // Warnings (e.g. a plaintext bearer token copy in the client
                             // config) go to stderr so stdout stays parseable.
                             for notice in &outcome.notices {
@@ -331,6 +393,10 @@ fn main() {
                 // Opt-in: installed client configs carry the configured port plus the bearer
                 // token, so a busy port is an error instead of silently moving the daemon.
                 allow_port_fallback: args.allow_port_fallback,
+                // Extra names for the self-signed certificate (`--tls-san`), passed through as
+                // supplied: the daemon splits comma lists, validates every name and refuses to
+                // start on an invalid one.
+                tls_sans: args.tls_sans,
                 transport,
             };
 
@@ -381,5 +447,48 @@ mod tests {
         );
         // Benign text, including line breaks, is unchanged.
         assert_eq!(error_message("plain\nmulti-line"), "error: plain\nmulti-line");
+    }
+
+    #[test]
+    fn install_refuses_a_plaintext_bearer_token_unless_opted_in() {
+        let endpoint = McpClientEndpoint::Http {
+            url: "http://127.0.0.1:28430/mcp".into(),
+            bearer_token: Some("qdx_token".into()),
+        };
+        // Refused on purely local grounds: no runtime starts, nothing is resolved or written.
+        let err = install_mcp_client(
+            McpClientTarget::ClaudeCode,
+            &endpoint,
+            InstallOptions::default(),
+            None,
+        )
+        .expect_err("a plaintext bearer token entry must be refused by default");
+        let message = err.to_string();
+        assert!(message.contains("--transport stdio"), "{message}");
+        assert!(message.contains("--tls"), "{message}");
+        assert!(message.contains("--allow-insecure-http"), "{message}");
+    }
+
+    #[test]
+    fn install_refuses_an_https_endpoint_it_cannot_verify() {
+        let endpoint = McpClientEndpoint::Http {
+            url: "https://127.0.0.1:28430/mcp".into(),
+            bearer_token: Some("qdx_token".into()),
+        };
+        // The daemon writes its certificate under the config directory when it first serves
+        // with `--tls`; an install never generates one itself.
+        let config_dir = std::env::temp_dir().join("qdx-mcp-install-test-no-such-config-dir");
+        let cert = daemon_tls_cert_path(&config_dir);
+        assert_eq!(cert, config_dir.join("tls").join("mcp-cert.pem"));
+        let err = install_mcp_client(
+            McpClientTarget::ClaudeCode,
+            &endpoint,
+            InstallOptions::default(),
+            Some(&cert),
+        )
+        .expect_err("an https entry must be refused while the daemon certificate is missing");
+        let message = err.to_string();
+        assert!(message.contains("has not served with --tls"), "{message}");
+        assert!(message.contains("--allow-insecure-http"), "{message}");
     }
 }

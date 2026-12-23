@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -16,7 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use qdx_core::{
@@ -32,6 +34,9 @@ use qdx_mcp::installer::{
 };
 use qdx_mcp::tls::export_public_cert;
 use qdx_remote::{export_current_server_yaml, export_remote_public_cert};
+
+use crate::model::{format_tls_sans, parse_tls_sans, remote_tls_start_refusal};
+use crate::workbench::WorkbenchView;
 
 #[derive(Debug, Clone)]
 pub enum SettingsControllerEvent {
@@ -52,9 +57,24 @@ pub struct SettingsController {
     pub mcp_running_addr: Option<String>,
     pub mcp_active_clients: usize,
     pub mcp_status_note: Option<String>,
+    /// Why the MCP daemon the workbench last reported running is no longer on record as
+    /// such (see [`SettingsController::reconcile_mcp_daemon`]); shown in the status row
+    /// while nothing is running.
+    pub mcp_daemon_lost: Option<String>,
+    /// The workbench that starts and stops the MCP daemon, set while the settings dialog is
+    /// open. It holds the daemon's handle, which says whether qdx itself still serves the
+    /// recorded address; the dialog has it drop a daemon that exited (see
+    /// [`reap_dead_mcp_daemon`]) before it shows the server as running or hands out that
+    /// address. Weak, because the workbench owns this controller.
+    pub mcp_daemon_owner: Option<WeakEntity<WorkbenchView>>,
     pub remote_api_running_addr: Option<String>,
     pub remote_api_active_clients: usize,
     pub remote_api_status_note: Option<String>,
+    /// Outcome of the last "Save" of the Remote API TLS SANs entry, shown under the entry.
+    pub remote_tls_sans_note: Option<String>,
+    /// Why the Remote API TLS SANs entry as typed was not saved; shown under the entry in
+    /// place of `remote_tls_sans_note`.
+    pub remote_tls_sans_error: Option<String>,
     pub api_key_store: Arc<ApiKeyStore>,
     pub api_keys: Vec<ApiKeyRecord>,
     pub newly_created_api_key: Option<CreatedApiKey>,
@@ -105,9 +125,13 @@ impl SettingsController {
             mcp_running_addr: None,
             mcp_active_clients: 0,
             mcp_status_note: None,
+            mcp_daemon_lost: None,
+            mcp_daemon_owner: None,
             remote_api_running_addr: None,
             remote_api_active_clients: 0,
             remote_api_status_note: None,
+            remote_tls_sans_note: None,
+            remote_tls_sans_error: None,
             api_key_store,
             api_keys,
             newly_created_api_key: None,
@@ -342,6 +366,129 @@ impl SettingsController {
         }
     }
 
+    /// Why the Remote API server will not start as configured, or `None` when it may.
+    ///
+    /// This is the check the workbench runs before binding, shown ahead of time: the server
+    /// binds `0.0.0.0` as soon as "Allow remote access (TLS)" is on, and a self-signed
+    /// certificate without a usable SAN is one no remote client can verify. Having the reason
+    /// on the page means an enabled switch never reads as a server that can come up.
+    #[must_use]
+    pub fn remote_api_start_refusal(&self) -> Option<String> {
+        let api = &self.settings.remote_api;
+        let bind = if api.allow_remote_tls {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        remote_tls_start_refusal(bind, api.allow_remote_tls, &api.tls_sans)
+    }
+
+    /// Stores the Remote API TLS SANs as typed into the settings entry.
+    ///
+    /// Every entry has to be a name a client can connect to; one that is not keeps the whole
+    /// list from being saved — the stored list, the one the running server's certificate was
+    /// issued for, is left as it was — and the reason goes to `remote_tls_sans_error`.
+    /// Returns `true` only when the stored list is what was typed.
+    ///
+    /// A running server is restarted so its certificate names the new entries; one that is
+    /// enabled but was refused for lacking a usable name (see
+    /// [`Self::remote_api_start_refusal`]) is started again.
+    pub fn save_remote_tls_sans(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
+        let sans = match parse_tls_sans(raw) {
+            Ok(sans) => sans,
+            Err(reason) => {
+                self.remote_tls_sans_error = Some(format!("Not saved: {reason}."));
+                self.remote_tls_sans_note = None;
+                cx.notify();
+                return false;
+            }
+        };
+        self.remote_tls_sans_error = None;
+        if sans == self.settings.remote_api.tls_sans {
+            self.remote_tls_sans_note = Some("Already saved as entered.".into());
+            cx.notify();
+            return true;
+        }
+        let was_refused = self.remote_api_start_refusal().is_some();
+        if !self.persist_setting(cx, |settings| settings.remote_api.tls_sans = sans) {
+            // The failed write is reported at the top of the dialog; repeat it by the entry.
+            self.remote_tls_sans_error = self.settings_save_error.clone();
+            self.remote_tls_sans_note = None;
+            cx.notify();
+            return false;
+        }
+        let running = self.remote_api_running_addr.is_some();
+        // Only a list that no longer refuses the server may start it; saving an empty list
+        // over a blank one changes nothing the server would come up for.
+        let starts_again = was_refused
+            && self.remote_api_start_refusal().is_none()
+            && self.settings.remote_api.enabled;
+        self.remote_tls_sans_note = Some(
+            if running {
+                "Saved — the running Remote API server restarts with a certificate for these names."
+            } else if starts_again {
+                "Saved — starting the Remote API server, which was refused for lacking a usable name."
+            } else {
+                "Saved — used for the certificate the next time the Remote API server starts."
+            }
+            .to_string(),
+        );
+        if running {
+            self.restart_remote_api_daemon_if_running(cx);
+        } else if starts_again {
+            cx.emit(SettingsControllerEvent::ToggleRemoteApiDaemon(true));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Drops the "running" MCP status once nothing accepts connections at the recorded
+    /// address any more; returns whether it did.
+    ///
+    /// The workbench records `mcp_running_addr` when it starts the daemon, but a daemon that
+    /// later exits — crash, port lost, killed from outside — leaves the address on record,
+    /// and with it a status row that says "Running" and an [`Self::endpoint_for_install`]
+    /// that would write the vault bearer token into a client config for a port qdx no longer
+    /// holds. The address is only dropped on a refused connection: while something still
+    /// listens there, the workbench's report stands. The probe cannot say *who* listens
+    /// there, so the dialog first has the workbench drop a daemon that exited
+    /// ([`reap_dead_mcp_daemon`]), which does not need the address to have gone silent.
+    pub fn reconcile_mcp_daemon(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(addr) = self.mcp_running_addr.clone() else {
+            return false;
+        };
+        if is_listening(&addr) {
+            return false;
+        }
+        self.forget_mcp_daemon(&addr);
+        cx.notify();
+        true
+    }
+
+    /// Records that the MCP daemon on record as running exited on its own. The workbench
+    /// reports this from the handle it holds ([`WorkbenchView::mcp_daemon_is_alive`]) once it
+    /// dropped it, which is the one witness that cannot be mistaken: a listener that took over
+    /// the address in the meantime (a possibility for [`Self::reconcile_mcp_daemon`], which
+    /// only probes) is not qdx, so neither the "Running" status nor
+    /// [`Self::endpoint_for_install`] may keep the address.
+    pub fn mcp_daemon_exited(&mut self, cx: &mut Context<Self>) {
+        let Some(addr) = self.mcp_running_addr.take() else {
+            return;
+        };
+        self.forget_mcp_daemon(&addr);
+        cx.notify();
+    }
+
+    /// Takes the daemon that served `addr` off the record as running, and says why.
+    fn forget_mcp_daemon(&mut self, addr: &str) {
+        self.mcp_running_addr = None;
+        self.mcp_active_clients = 0;
+        self.mcp_daemon_lost = Some(format!(
+            "The MCP server is no longer running: nothing answers at {addr} any more. \
+             Toggle \"Enable MCP Server\" off and on to start it again."
+        ));
+    }
+
     pub fn refresh_activity(&mut self, cx: &mut Context<Self>) {
         self.recent_activity = ActivityLogStore::with_dir(self.profile_store.config_dir())
             .list_recent(30)
@@ -378,10 +525,18 @@ impl SettingsController {
     /// Endpoint written into a coding-agent config, the only place the vault bearer token is
     /// handed out. The token is attached only while qdx itself serves `mcp_running_addr`: the
     /// enabled setting just says a daemon *should* be running, so falling back to the preferred
-    /// port would give the token to whatever process squats it.
+    /// port would give the token to whatever process squats it. The recorded address is probed
+    /// for the same reason: a daemon that has exited since leaves the address on record for
+    /// whatever takes the port next (see [`Self::reconcile_mcp_daemon`], which also corrects
+    /// the status).
     pub fn endpoint_for_install(&self) -> McpClientEndpoint {
         match self.current_endpoint() {
-            McpClientEndpoint::Http { url, .. } if self.mcp_running_addr.is_some() => {
+            McpClientEndpoint::Http { url, .. }
+                if self
+                    .mcp_running_addr
+                    .as_deref()
+                    .is_some_and(|addr| is_listening(addr)) =>
+            {
                 let token = current_mcp_bearer_token(
                     &self.profile_store,
                     self.settings.mcp.auto_generate_token,
@@ -401,6 +556,51 @@ impl SettingsController {
             command: resolve_qdx_command(),
             args: vec!["mcp".into()],
         }
+    }
+}
+
+/// How long a liveness probe may take. A daemon that has exited refuses the connection at
+/// once; this only bounds the wait when the address is unreachable rather than closed.
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How often the settings dialog re-checks the MCP daemon it shows as running, at most.
+const MCP_DAEMON_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether something still accepts TCP connections at `addr` (`host:port`, the form the
+/// workbench records daemon addresses in).
+///
+/// This says a listener is there, not who runs it; it is enough to tell a daemon that has
+/// exited from one that is still serving. An address that cannot be parsed is not probed:
+/// the workbench's report is left to stand.
+fn is_listening(addr: &str) -> bool {
+    let Ok(recorded) = addr.parse::<SocketAddr>() else {
+        return true;
+    };
+    // A daemon bound to the unspecified address (0.0.0.0 / ::) is reached over loopback.
+    let probe = if recorded.ip().is_unspecified() {
+        let loopback = if recorded.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        SocketAddr::new(loopback, recorded.port())
+    } else {
+        recorded
+    };
+    TcpStream::connect_timeout(&probe, DAEMON_PROBE_TIMEOUT).is_ok()
+}
+
+/// Has the workbench that owns the MCP daemon, when the dialog knows it, drop a daemon handle
+/// that outlived its daemon (`WorkbenchView::reap_dead_mcp_daemon`). The workbench then
+/// reports the exit through [`SettingsController::mcp_daemon_exited`], whatever listens at
+/// the address by now.
+///
+/// Only call this where the workbench is not being updated itself: it is updated here.
+fn reap_dead_mcp_daemon(owner: &Option<WeakEntity<WorkbenchView>>, cx: &mut App) {
+    if let Some(workbench) = owner.as_ref().and_then(WeakEntity::upgrade) {
+        workbench.update(cx, |view, cx| {
+            view.reap_dead_mcp_daemon(cx);
+        });
     }
 }
 
@@ -429,6 +629,7 @@ fn render_harness_rows(
             let detected = !installed && is_client_detected(target);
             let cfg_display = target.config_display_path();
             let c_btn = ctrl.clone();
+            let daemon_owner = ctrl.read(cx).mcp_daemon_owner.clone();
 
             v_flex()
                 .w_full()
@@ -516,7 +717,15 @@ fn render_harness_rows(
                             })
                             .label(if installed { "Disable" } else { "Enable" })
                             .on_click(move |_, _, cx| {
-                                let install_ep = c_btn.read(cx).endpoint_for_install();
+                                // The vault token goes to whatever listens at the recorded
+                                // address, so the daemon is confirmed to still be qdx's own
+                                // before that address is written into a config: the workbench
+                                // drops a daemon that exited, then the address is probed.
+                                reap_dead_mcp_daemon(&daemon_owner, cx);
+                                let (daemon_lost, install_ep) = c_btn.update(cx, |s, cx| {
+                                    let lost = s.reconcile_mcp_daemon(cx);
+                                    (lost, s.endpoint_for_install())
+                                });
                                 let res = if installed {
                                     remove_client(target).map(|_| {
                                         format!(
@@ -536,6 +745,11 @@ fn render_harness_rows(
                                         for notice in &outcome.notices {
                                             note.push_str(" Warning: ");
                                             note.push_str(notice);
+                                        }
+                                        if daemon_lost {
+                                            note.push_str(
+                                                " The MCP HTTP server is no longer running, so the stdio command was configured instead.",
+                                            );
                                         }
                                         note
                                     })
@@ -569,6 +783,10 @@ pub struct SettingsDialogView {
     remote_url_input: Entity<InputState>,
     remote_key_input: Entity<InputState>,
     remote_ca_input: Entity<InputState>,
+    remote_tls_sans_input: Entity<InputState>,
+    /// When the MCP daemon was last probed from `render`; the dialog only renders on a
+    /// change, so this bounds the probes to one per interval at most.
+    mcp_probe_at: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -582,7 +800,11 @@ impl SettingsDialogView {
     ) -> Self {
         // The controller outlives the dialog, so the raw secret of a key created in an earlier
         // session is still in memory: forget it before this session renders anything.
-        controller.update(cx, |s, cx| s.clear_newly_created_api_key(cx));
+        controller.update(cx, |s, cx| {
+            s.clear_newly_created_api_key(cx);
+            // The daemon may have exited since the workbench last reported it running.
+            s.reconcile_mcp_daemon(cx);
+        });
         let harness_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter coding agents…"));
         let api_key_label_input =
@@ -598,7 +820,19 @@ impl SettingsDialogView {
         });
         let remote_ca_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional CA cert PEM path"));
+        let stored_sans = format_tls_sans(&controller.read(cx).settings.remote_api.tls_sans);
+        let remote_tls_sans_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("db.internal, 10.0.0.5, *.example.com")
+        });
+        // Seeded with the stored list before anything subscribes to it, so loading that list
+        // never reads as the user having typed it.
+        remote_tls_sans_input.update(cx, |input, cx| input.set_value(stored_sans, window, cx));
         let search_sub = cx.subscribe_in(&harness_search, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sans_sub = cx.subscribe_in(&remote_tls_sans_input, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -612,8 +846,36 @@ impl SettingsDialogView {
             remote_url_input,
             remote_key_input,
             remote_ca_input,
-            _subscriptions: vec![search_sub],
+            remote_tls_sans_input,
+            // `new` has just probed the daemon.
+            mcp_probe_at: Some(Instant::now()),
+            _subscriptions: vec![search_sub, sans_sub],
         }
+    }
+
+    /// Re-checks the MCP daemon (see [`SettingsController::reconcile_mcp_daemon`]) at most
+    /// once per [`MCP_DAEMON_PROBE_INTERVAL`], so a daemon that exits while the dialog is open
+    /// loses its "Running" status without waiting for a click. Only a daemon on record as
+    /// running is probed.
+    ///
+    /// The workbench is asked first: its handle says whether qdx's own daemon still runs, which
+    /// the probe cannot tell from another process that took the address over.
+    fn probe_mcp_daemon(&mut self, cx: &mut Context<Self>) {
+        if self.controller.read(cx).mcp_running_addr.is_none() {
+            return;
+        }
+        if self
+            .mcp_probe_at
+            .is_some_and(|at| at.elapsed() < MCP_DAEMON_PROBE_INTERVAL)
+        {
+            return;
+        }
+        self.mcp_probe_at = Some(Instant::now());
+        let daemon_owner = self.controller.read(cx).mcp_daemon_owner.clone();
+        reap_dead_mcp_daemon(&daemon_owner, cx);
+        self.controller.update(cx, |s, cx| {
+            s.reconcile_mcp_daemon(cx);
+        });
     }
 
     fn build_pages(&self, cx: &App) -> Vec<SettingPage> {
@@ -1214,6 +1476,34 @@ impl SettingsDialogView {
                                                         });
                                                     }),
                                             ),
+                                    )
+                                    .when_some(
+                                        // Only while nothing runs: a restarted daemon
+                                        // supersedes the loss.
+                                        snap.mcp_daemon_lost
+                                            .clone()
+                                            .filter(|_| snap.mcp_running_addr.is_none()),
+                                        |col, note| {
+                                            col.child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(LucideIcon::TriangleAlert)
+                                                            .xsmall()
+                                                            .flex_shrink_0()
+                                                            .text_color(cx.theme().warning),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().warning)
+                                                            .child(note),
+                                                    ),
+                                            )
+                                        },
                                     )
                                     .when(snap.activity_drawer_open, |box_col| {
                                         box_col.child(
@@ -1995,6 +2285,131 @@ impl SettingsDialogView {
                             .default_value(false),
                         )
                         .description("OFF binds strictly to 127.0.0.1. Enable to bind 0.0.0.0 with a self-signed TLS cert; the running server restarts immediately."),
+                    )
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            let sans_input = self.remote_tls_sans_input.clone();
+                            move |_, _, cx| {
+                                let snap = c.read(cx).clone_snapshot();
+                                let c_save = c.clone();
+                                let sans_in = sans_input.clone();
+                                let typed = sans_input.read(cx).value().trim().to_string();
+                                // Typed but not saved yet — including text that would be
+                                // refused, which is why nothing is called an error before
+                                // "Save" is clicked.
+                                let unsaved = match parse_tls_sans(&typed) {
+                                    Ok(sans) => sans != snap.settings.remote_api.tls_sans,
+                                    Err(_) => true,
+                                };
+                                let muted_fg = cx.theme().muted_foreground;
+                                let saved = format_tls_sans(&snap.settings.remote_api.tls_sans);
+                                let error = snap.remote_tls_sans_error.clone();
+                                let (status, color) = if let Some(err) = error.as_deref() {
+                                    (err.to_string(), cx.theme().danger)
+                                } else if unsaved {
+                                    (
+                                        "Not saved yet — click Save to apply. A running Remote API server restarts."
+                                            .to_string(),
+                                        muted_fg,
+                                    )
+                                } else {
+                                    (
+                                        snap.remote_tls_sans_note.clone().unwrap_or_else(|| {
+                                            if saved.is_empty() {
+                                                "No TLS SANs are saved.".to_string()
+                                            } else {
+                                                format!("Saved: {saved}")
+                                            }
+                                        }),
+                                        cx.theme().success,
+                                    )
+                                };
+
+                                v_flex()
+                                    .gap_1p5()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Input::new(&sans_input)
+                                                        .id("remote-api-tls-sans")
+                                                        .small(),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("remote-api-tls-sans-save")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label("Save")
+                                                    .on_click(move |_, _, cx| {
+                                                        let raw =
+                                                            sans_in.read(cx).value().to_string();
+                                                        c_save.update(cx, |s, cx| {
+                                                            s.save_remote_tls_sans(&raw, cx);
+                                                        });
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child("Remote API TLS SANs — DNS names or IP addresses, comma-separated, that remote clients connect through (e.g. db.internal, 10.0.0.5). Leave empty for a loopback-only certificate."),
+                                    )
+                                    .child(div().text_xs().text_color(color).child(status))
+                                    .into_any_element()
+                            }
+                        })
+                        .keywords(["tls", "san", "certificate", "dns", "ip", "hostname"]),
+                    )
+                    .item(
+                        SettingItem::render({
+                            let c = ctrl.clone();
+                            move |_, _, cx| {
+                                // The check the workbench makes before binding (see
+                                // `SettingsController::remote_api_start_refusal`), on the page
+                                // before — not only after — a start is refused.
+                                let Some(reason) = c.read(cx).remote_api_start_refusal() else {
+                                    return div().into_any_element();
+                                };
+                                let warning = cx.theme().warning;
+                                v_flex()
+                                    .gap_1p5()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded(cx.theme().radius_lg)
+                                    .border_1()
+                                    .border_color(warning)
+                                    .bg(warning.opacity(0.14))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(LucideIcon::TriangleAlert)
+                                                    .xsmall()
+                                                    .flex_shrink_0()
+                                                    .text_color(warning),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(warning)
+                                                    .child("Remote API server will not start as configured"),
+                                            ),
+                                    )
+                                    .child(div().text_xs().text_color(warning).child(reason))
+                                    .into_any_element()
+                            }
+                        })
+                        .keywords(["warning", "refused", "0.0.0.0", "certificate", "san"]),
                     )
                     .item(
                         SettingItem::render({
@@ -2815,9 +3230,12 @@ impl SettingsController {
             mcp_running_addr: self.mcp_running_addr.clone(),
             mcp_active_clients: self.mcp_active_clients,
             mcp_status_note: self.mcp_status_note.clone(),
+            mcp_daemon_lost: self.mcp_daemon_lost.clone(),
             remote_api_running_addr: self.remote_api_running_addr.clone(),
             remote_api_active_clients: self.remote_api_active_clients,
             remote_api_status_note: self.remote_api_status_note.clone(),
+            remote_tls_sans_note: self.remote_tls_sans_note.clone(),
+            remote_tls_sans_error: self.remote_tls_sans_error.clone(),
             api_keys: self.api_keys.clone(),
             newly_created_api_key: self.newly_created_api_key.clone(),
             new_key_all_connections: self.new_key_all_connections,
@@ -2844,9 +3262,12 @@ struct ControllerSnapshot {
     mcp_running_addr: Option<String>,
     mcp_active_clients: usize,
     mcp_status_note: Option<String>,
+    mcp_daemon_lost: Option<String>,
     remote_api_running_addr: Option<String>,
     remote_api_active_clients: usize,
     remote_api_status_note: Option<String>,
+    remote_tls_sans_note: Option<String>,
+    remote_tls_sans_error: Option<String>,
     api_keys: Vec<ApiKeyRecord>,
     newly_created_api_key: Option<CreatedApiKey>,
     new_key_all_connections: bool,
@@ -2866,6 +3287,7 @@ struct ControllerSnapshot {
 
 impl Render for SettingsDialogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.probe_mcp_daemon(cx);
         let default_ix = self.controller.read(cx).default_page_ix;
         let save_error = self.controller.read(cx).settings_save_error.clone();
         let pages = self.build_pages(cx);
@@ -3139,12 +3561,15 @@ mod tests {
                 SettingsController::stdio_endpoint()
             );
 
-            // Listening: the bound address is the one that gets the token.
-            ctrl.update(cx, |s, _| s.mcp_running_addr = Some("127.0.0.1:28430".into()));
+            // Listening: the bound address is the one that gets the token. A listener on an
+            // ephemeral port stands in for the daemon, so nothing else can answer for it.
+            let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = daemon.local_addr().unwrap();
+            ctrl.update(cx, |s, _| s.mcp_running_addr = Some(addr.to_string()));
             assert_eq!(
                 ctrl.read(cx).endpoint_for_install(),
                 McpClientEndpoint::Http {
-                    url: "http://127.0.0.1:28430/mcp".into(),
+                    url: format!("http://{addr}/mcp"),
                     bearer_token: Some("vault-token".into()),
                 }
             );
@@ -3356,6 +3781,204 @@ mod tests {
                 s.clear_newly_created_api_key(cx);
                 assert!(s.newly_created_api_key.is_none());
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_dead_mcp_daemon_loses_its_running_status_and_withholds_the_token(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let mut settings = AppSettings::default();
+        settings.mcp.enabled = true;
+        settings.mcp.auto_generate_token = true;
+        let (ctrl, _log) = controller(cx, settings, store, None, dir.path());
+        cx.update(|cx| {
+            ctrl.update(cx, |s, _| {
+                s.profile_store
+                    .secret_store()
+                    .set_secret(
+                        qdx_mcp::MCP_TOKEN_KEYCHAIN_KEY,
+                        &SecretString::new("vault-token"),
+                    )
+                    .unwrap();
+            });
+        });
+
+        // The daemon the workbench reported running — a listener stands in for it.
+        let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = daemon.local_addr().unwrap().to_string();
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.mcp_running_addr = Some(addr.clone());
+                s.mcp_active_clients = 2;
+                assert!(
+                    !s.reconcile_mcp_daemon(cx),
+                    "a daemon that still answers keeps its running status"
+                );
+                assert!(s.mcp_running_addr.is_some());
+                assert_eq!(s.mcp_active_clients, 2);
+                assert!(s.mcp_daemon_lost.is_none());
+            });
+        });
+
+        // It exits without the workbench hearing of it. The address stays on record…
+        drop(daemon);
+        cx.update(|cx| assert!(ctrl.read(cx).mcp_running_addr.is_some()));
+        // …but is no longer served, so the token is withheld from any config written for it…
+        cx.update(|cx| {
+            assert_eq!(
+                ctrl.read(cx).endpoint_for_install(),
+                SettingsController::stdio_endpoint()
+            );
+        });
+        // …and the status stops claiming it runs.
+        let expected = format!(
+            "The MCP server is no longer running: nothing answers at {addr} any more. \
+             Toggle \"Enable MCP Server\" off and on to start it again."
+        );
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| assert!(s.reconcile_mcp_daemon(cx)));
+            {
+                let s = ctrl.read(cx);
+                assert!(s.mcp_running_addr.is_none());
+                assert_eq!(s.mcp_active_clients, 0);
+                assert_eq!(s.mcp_daemon_lost.as_deref(), Some(expected.as_str()));
+            }
+            // Nothing on record any more: nothing to reconcile.
+            ctrl.update(cx, |s, cx| assert!(!s.reconcile_mcp_daemon(cx)));
+        });
+
+        // An address that cannot be probed is left as the workbench reported it.
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.mcp_running_addr = Some("qdx-mcp".into());
+                assert!(!s.reconcile_mcp_daemon(cx));
+                assert!(s.mcp_running_addr.is_some());
+            });
+        });
+    }
+
+    #[test]
+    fn liveness_probe_reaches_an_unspecified_bind_over_loopback_and_spares_junk() {
+        let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = daemon.local_addr().unwrap().port();
+        assert!(is_listening(&format!("127.0.0.1:{port}")));
+        // 0.0.0.0 is how a daemon with remote access on is recorded; it is reached locally.
+        assert!(is_listening(&format!("0.0.0.0:{port}")));
+        drop(daemon);
+        assert!(!is_listening(&format!("127.0.0.1:{port}")));
+        // Not an address: not probed, so the workbench's report stands.
+        assert!(is_listening("not an address"));
+    }
+
+    #[gpui_kit::test]
+    async fn tls_sans_are_saved_only_when_every_entry_can_be_signed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let (ctrl, log) = controller(cx, AppSettings::default(), store.clone(), None, dir.path());
+
+        cx.update(|cx| {
+            // Loopback-bound and without a certificate to offer: never refused.
+            assert!(ctrl.read(cx).remote_api_start_refusal().is_none());
+            ctrl.update(cx, |s, cx| {
+                assert!(s.save_remote_tls_sans(" db.internal, 10.0.0.5, DB.internal ", cx));
+                assert_eq!(s.settings.remote_api.tls_sans, ["db.internal", "10.0.0.5"]);
+                assert!(s.remote_tls_sans_error.is_none());
+                assert!(s.remote_tls_sans_note.is_some());
+
+                // Saving what is already stored writes nothing.
+                assert!(s.save_remote_tls_sans("db.internal, 10.0.0.5", cx));
+
+                // A pasted host:port would be signed as a name no client can reach: the
+                // whole list is refused and the stored one — the one the certificate was
+                // issued for — stays.
+                assert!(!s.save_remote_tls_sans("db.internal, db.internal:28431", cx));
+                assert_eq!(s.settings.remote_api.tls_sans, ["db.internal", "10.0.0.5"]);
+                assert!(
+                    s.remote_tls_sans_error
+                        .as_deref()
+                        .is_some_and(|err| err.contains("db.internal:28431")),
+                    "{:?}",
+                    s.remote_tls_sans_error
+                );
+                assert!(s.remote_tls_sans_note.is_none());
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(log.read(cx).changes, 1));
+        assert_eq!(
+            store.load().unwrap().remote_api.tls_sans,
+            ["db.internal", "10.0.0.5"]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_tls_sans_save_is_reported_by_the_entry(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        // A *file* where the settings directory should be makes every settings.toml write fail.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let failing_store = Arc::new(SettingsStore::with_dir(&blocker));
+        let (ctrl, log) = controller(cx, AppSettings::default(), failing_store, None, dir.path());
+
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                assert!(!s.save_remote_tls_sans("db.internal", cx));
+                assert!(s.settings.remote_api.tls_sans.is_empty());
+                assert!(s.remote_tls_sans_note.is_none());
+                assert_eq!(s.remote_tls_sans_error, s.settings_save_error);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(log.read(cx).changes, 0));
+    }
+
+    #[gpui_kit::test]
+    async fn saving_tls_sans_restarts_only_a_running_remote_api_server(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let mut settings = AppSettings::default();
+        settings.remote_api.enabled = true;
+        settings.remote_api.allow_remote_tls = true;
+        let (ctrl, log) = controller(cx, settings, store, None, dir.path());
+
+        // Enabled and binding 0.0.0.0, but without a name the certificate could offer a
+        // remote client: the server is refused, and the controller says so before any start.
+        cx.update(|cx| assert!(ctrl.read(cx).remote_api_start_refusal().is_some()));
+
+        // Saving a name starts the server that was refused for lacking one.
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| assert!(s.save_remote_tls_sans("db.internal", cx)));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(ctrl.read(cx).remote_api_start_refusal().is_none());
+            assert_eq!(log.read(cx).remote_toggles, vec![true]);
+        });
+
+        // Running: a change restarts it so the certificate names the new entry…
+        cx.update(|cx| {
+            ctrl.update(cx, |s, _| s.remote_api_running_addr = Some("0.0.0.0:28431".into()));
+        });
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                assert!(s.save_remote_tls_sans("db.internal, 10.0.0.5", cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(log.read(cx).remote_toggles, vec![true, false, true]));
+
+        // Stopped and not refused: the entry is saved, nothing is started.
+        cx.update(|cx| ctrl.update(cx, |s, _| s.remote_api_running_addr = None));
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| assert!(s.save_remote_tls_sans("10.0.0.5", cx)));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(log.read(cx).remote_toggles.len(), 3);
+            assert_eq!(ctrl.read(cx).settings.remote_api.tls_sans, ["10.0.0.5"]);
         });
     }
 }

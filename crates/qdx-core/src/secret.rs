@@ -460,8 +460,67 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+/// Exact query-parameter names, all lowercase, that carry secrets for the PostgreSQL (`libpq`)
+/// and MongoDB drivers. They are matched case-insensitively after the URI parser has
+/// percent-decoded the key.
+///
+/// `authMechanismProperties` embeds credentials such as an AWS session token, and
+/// `tlsCertificateKeyFile`, `sslkey`, `passfile` and `pgpassfile` point at private key material
+/// or password files, so their values are redacted as well.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    // PostgreSQL (libpq).
+    "password",
+    "pass",
+    "passwd",
+    "pwd",
+    "passfile",
+    "pgpassfile",
+    "sslpassword",
+    "sslkey",
+    // MongoDB.
+    "tlscertificatekeyfilepassword",
+    "tlscertificatekeyfile",
+    "authmechanismproperties",
+    // Generic bearer credentials.
+    "token",
+    "authtoken",
+    "access_token",
+    "id_token",
+    "refresh_token",
+    "aws_session_token",
+    "secret",
+    "client_secret",
+    "apikey",
+    "api_key",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearer",
+    "key",
+];
+
+/// Lowercased substrings that mark a query parameter as secret-bearing regardless of any prefix
+/// or suffix, e.g. `db_password`, `x-apikey`, `sessionToken` or `client-secret`. Matching on
+/// substrings deliberately over-redacts (e.g. `bypass`) so that no driver-specific variant of a
+/// secret parameter can slip through unredacted.
+const SENSITIVE_QUERY_KEY_FRAGMENTS: &[&str] = &["pass", "secret", "token", "apikey"];
+
+/// Returns `true` when the percent-decoded query-parameter `name` is secret-bearing.
+#[must_use]
+fn is_sensitive_query_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_QUERY_KEYS.contains(&lower.as_str())
+        || SENSITIVE_QUERY_KEY_FRAGMENTS
+            .iter()
+            .any(|fragment| lower.contains(*fragment))
+}
+
 /// Strips passwords and sensitive query parameters from a database URI so it is
 /// safe to display in UI, CLI output, logs, or error messages.
+///
+/// The password of the `user:password@` block and the value of every secret-bearing query
+/// parameter (see `SENSITIVE_QUERY_KEYS` and `SENSITIVE_QUERY_KEY_FRAGMENTS`, matched
+/// case-insensitively) are replaced with `***`; every other parameter is preserved.
 #[must_use]
 pub fn sanitize_uri(raw: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw) else {
@@ -472,22 +531,10 @@ pub fn sanitize_uri(raw: &str) -> String {
         let _ = parsed.set_password(Some("***"));
     }
 
-    let sensitive_keys = [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "authtoken",
-        "sslpassword",
-        "apikey",
-        "api_key",
-        "key",
-    ];
     let filtered_pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
-            if sensitive_keys.iter().any(|s| lower == *s) {
+            if is_sensitive_query_key(&k) {
                 (k.into_owned(), "***".to_string())
             } else {
                 (k.into_owned(), v.into_owned())
@@ -792,6 +839,129 @@ mod tests {
         assert!(!sanitized.contains("s3cr3t"));
         assert!(!sanitized.contains("foo"));
         assert!(sanitized.contains("alice:***@db.internal:5432/app"));
+    }
+
+    /// Secret-bearing PostgreSQL and MongoDB driver query keys that must always be redacted.
+    const REQUIRED_SENSITIVE_QUERY_KEYS: &[&str] = &[
+        "password",
+        "pass",
+        "pwd",
+        "passfile",
+        "pgpassfile",
+        "sslpassword",
+        "sslkey",
+        "tlscertificatekeyfilepassword",
+        "tlscertificatekeyfile",
+        "authmechanismproperties",
+        "token",
+        "access_token",
+        "id_token",
+        "refresh_token",
+        "aws_session_token",
+        "secret",
+        "client_secret",
+        "apikey",
+        "api_key",
+        "credential",
+        "credentials",
+        "authorization",
+        "bearer",
+    ];
+
+    #[test]
+    fn sanitize_uri_redacts_every_required_secret_bearing_query_key() {
+        for key in REQUIRED_SENSITIVE_QUERY_KEYS {
+            let upper = key.to_ascii_uppercase();
+            for variant in [*key, upper.as_str()] {
+                let uri = format!(
+                    "postgresql://db.internal:5432/app?keep=1&{variant}=leaked&also_keep=2"
+                );
+                let sanitized = sanitize_uri(&uri);
+                assert!(!sanitized.contains("leaked"), "{variant}: {sanitized}");
+                assert!(
+                    sanitized.contains(format!("{variant}=***").as_str()),
+                    "{variant}: {sanitized}"
+                );
+                assert!(sanitized.contains("keep=1"), "{sanitized}");
+                assert!(sanitized.contains("also_keep=2"), "{sanitized}");
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_postgres_sslpassword_sslkey_and_passfile() {
+        let uri = "postgres://alice:leaked-pw@db.internal:5432/app?sslmode=verify-full&sslrootcert=root.crt&sslcert=client.crt&sslkey=leaked-key&sslpassword=leaked-ssl-pw&passfile=leaked-pgpass&pgpassfile=leaked-pgpassfile";
+        let sanitized = sanitize_uri(uri);
+        assert!(!sanitized.contains("leaked"), "{sanitized}");
+        assert!(sanitized.contains("alice:***@db.internal:5432/app"), "{sanitized}");
+        // Non-secret TLS settings survive untouched.
+        assert!(sanitized.contains("sslmode=verify-full"), "{sanitized}");
+        assert!(sanitized.contains("sslrootcert=root.crt"), "{sanitized}");
+        assert!(sanitized.contains("sslcert=client.crt"), "{sanitized}");
+        assert!(sanitized.contains("sslkey=***"), "{sanitized}");
+        assert!(sanitized.contains("sslpassword=***"), "{sanitized}");
+        assert!(sanitized.contains("passfile=***"), "{sanitized}");
+        assert!(sanitized.contains("pgpassfile=***"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_mongodb_tls_and_auth_mechanism_secrets() {
+        let uri = "mongodb+srv://alice:leaked-pw@cluster0.abc123.mongodb.net/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true";
+        let sanitized = sanitize_uri(uri);
+        assert!(!sanitized.contains("leaked"), "{sanitized}");
+        assert!(
+            sanitized.contains("alice:***@cluster0.abc123.mongodb.net/app"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("authSource=admin"), "{sanitized}");
+        assert!(sanitized.contains("authMechanism=MONGODB-AWS"), "{sanitized}");
+        // `authMechanismProperties` embeds the AWS session token, so its whole value goes.
+        assert!(sanitized.contains("authMechanismProperties=***"), "{sanitized}");
+        assert!(sanitized.contains("tls=true"), "{sanitized}");
+        assert!(sanitized.contains("tlsCAFile=ca.pem"), "{sanitized}");
+        assert!(sanitized.contains("tlsCertificateKeyFile=***"), "{sanitized}");
+        assert!(
+            sanitized.contains("tlsCertificateKeyFilePassword=***"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("retryWrites=true"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_keys_containing_secret_like_fragments() {
+        let uri = "postgresql://db.internal/app?db_password=leaked1&x-apikey=leaked2&sessionToken=leaked3&client-secret=leaked4&bypass=leaked5&reconnect_timeout=10";
+        let sanitized = sanitize_uri(uri);
+        assert!(!sanitized.contains("leaked"), "{sanitized}");
+        assert!(sanitized.contains("db_password=***"), "{sanitized}");
+        assert!(sanitized.contains("x-apikey=***"), "{sanitized}");
+        assert!(sanitized.contains("sessionToken=***"), "{sanitized}");
+        assert!(sanitized.contains("client-secret=***"), "{sanitized}");
+        // Substring matching over-redacts on purpose: fail-safe beats leaking a variant.
+        assert!(sanitized.contains("bypass=***"), "{sanitized}");
+        assert!(sanitized.contains("reconnect_timeout=10"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_percent_encoded_query_keys() {
+        let sanitized = sanitize_uri(
+            "postgresql://db.internal/app?%70assfile=leaked&ssl%50assword=leaked&%73slmode=require",
+        );
+        assert!(!sanitized.contains("leaked"), "{sanitized}");
+        assert!(sanitized.contains("passfile=***"), "{sanitized}");
+        assert!(sanitized.contains("sslPassword=***"), "{sanitized}");
+        assert!(sanitized.contains("sslmode=require"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_uri_keeps_non_secret_query_params() {
+        let uri = "postgresql://db.internal:5432/app?sslmode=require&connect_timeout=10&application_name=qdx&target_session_attrs=read-write&options=-c%20search_path%3Dqdx";
+        let sanitized = sanitize_uri(uri);
+        assert!(!sanitized.contains("***"), "{sanitized}");
+        assert!(sanitized.contains("sslmode=require"), "{sanitized}");
+        assert!(sanitized.contains("connect_timeout=10"), "{sanitized}");
+        assert!(sanitized.contains("application_name=qdx"), "{sanitized}");
+        assert!(sanitized.contains("target_session_attrs=read-write"), "{sanitized}");
+        assert!(sanitized.contains("options=-c+search_path%3Dqdx"), "{sanitized}");
     }
 
     #[test]

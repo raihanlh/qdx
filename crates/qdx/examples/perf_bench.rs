@@ -540,6 +540,7 @@ fn main() {
                     default_timeout_ms: None,
                     auto_generate_token: false,
                     allow_port_fallback: false,
+                    tls_sans: Vec::new(),
                     transport: McpTransport::Stdio,
                 },
             );

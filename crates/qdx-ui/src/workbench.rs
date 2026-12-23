@@ -45,7 +45,7 @@ use crate::export_sheet::{ExportSheetEvent, ExportSheetView};
 use crate::inspector::{InspectorEvent, InspectorView};
 use crate::model::{
     AsyncState, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab, build_mcp_config_snippet,
-    quote_pg_ident,
+    quote_pg_ident, remote_tls_start_refusal, usable_tls_sans,
 };
 use crate::query_pane::{QueryPaneEvent, QueryPaneView, TabsSnapshot};
 use crate::runtime::{TokioBridge, WorkspaceLayoutPrefs};
@@ -74,6 +74,28 @@ fn bump_start_gen(start_gen: &mut u64) {
 /// listener must be shut down instead of kept.
 fn start_is_current(start_gen: u64, current_gen: u64, toggle_on: bool) -> bool {
     start_gen == current_gen && toggle_on
+}
+
+/// What an installed daemon handle says about the server behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLiveness {
+    /// No handle is installed: the daemon was never started, or was stopped.
+    NotInstalled,
+    /// A handle is installed and the daemon it belongs to is still running.
+    Running,
+    /// The handle outlived its daemon, which exited on its own and now serves nothing.
+    Exited,
+}
+
+/// Classifies an installed daemon handle by `is_alive()`. A handle being installed is not
+/// proof of a running server: the daemon can exit on its own and leave the handle behind.
+#[must_use]
+fn daemon_liveness(installed: bool, alive: bool) -> DaemonLiveness {
+    match (installed, alive) {
+        (false, _) => DaemonLiveness::NotInstalled,
+        (true, true) => DaemonLiveness::Running,
+        (true, false) => DaemonLiveness::Exited,
+    }
 }
 
 /// Initial text for "Open in query". PostgreSQL identifiers are quoted (embedded `"` doubled)
@@ -134,6 +156,9 @@ pub struct WorkbenchView {
     draft_store: Arc<DraftStore>,
     saved_query_store: Arc<SavedQueryStore>,
     history_store: Arc<HistoryStore>,
+    /// Installed when a start completes, taken when the daemon is stopped. It outlives a
+    /// daemon that exits on its own, so `is_some()` is not "a server is running":
+    /// [`WorkbenchView::mcp_daemon_is_alive`] says whether one is.
     mcp_daemon: Option<McpDaemonHandle>,
     /// Bumped on every MCP daemon start/stop so a start that completes after the toggle moved
     /// on is recognised as stale and shut down rather than installed.
@@ -1944,12 +1969,48 @@ impl WorkbenchView {
         });
     }
 
+    /// `true` only while an installed MCP daemon is still running (see [`daemon_liveness`]).
+    /// The settings dialog goes through [`Self::reap_dead_mcp_daemon`] before it shows the
+    /// server as running or hands out its HTTP endpoint; this is the plain reading.
+    pub(crate) fn mcp_daemon_is_alive(&self) -> bool {
+        self.mcp_liveness() == DaemonLiveness::Running
+    }
+
+    fn mcp_liveness(&self) -> DaemonLiveness {
+        daemon_liveness(
+            self.mcp_daemon.is_some(),
+            self.mcp_daemon
+                .as_ref()
+                .is_some_and(McpDaemonHandle::is_alive),
+        )
+    }
+
+    /// Drops an MCP daemon that exited on its own and tells the settings dialog, so its dead
+    /// address is neither shown as running nor written into a client config, and a later
+    /// "start" is not mistaken for "already running". Returns whether a dead handle was
+    /// dropped.
+    ///
+    /// The settings dialog calls this while it is open, through
+    /// [`SettingsController::mcp_daemon_owner`]. That is only sound outside an update of this
+    /// view, since the view is updated here.
+    pub(crate) fn reap_dead_mcp_daemon(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.mcp_liveness() != DaemonLiveness::Exited {
+            return false;
+        }
+        // Nothing is running behind the handle, so there is nothing to shut down: let it go.
+        self.mcp_daemon = None;
+        self.settings_controller.update(cx, |ctrl, cx| ctrl.mcp_daemon_exited(cx));
+        true
+    }
+
     pub fn open_settings_dialog(
         &mut self,
         default_page_ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A daemon that exited since the dialog was last opened must not be reported as running.
+        self.reap_dead_mcp_daemon(cx);
         let running_addr = self.mcp_daemon.as_ref().map(|d| d.bound_addr().to_string());
         let active_clients = self
             .mcp_daemon
@@ -1965,7 +2026,11 @@ impl WorkbenchView {
             .map_or(0, RemoteApiDaemonHandle::active_clients);
         let remote_sync_results = self.manager.cached_sync_results();
         let profiles = self.profiles.clone();
+        // Let the dialog re-check the daemon while it is open: it can exit at any time, and
+        // the address below only says where it was serving when this was called.
+        let daemon_owner = cx.entity().downgrade();
         self.settings_controller.update(cx, |ctrl, cx| {
+            ctrl.mcp_daemon_owner = Some(daemon_owner);
             ctrl.profiles = profiles;
             ctrl.default_page_ix = default_page_ix;
             ctrl.mcp_running_addr = running_addr;
@@ -2009,6 +2074,9 @@ impl WorkbenchView {
             return;
         }
 
+        // A handle left behind by a daemon that exited is not a running server. Drop it here,
+        // or this toggle would take the server for running and never start it again.
+        self.reap_dead_mcp_daemon(cx);
         if self.mcp_daemon.is_some() {
             return;
         }
@@ -2037,6 +2105,21 @@ impl WorkbenchView {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
         let bind = SocketAddr::new(ip, self.settings.mcp.preferred_port);
+        // Both self-signed TLS servers (this one and the Remote API) name this computer with
+        // the same SAN list, configured once on the Remote Access page. Without a name the
+        // certificate is valid for loopback only, so a server other machines can reach is
+        // refused instead of started (see `remote_tls_start_refusal`).
+        if let Some(reason) = remote_tls_start_refusal(
+            ip,
+            self.settings.mcp.allow_remote_tls,
+            &self.settings.remote_api.tls_sans,
+        ) {
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.mcp_status_note = Some(format!("MCP Server not started: {reason}"));
+                cx.notify();
+            });
+            return;
+        }
         let cfg = McpServerConfig {
             connections: Vec::new(),
             default_max_rows: Some(self.settings.mcp.default_max_rows),
@@ -2045,6 +2128,7 @@ impl WorkbenchView {
             // Never silently move to another port: the configured (TLS) port is what clients
             // and firewall rules are pointed at.
             allow_port_fallback: false,
+            tls_sans: usable_tls_sans(&self.settings.remote_api.tls_sans),
             transport: McpTransport::StreamableHttp {
                 bind,
                 tls: self.settings.mcp.allow_remote_tls,
@@ -2119,9 +2203,25 @@ impl WorkbenchView {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
         let bind = SocketAddr::new(ip, self.settings.remote_api.preferred_port);
+        // The names are signed into the self-signed certificate when the server starts, so
+        // they are checked before anything is bound: a server other machines can reach with
+        // a loopback-only certificate is refused instead of started
+        // (see `remote_tls_start_refusal`).
+        if let Some(reason) = remote_tls_start_refusal(
+            ip,
+            self.settings.remote_api.allow_remote_tls,
+            &self.settings.remote_api.tls_sans,
+        ) {
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.remote_api_status_note =
+                    Some(format!("Remote API server not started: {reason}"));
+                cx.notify();
+            });
+            return;
+        }
         let tls = if self.settings.remote_api.allow_remote_tls {
             RemoteTlsConfig::AutoSelfSigned {
-                extra_sans: self.settings.remote_api.tls_sans.clone(),
+                extra_sans: usable_tls_sans(&self.settings.remote_api.tls_sans),
             }
         } else {
             RemoteTlsConfig::Disabled
@@ -2420,7 +2520,8 @@ impl Render for WorkbenchView {
                                 .gap_1()
                                 .items_center()
                                 .child({
-                                    let mcp_on = self.mcp_daemon.is_some();
+                                    // A handle can outlive its daemon: only a live one is "on".
+                                    let mcp_on = self.mcp_daemon_is_alive();
                                     Button::new("titlebar-open-mcp")
                                         .ghost()
                                         .xsmall()
@@ -2793,6 +2894,20 @@ mod tests {
         bump_start_gen(&mut wrapped);
         assert_eq!(wrapped, 0);
         assert!(!start_is_current(u64::MAX, wrapped, true));
+    }
+
+    #[test]
+    fn only_an_installed_daemon_that_is_still_alive_counts_as_running() {
+        use DaemonLiveness::{Exited, NotInstalled, Running};
+
+        // No handle, whatever `is_alive` would say: nothing was started, or it was stopped.
+        assert_eq!(daemon_liveness(false, false), NotInstalled);
+        assert_eq!(daemon_liveness(false, true), NotInstalled);
+        assert_eq!(daemon_liveness(true, true), Running);
+
+        // The handle stays installed after the daemon exits on its own: that is "exited",
+        // which must never read as "running" or block a new start.
+        assert_eq!(daemon_liveness(true, false), Exited);
     }
 
     #[test]

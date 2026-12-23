@@ -2051,6 +2051,12 @@ async fn remote_access_settings_page_renders_and_creates_scoped_api_key(cx: &mut
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("remote-api-export-yaml").is_some());
+        window.scroll(
+            "remote-api-export-yaml",
+            ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+            cx,
+        );
+        window.render_frame(cx);
         assert!(window.try_find("remote-api-key-create").is_some());
         window.click("remote-api-key-create", cx);
         window.render_frame(cx);
