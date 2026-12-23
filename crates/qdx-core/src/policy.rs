@@ -40,10 +40,10 @@ pub const MAX_SQL_PAREN_DEPTH: usize = 64;
 /// Hard ceiling on operator tokens outside string literals and comments: every symbol operator
 /// (`+ - * / % ^ = < > | & # ~ ? @ !` and the two-character `|| <> != <= >= ::`) and every
 /// operator keyword (`AND OR NOT LIKE ILIKE IN IS BETWEEN SIMILAR ISNULL NOTNULL OVERLAPS
-/// COLLATE AT TIME ZONE UNION INTERSECT EXCEPT CASE CAST`). A flat chain (`1+1+1+...`,
-/// `'a' COLLATE "C" COLLATE "C"...`, `SELECT 1 UNION SELECT 1 ...`) opens no bracket, yet the
-/// parser builds a left-leaning tree one level per operator, so the chain is bounded before
-/// parsing.
+/// COLLATE AT TIME ZONE UNION INTERSECT EXCEPT CASE CAST RLIKE REGEXP XOR DIV MOD`). A flat
+/// chain (`1+1+1+...`, `'a' COLLATE "C" COLLATE "C"...`, `SELECT 1 UNION SELECT 1 ...`,
+/// `'a' RLIKE 'b' RLIKE 'b' ...`) opens no bracket, yet the parser builds a left-leaning tree
+/// one level per operator, so the chain is bounded before parsing.
 pub const MAX_SQL_OPERATOR_TOKENS: usize = 128;
 
 /// Hard ceiling on nesting depth accepted by the readonly SQL walker. Every descent into a
@@ -437,9 +437,13 @@ fn classify_sql(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel,
     }
 
     let dialect = PostgreSqlDialect {};
-    let parsed = check_sql_input_limits(trimmed).and_then(|()| {
-        Parser::parse_sql(&dialect, trimmed).map_err(|err| QdxError::Query(err.to_string()))
-    });
+    // A literal the two backslash readings lex differently cannot be trusted whichever way the
+    // parser reads it, so it is never classified from the parse: the fallback below fails closed.
+    let parsed = check_sql_input_limits(trimmed)
+        .and_then(|()| ensure_no_backslash_quote_differential(trimmed))
+        .and_then(|()| {
+            Parser::parse_sql(&dialect, trimmed).map_err(|err| QdxError::Query(err.to_string()))
+        });
     match parsed {
         Ok(stmts) if !stmts.is_empty() => {
             let mut max_risk = QueryRiskLevel::SafeRead;
@@ -923,8 +927,14 @@ fn starts_with_full_query_keyword(s: &str) -> bool {
         || starts_with_keyword(s, "VALUES")
 }
 
-fn parse_single_readonly_query(sql: &str) -> Result<Query> {
+/// Parses `sql` (text assembled by [`build_sql_browse_query`]) and enforces the readonly
+/// rules on it. Returns the validated query together with its `Display` rendering, re-verified
+/// by [`ensure_rendered_statement_matches`]: the rendering, never the assembled text, is what
+/// the caller may execute, because the policy checks ran on the parse and only the rendering is
+/// guaranteed to mean the same thing to PostgreSQL.
+fn parse_single_readonly_query(sql: &str) -> Result<(Query, String)> {
     check_sql_input_limits(sql)?;
+    ensure_no_backslash_quote_differential(sql)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, sql)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -934,8 +944,10 @@ fn parse_single_readonly_query(sql: &str) -> Result<Query> {
         ));
     }
     ensure_sql_statement_readonly(&stmts[0])?;
+    let rendered = stmts[0].to_string();
+    ensure_rendered_statement_matches(&stmts[0], &rendered, true)?;
     match stmts.into_iter().next() {
-        Some(Statement::Query(query)) => Ok(*query),
+        Some(Statement::Query(query)) => Ok((*query, rendered)),
         Some(other) => Err(QdxError::ReadOnlyViolation(format!(
             "statement '{}' is not permitted in browse mode",
             statement_label(&other)
@@ -962,8 +974,11 @@ pub fn normalize_sql_where_clause(filter: &str) -> &str {
 /// Rejects oversized, deeply nested, or comment-bearing `filter` / `order_by` text. Comments
 /// are refused because the browse builder appends `LIMIT` / `OFFSET` as raw text: a trailing
 /// `--` or `/*` would otherwise comment the appended clause out and run the query unbounded.
+/// A literal the two backslash readings lex differently is refused here too, on the raw caller
+/// text, before any clause is normalised or spliced into a statement.
 fn ensure_clause_safe(label: &str, clause: &str) -> Result<()> {
     check_sql_input_limits(clause)?;
+    ensure_no_backslash_quote_differential(clause)?;
     if let Some(token) = find_sql_comment(clause) {
         return Err(QdxError::ReadOnlyViolation(format!(
             "SQL comments are not permitted in the {label} clause (found '{token}')"
@@ -981,7 +996,9 @@ pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
         return Ok(());
     }
     let synthetic = format!("SELECT 1 FROM _qdx_filter_probe WHERE {trimmed}");
+    // Checked on the exact text handed to the parser, not only on the caller's clause.
     check_sql_input_limits(&synthetic)?;
+    ensure_no_backslash_quote_differential(&synthetic)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, &synthetic)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -998,6 +1015,12 @@ pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
 /// Accepts bare predicates (`status = 'active'`), leading `WHERE`/`AND`/`OR`,
 /// standalone clauses (`ORDER BY id DESC`, `LIMIT 10`, `OFFSET 5`, `GROUP BY ...`),
 /// combined clauses, trailing semicolons, and full read-only `SELECT`/`WITH`/`TABLE`/`VALUES` queries.
+///
+/// The returned `sql` is always the rendering of the statement that passed validation, never
+/// the assembled text: caller text is parsed, and the `Display` form of the validated AST
+/// (re-verified by [`ensure_rendered_statement_matches`]) is what is returned. Clauses appended
+/// after a first validation are themselves re-validated the same way, so the caller executes
+/// exactly the string whose AST was checked.
 pub fn build_sql_browse_query(
     target_sql: &str,
     filter: Option<&str>,
@@ -1033,47 +1056,43 @@ pub fn build_sql_browse_query(
             sql.push_str(ord);
         }
         sql.push_str(&format!(" LIMIT {fetch_limit} OFFSET {offset}"));
-        let _ = parse_single_readonly_query(&sql)?;
+        let (_, rendered) = parse_single_readonly_query(&sql)?;
         return Ok(BuiltSqlBrowseQuery {
-            sql,
+            sql: rendered,
             has_user_limit: false,
         });
     }
 
-    let (base_sql, parsed_query) = if starts_with_full_query_keyword(cleaned) {
-        let q = parse_single_readonly_query(cleaned)?;
-        (cleaned.to_string(), q)
+    // `sql` starts as the verified rendering of the statement parsed so far.
+    let (parsed_query, mut sql) = if starts_with_full_query_keyword(cleaned) {
+        parse_single_readonly_query(cleaned)?
     } else if starts_with_clause_keyword(cleaned) {
         let clause_candidate = format!("SELECT * FROM {target_sql} {cleaned}");
         match parse_single_readonly_query(&clause_candidate) {
-            Ok(q) => (clause_candidate, q),
+            Ok(parsed) => parsed,
             Err(QdxError::ReadOnlyViolation(msg)) => {
                 return Err(QdxError::ReadOnlyViolation(msg));
             }
             Err(_) => {
                 let pred = normalize_sql_where_clause(cleaned);
                 if pred.is_empty() {
-                    let sql = format!("SELECT * FROM {target_sql}");
-                    let q = parse_single_readonly_query(&sql)?;
-                    (sql, q)
+                    let candidate = format!("SELECT * FROM {target_sql}");
+                    parse_single_readonly_query(&candidate)?
                 } else {
-                    let pred_candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
-                    let q = parse_single_readonly_query(&pred_candidate)?;
-                    (pred_candidate, q)
+                    let candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
+                    parse_single_readonly_query(&candidate)?
                 }
             }
         }
     } else {
         let pred = normalize_sql_where_clause(cleaned);
-        let pred_candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
-        let q = parse_single_readonly_query(&pred_candidate)?;
-        (pred_candidate, q)
+        let candidate = format!("SELECT * FROM {target_sql} WHERE {pred}");
+        parse_single_readonly_query(&candidate)?
     };
 
     let has_order_by = parsed_query.order_by.is_some();
     let has_user_limit = parsed_query.limit_clause.is_some() || parsed_query.fetch.is_some();
 
-    let mut sql = base_sql;
     let mut appended = false;
     if !has_order_by
         && let Some(ord) = cleaned_order
@@ -1086,8 +1105,10 @@ pub fn build_sql_browse_query(
         sql.push_str(&format!(" LIMIT {fetch_limit} OFFSET {offset}"));
         appended = true;
     }
+    // Appended clauses are raw caller text, so the assembled statement is validated again and
+    // its rendering replaces it. Without an append, `sql` is already a verified rendering.
     if appended {
-        let _ = parse_single_readonly_query(&sql)?;
+        sql = parse_single_readonly_query(&sql)?.1;
     }
 
     Ok(BuiltSqlBrowseQuery {
@@ -1351,7 +1372,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Skipped as non-code: single- and double-quoted text (`''` / `""` escape a quote),
 /// dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), line comments (`-- ... EOL`), and
 /// block comments (`/* ... */`). `backslash_escapes` makes a backslash escape the closing
-/// quote as well; see [`sql_paren_depth`] for why both settings are scanned.
+/// quote as well; see [`sql_paren_depth`] for why both settings are scanned and
+/// [`ensure_no_backslash_quote_differential`] for what happens when they disagree.
 fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCodeItem)) {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -1421,6 +1443,46 @@ fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCo
     }
 }
 
+/// Code bytes [`scan_sql_code`] reports for `sql` under one backslash reading: everything
+/// outside string literals and comments, whitespace included.
+fn sql_code_bytes(sql: &str, backslash_escapes: bool) -> Vec<u8> {
+    let mut code = Vec::with_capacity(sql.len());
+    scan_sql_code(sql, backslash_escapes, |item| {
+        if let SqlCodeItem::Byte(byte) = item {
+            code.push(byte);
+        }
+    });
+    code
+}
+
+/// Fails closed on a quoted literal that the two backslash readings lex differently.
+///
+/// In a plain `'...'` literal PostgreSQL treats a backslash as an ordinary character while
+/// `standard_conforming_strings = on` (the default since 9.1), so `'a\'` is the two-character
+/// string `a\` and whatever follows is code. A lexer that honours backslash escapes reads that
+/// quote as escaped and the same text as one long literal. The policy checks run on one reading
+/// while PostgreSQL executes the other, so `'a\' OR pg_sleep(1) --'` could keep a call away from
+/// the readonly allow-list and, wherever raw text reaches the server, run it. Rather than guess
+/// which reading the parser applies, both are scanned: whenever they disagree on which bytes
+/// are code, the text is refused under every policy, on input and on rendered SQL alike.
+///
+/// Equal code bytes mean neither reading hides code from the other, so what remains are string
+/// *values*, comment markers in spans that hold no code, and a literal the escape reading leaves
+/// unterminated; those are left to the parser. The scanner does not model the explicit escape
+/// string prefix, so `E'a\'b'`, unambiguous to PostgreSQL, is refused here too: doubling the
+/// quote (`E'a''b'`) is accepted.
+fn ensure_no_backslash_quote_differential(sql: &str) -> Result<()> {
+    if sql_code_bytes(sql, true) == sql_code_bytes(sql, false) {
+        return Ok(());
+    }
+    Err(QdxError::ReadOnlyViolation(
+        "SQL contains a backslash-quote sequence (\\') inside a quoted literal that the SQL \
+         parser and PostgreSQL (standard_conforming_strings = on) could lex differently; escape \
+         the quote by doubling it ('') instead"
+            .into(),
+    ))
+}
+
 /// Deepest `(`/`[` nesting in `sql`, ignoring brackets inside strings and comments.
 ///
 /// sqlparser applies backslash escapes to quoted text in a dialect-specific way, and guessing
@@ -1448,11 +1510,16 @@ fn sql_paren_depth(sql: &str) -> usize {
 ///
 /// Every keyword that is an operator is listed, not only the boolean ones: the postfix
 /// `COLLATE`, the set operators, and the `CASE` / `CAST` expression forms each nest one AST
-/// level per keyword without opening a bracket. All of them are reserved words in PostgreSQL,
-/// so counting them never misreads a column name.
+/// level per keyword without opening a bracket. Those are reserved words in PostgreSQL, so
+/// counting them never misreads a column name. `RLIKE`, `REGEXP`, `XOR`, `DIV`, and `MOD` are
+/// not PostgreSQL operators at all, but the parser accepts them as binary operators and nests
+/// one level per occurrence, so a flat chain of them must be bounded before parsing just the
+/// same; counting them can only over-count an unquoted column that happens to carry such a
+/// name, which is the safe direction.
 const SQL_KEYWORD_OPERATORS: &[&str] = &[
     "AND", "OR", "NOT", "LIKE", "ILIKE", "IN", "IS", "BETWEEN", "SIMILAR", "ISNULL", "NOTNULL",
-    "OVERLAPS", "COLLATE", "UNION", "INTERSECT", "EXCEPT", "CASE", "CAST",
+    "OVERLAPS", "COLLATE", "UNION", "INTERSECT", "EXCEPT", "CASE", "CAST", "RLIKE", "REGEXP",
+    "XOR", "DIV", "MOD",
 ];
 
 /// Operator tokens in `sql` outside string literals and comments, scanned under both backslash
@@ -1461,13 +1528,7 @@ const SQL_KEYWORD_OPERATORS: &[&str] = &[
 fn count_sql_operator_tokens(sql: &str) -> usize {
     let mut most = 0;
     for backslash_escapes in [true, false] {
-        let mut code = Vec::with_capacity(sql.len());
-        scan_sql_code(sql, backslash_escapes, |item| {
-            if let SqlCodeItem::Byte(byte) = item {
-                code.push(byte);
-            }
-        });
-        most = most.max(count_operator_tokens(&code));
+        most = most.max(count_operator_tokens(&sql_code_bytes(sql, backslash_escapes)));
     }
     most
 }
@@ -1597,11 +1658,14 @@ pub fn check_sql_input_limits(sql: &str) -> Result<()> {
 ///
 /// Returns individual SQL statement strings ready for execution. Each one is the `Display`
 /// rendering of the validated AST, re-verified by parsing it back: the rendered text, not the
-/// input, is what runs, so it must re-parse to exactly the validated statement.
+/// input, is what runs, so it must re-parse to exactly the validated statement. Both the input
+/// and every rendering are additionally refused when the two backslash readings of a string
+/// literal disagree (see [`ensure_no_backslash_quote_differential`]).
 pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Vec<String>> {
     // Checked on the raw input: whitespace is trimmed only afterwards, so padding cannot keep an
     // oversized query under the byte cap.
     check_sql_input_limits(sql)?;
+    ensure_no_backslash_quote_differential(sql)?;
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err(QdxError::Query("SQL query must not be empty".into()));
@@ -1636,6 +1700,7 @@ pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Ve
     let mut rendered = Vec::with_capacity(statements.len());
     for stmt in &statements {
         let text = stmt.to_string();
+        // The re-verification also runs the backslash-quote differential check on `text`.
         ensure_rendered_statement_matches(stmt, &text, policy.readonly)?;
         rendered.push(text);
     }
@@ -1652,12 +1717,14 @@ fn rendered_statement_error(detail: impl std::fmt::Display) -> QdxError {
 /// statement that re-validates under the readonly rules (when `readonly`) and is the very same
 /// AST. The policy checks ran on the parsed tree, so they cover the executed text only if the
 /// rendering cannot change its meaning: a form that re-parses differently, into a batch, or not
-/// at all is refused under every policy.
+/// at all is refused under every policy, and so is a rendering whose string literals the two
+/// backslash readings lex differently.
 fn ensure_rendered_statement_matches(
     stmt: &Statement,
     rendered: &str,
     readonly: bool,
 ) -> Result<()> {
+    ensure_no_backslash_quote_differential(rendered)?;
     let dialect = PostgreSqlDialect {};
     let mut reparsed = Parser::parse_sql(&dialect, rendered)
         .map_err(|err| rendered_statement_error(format!("re-parsing failed: {err}")))?;
@@ -3307,12 +3374,12 @@ fn find_mongo_js_in_map<'a>(
     })
 }
 
-/// Invokes `check` for every stage operator in `stages`, including the sub-pipelines nested
-/// inside `$lookup` / `$unionWith` / `$facet`, so no stage can hide behind an operator the
-/// callers do not model.
+/// Invokes `check` for every stage operator in `stages` together with its body, including the
+/// sub-pipelines nested inside `$lookup` / `$unionWith` / `$facet`, so no stage can hide behind
+/// an operator the callers do not model.
 fn walk_pipeline_stages(
     stages: &[Value],
-    check: &mut impl FnMut(&str) -> Result<()>,
+    check: &mut impl FnMut(&str, &Value) -> Result<()>,
 ) -> Result<()> {
     for stage in stages {
         let Some(map) = stage.as_object() else {
@@ -3321,7 +3388,7 @@ fn walk_pipeline_stages(
             ));
         };
         for (op, body) in map {
-            check(op)?;
+            check(op, body)?;
             if op == "$lookup" || op == "$unionWith" {
                 if let Some(sub) = body.get("pipeline").and_then(Value::as_array) {
                     walk_pipeline_stages(sub, check)?;
@@ -3346,7 +3413,7 @@ fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
         // sub-pipelines, so JS cannot hide behind an operator the walk below ignores.
         ensure_mongo_js_free(stage)?;
     }
-    walk_pipeline_stages(stages, &mut |op| {
+    walk_pipeline_stages(stages, &mut |op, _body| {
         if op == "$out" || op == "$merge" {
             Err(QdxError::ReadOnlyViolation(format!(
                 "aggregation stage '{op}' writes data and is not permitted in readonly mode"
@@ -3357,17 +3424,41 @@ fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
     })
 }
 
-/// Rejects the stages in [`MONGO_FORBIDDEN_STAGES`] whatever the policy: a `$changeStream`
-/// cursor is tailable, so draining it never returns and the pooled connection stays pinned.
+/// True when `body` makes `op` a cross-database write: a `$out` document naming a `"db"`, or a
+/// `$merge` whose `"into"` document does. Only the document forms can carry a database: a bare
+/// collection name (`{"$out": "x"}`, `{"$merge": {"into": "x"}}`) and a document without `"db"`
+/// target the database the aggregate runs against.
+fn targets_another_database(op: &str, body: &Value) -> bool {
+    let document = body.as_object();
+    match op {
+        "$out" => document.is_some_and(|out| out.contains_key("db")),
+        "$merge" => document
+            .and_then(|merge| merge.get("into"))
+            .and_then(Value::as_object)
+            .is_some_and(|into| into.contains_key("db")),
+        _ => false,
+    }
+}
+
+/// Rejects, whatever the policy, the stages no profile may run: the stages in
+/// [`MONGO_FORBIDDEN_STAGES`] (a `$changeStream` cursor is tailable, so draining it never
+/// returns and the pooled connection stays pinned), and a `$out` / `$merge` that writes to
+/// another database. Cross-database writes are refused even where writes are allowed, because
+/// the policy only ever governs the connection's own database.
 fn ensure_pipeline_supported(stages: &[Value]) -> Result<()> {
-    walk_pipeline_stages(stages, &mut |op| {
+    walk_pipeline_stages(stages, &mut |op, body| {
         if MONGO_FORBIDDEN_STAGES.contains(&op) {
-            Err(QdxError::Query(format!(
+            return Err(QdxError::Query(format!(
                 "aggregation stage '{op}' is not supported: it never terminates or exposes server-wide state"
-            )))
-        } else {
-            Ok(())
+            )));
         }
+        if targets_another_database(op, body) {
+            return Err(QdxError::Query(format!(
+                "aggregation stage '{op}' may not write to another database: remove the 'db' \
+                 field from its target"
+            )));
+        }
+        Ok(())
     })
 }
 
@@ -4444,5 +4535,366 @@ mod tests {
             classify_query(DriverKind::Postgres, "INSERT INTO users (", EnvironmentTag::Local).risk,
             QueryRiskLevel::Mutating
         );
+    }
+
+    #[test]
+    fn backslash_quote_differentials_are_refused_on_input_and_rendering() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+        let target = "\"public\".\"users\"";
+
+        // `SELECT 'a\' OR pg_sleep(1) --'`: read with backslash escapes it is one literal, so the
+        // call never reaches the allow-list; PostgreSQL (`standard_conforming_strings = on`) ends
+        // the literal at `\'` and evaluates `pg_sleep(1)`. The escape reading emits no code after
+        // `SELECT `, the standard reading emits the call, and the guard refuses the text.
+        let injected = "SELECT 'a\\' OR pg_sleep(1) --'";
+        assert_eq!(sql_code_bytes(injected, true), b"SELECT ");
+        assert_eq!(sql_code_bytes(injected, false), b"SELECT  OR pg_sleep(1) ");
+        assert!(matches!(
+            ensure_no_backslash_quote_differential(injected),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+        ));
+        for policy in [&ro, &rw] {
+            assert!(
+                matches!(
+                    validate_sql_statements(injected, policy),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+                ),
+                "readonly = {}",
+                policy.readonly
+            );
+        }
+
+        // The comment-free shape is what reaches the browse bar and `count_rows`.
+        let injected = "name = 'a\\' OR pg_sleep(1) OR name = ''";
+        assert!(matches!(
+            validate_sql_where_clause(injected),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+        ));
+        for (filter, order_by) in [
+            (Some(injected), None),
+            (Some("WHERE id = 1"), Some(injected)),
+            (Some(injected), Some("id")),
+        ] {
+            assert!(
+                matches!(
+                    build_sql_browse_query(target, filter, order_by, 50, 0),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+                ),
+                "filter = {filter:?}, order_by = {order_by:?}"
+            );
+        }
+
+        // Classification parses arbitrary text; a differential is never labelled a safe read.
+        let classified = classify_query(DriverKind::Postgres, injected, EnvironmentTag::Local);
+        assert_eq!(classified.risk, QueryRiskLevel::Mutating);
+        assert!(
+            classified
+                .hazards
+                .iter()
+                .any(|hazard| hazard.code == "unparsable_sql")
+        );
+        assert_eq!(
+            classify_query(
+                DriverKind::Postgres,
+                "SELECT 'a\\'; DROP TABLE users; --'",
+                EnvironmentTag::Local
+            )
+            .risk,
+            QueryRiskLevel::Destructive
+        );
+
+        // A trailing backslash on its own is only the first half of the trick. Both readings emit
+        // the same code bytes (the escape reading merely leaves the literal unterminated, and
+        // its two-byte skip running past the end of the text must not panic), so the guard stays
+        // out of the way.
+        for sql in ["SELECT '\\'", "SELECT '\\\\'", "SELECT 'C:\\\\Users'"] {
+            assert_eq!(sql_code_bytes(sql, true), sql_code_bytes(sql, false), "{sql:?}");
+            assert!(ensure_no_backslash_quote_differential(sql).is_ok(), "{sql:?}");
+        }
+        // For `SELECT '\'` the outcome is therefore the parser's alone: it either accepts the
+        // literal or reports it unterminated, never a readonly verdict.
+        for policy in [&ro, &rw] {
+            assert!(
+                matches!(
+                    validate_sql_statements("SELECT '\\'", policy),
+                    Ok(_) | Err(QdxError::Query(_))
+                ),
+                "readonly = {}",
+                policy.readonly
+            );
+        }
+
+        // Followed by anything, the same trailing backslash hides code from the escape reading.
+        for sql in [
+            "SELECT '\\' OR pg_sleep(1) --'",
+            "SELECT * FROM users WHERE path = '\\' OR 1 = 1 --'",
+            "SELECT 1 WHERE name = '\\' OR pg_sleep(1) OR name = ''",
+            // Quoted identifiers are read the same two ways.
+            "SELECT \"a\\\"b\" FROM t",
+        ] {
+            assert!(
+                matches!(
+                    ensure_no_backslash_quote_differential(sql),
+                    Err(QdxError::ReadOnlyViolation(_))
+                ),
+                "{sql:?}"
+            );
+            for policy in [&ro, &rw] {
+                assert!(
+                    matches!(
+                        validate_sql_statements(sql, policy),
+                        Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+                    ),
+                    "{sql:?}, readonly = {}",
+                    policy.readonly
+                );
+            }
+        }
+        assert!(matches!(
+            validate_sql_where_clause("path = '\\' OR 1 = 1 --'"),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+        ));
+
+        // `E'a\'b'` is an explicit escape string: PostgreSQL resolves the backslash escape in it
+        // whatever `standard_conforming_strings` is set to, so the server is never in doubt. The
+        // scanner does not model the `E` prefix, though, and its two readings disagree: under
+        // the escape reading the literal is consumed whole, under the standard reading it ends at
+        // the backslash. The guard does not bet on which reading the parser applies, so the text
+        // is refused under both.
+        let escaped = "SELECT E'a\\'b'";
+        assert_eq!(sql_code_bytes(escaped, true), b"SELECT E");
+        assert_eq!(sql_code_bytes(escaped, false), b"SELECT Eb");
+        assert!(matches!(
+            ensure_no_backslash_quote_differential(escaped),
+            Err(QdxError::ReadOnlyViolation(_))
+        ));
+        for policy in [&ro, &rw] {
+            assert!(
+                matches!(
+                    validate_sql_statements(escaped, policy),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
+                ),
+                "readonly = {}",
+                policy.readonly
+            );
+        }
+        // Without a backslash-quote sequence an escape string is not a differential, and neither
+        // are a doubled quote, a backslash before an ordinary character, or a dollar-quoted
+        // string (which PostgreSQL never reads for escapes).
+        for sql in [
+            "SELECT E'a''b'",
+            "SELECT E'a\\nb'",
+            "SELECT E'it''s', E'C:\\\\temp'",
+            "SELECT 'it''s', 'a\\nb'",
+            "SELECT $tag$a\\'b$tag$, $$\\'$$",
+        ] {
+            assert!(ensure_no_backslash_quote_differential(sql).is_ok(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn build_sql_browse_query_returns_the_reverified_rendering() {
+        let target = "\"public\".\"users\"";
+
+        // The validated rendering comes back, not the caller's text: spacing, keyword case, and
+        // every other detail are the parser's canonical form of the statement that was checked.
+        let q = build_sql_browse_query(target, Some("id>5 order  by id desc"), None, 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"users\" WHERE id > 5 ORDER BY id DESC LIMIT 51 OFFSET 0"
+        );
+        assert!(!q.has_user_limit);
+
+        let q = build_sql_browse_query(target, Some("select id from users where id>5;"), None, 50, 0)
+            .unwrap();
+        assert_eq!(q.sql, "SELECT id FROM users WHERE id > 5 LIMIT 51 OFFSET 0");
+
+        // An appended clause is caller text, so the assembled statement is validated again and
+        // its rendering replaces it: the returned string is exactly what was last verified.
+        let q = build_sql_browse_query(
+            target,
+            Some("status='active'"),
+            Some("created_at  desc"),
+            50,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"users\" WHERE status = 'active' ORDER BY created_at DESC LIMIT 51 OFFSET 10"
+        );
+        let q = build_sql_browse_query(target, None, Some("id  desc"), 50, 0).unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"users\" ORDER BY id DESC LIMIT 51 OFFSET 0"
+        );
+
+        // A user-supplied LIMIT is kept and nothing is appended after it.
+        let q = build_sql_browse_query(target, Some("id>5 limit 3"), None, 50, 0).unwrap();
+        assert_eq!(q.sql, "SELECT * FROM \"public\".\"users\" WHERE id > 5 LIMIT 3");
+        assert!(q.has_user_limit);
+    }
+
+    #[test]
+    fn sql_operator_limit_counts_rlike_regexp_xor_div_mod() {
+        // Each keyword is one token, matched as a whole word in any case.
+        assert_eq!(
+            count_sql_operator_tokens("a RLIKE b REGEXP c XOR d DIV e MOD f"),
+            5
+        );
+        assert_eq!(
+            count_sql_operator_tokens("a rlike B Regexp c XoR d div E mOd f"),
+            5
+        );
+        assert_eq!(count_sql_operator_tokens("SELECT 'a' NOT RLIKE 'b'"), 2);
+
+        // Longer identifiers that merely begin with a keyword, and quoted names, are not
+        // operators; inside string literals the words are data.
+        assert_eq!(
+            count_sql_operator_tokens("SELECT rlikes, regexp_like, xoring, dividends, modulo FROM t"),
+            0
+        );
+        assert_eq!(count_sql_operator_tokens("SELECT \"xor\", \"div\" FROM t"), 0);
+        assert_eq!(count_sql_operator_tokens("SELECT 'RLIKE REGEXP XOR DIV MOD'"), 0);
+    }
+
+    #[test]
+    fn deep_rlike_regexp_xor_chains_are_rejected_before_ast_construction() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+        let target = "\"public\".\"users\"";
+
+        // PostgreSQL has no `RLIKE` / `REGEXP` / `XOR` / `DIV` / `MOD` operators, but the parser
+        // accepts them as binary operators and nests one level per link, exactly like `AND` or
+        // `|`, so a flat chain must be bounded before the recursive descent parser sees it.
+        for link in [" RLIKE 'b'", " REGEXP 'b'", " XOR false", " DIV 1", " MOD 1"] {
+            // The cap is inclusive.
+            let at_cap = format!("SELECT true{}", link.repeat(MAX_SQL_OPERATOR_TOKENS));
+            assert!(check_sql_input_limits(&at_cap).is_ok(), "{link}");
+
+            // One link more is refused with the pre-parse guard's own message, which only
+            // `check_sql_input_limits` produces and which runs ahead of every parse: no AST is
+            // ever built from the chain, under either policy.
+            let over_cap = format!("SELECT true{}", link.repeat(MAX_SQL_OPERATOR_TOKENS + 1));
+            assert!(
+                matches!(
+                    check_sql_input_limits(&over_cap),
+                    Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                ),
+                "{link}"
+            );
+            for policy in [&ro, &rw] {
+                assert!(
+                    matches!(
+                        validate_sql_statements(&over_cap, policy),
+                        Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                    ),
+                    "{link}, readonly = {}",
+                    policy.readonly
+                );
+            }
+
+            // The clause entry points refuse it the same way, before any statement is assembled.
+            let filter = format!("true{}", link.repeat(MAX_SQL_OPERATOR_TOKENS + 1));
+            assert!(
+                matches!(
+                    validate_sql_where_clause(&filter),
+                    Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                ),
+                "{link}"
+            );
+            assert!(
+                matches!(
+                    build_sql_browse_query(target, Some(&filter), None, 50, 0),
+                    Err(QdxError::Query(msg)) if msg.contains("operator limit")
+                ),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn mongo_rejects_cross_database_out_and_merge_under_every_policy() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+
+        // A `$out` / `$merge` that names a database writes outside the one the policy governs,
+        // so it is refused whether or not writes are allowed, at the top level and at any depth.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$out": {"db": "other", "coll": "x"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$out": {"coll": "x", "db": "other"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$merge": {"into": {"db": "other", "coll": "x"}}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$merge": {"into": {"db": "other", "coll": "x"}, "on": "_id", "whenMatched": "merge", "whenNotMatched": "insert"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$match": {"status": "paid"}}, {"$merge": {"into": {"db": "other", "coll": "x"}}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$out": {"db": "other", "coll": "x"}}], "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"coll": "items", "pipeline": [{"$merge": {"into": {"db": "other", "coll": "x"}}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$facet": {"copied": [{"$merge": {"into": {"db": "other", "coll": "x"}}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$unionWith": {"coll": "more", "pipeline": [{"$facet": {"f": [{"$out": {"db": "other", "coll": "x"}}]}}]}}], "as": "items"}}]}"#,
+        ] {
+            for policy in [&ro, &rw] {
+                let res = parse_and_validate_mongo_command(cmd, policy);
+                assert!(
+                    matches!(&res, Err(QdxError::Query(msg)) if msg.contains("another database")),
+                    "{cmd} (readonly = {}): {res:?}",
+                    policy.readonly
+                );
+            }
+        }
+
+        // Without a database the target is the connection's own, so only the policy decides:
+        // readonly refuses every `$out` / `$merge`, a write policy allows them.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$out": "local_coll"}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$out": {"coll": "local_coll"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$merge": {"into": "local_coll"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$merge": {"into": {"coll": "local_coll"}, "whenMatched": "replace"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$merge": {"into": "local_coll"}}], "as": "items"}}]}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_and_validate_mongo_command(cmd, &ro),
+                    Err(QdxError::ReadOnlyViolation(_))
+                ),
+                "{cmd}"
+            );
+            assert!(
+                parse_and_validate_mongo_command(cmd, &rw).is_ok(),
+                "{cmd}"
+            );
+        }
+
+        // A field merely named `db` is data, not a write target.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$match": {"db": "other"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$addFields": {"db": "other"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$match": {"db": "other"}}], "as": "items"}}]}"#,
+        ] {
+            assert!(
+                parse_and_validate_mongo_command(cmd, &ro).is_ok(),
+                "{cmd}"
+            );
+        }
     }
 }

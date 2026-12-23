@@ -4,7 +4,7 @@ use futures::{TryStreamExt, pin_mut};
 use qdx_core::{
     BrowseRequest, ColumnMeta, DataValue, ExecutionPolicy, ExplainPlan, MutationResult, QdxError,
     QueryResult, QueryResultKind, Result, StagedEdit, TabularResult, build_sql_browse_query,
-    normalize_sql_where_clause, redact_secrets, validate_sql_statements, validate_sql_where_clause,
+    normalize_sql_where_clause, redact_secrets, validate_sql_statements,
 };
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row, RowStream};
@@ -174,28 +174,98 @@ pub fn scrub(err: tokio_postgres::Error, secret: &str) -> QdxError {
     QdxError::Query(redact_secrets(&format_pg_error(&err), &[secret]))
 }
 
+/// A caller batch that passed [`validate_sql_statements`], together with the wall-clock budget
+/// it may run for: `policy.timeout_ms` per statement.
+///
+/// Preparing is kept apart from running so the driver can reject a batch before a pooled
+/// connection is checked out, and still owns that connection when the budget runs out.
+#[derive(Debug)]
+pub struct PreparedBatch {
+    statements: Vec<String>,
+    total_budget_ms: u64,
+}
+
+/// Why a [`PreparedBatch`] produced no results.
+#[derive(Debug)]
+pub enum BatchFailure {
+    /// A statement failed and the batch was rolled back; the connection is still usable.
+    Failed(QdxError),
+    /// The total budget ran out while the batch was still running. Dropping the batch stops
+    /// the client side only: the backend may still be executing a statement inside the
+    /// transaction the batch opened, so the connection must not be reused as it is.
+    TimedOut,
+}
+
+impl PreparedBatch {
+    /// Validates `sql` under `policy` and budgets `policy.timeout_ms` per statement.
+    pub fn prepare(sql: &str, policy: &ExecutionPolicy) -> Result<Self> {
+        let statements = validate_sql_statements(sql, policy)?;
+        let total_budget_ms = policy
+            .timeout_ms
+            .saturating_mul(u64::try_from(statements.len().max(1)).unwrap_or(1));
+        Ok(Self {
+            statements,
+            total_budget_ms,
+        })
+    }
+
+    /// Wall-clock budget for the whole batch, never less than one millisecond.
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(self.total_budget_ms.max(1))
+    }
+
+    /// The error a caller sees when the batch's total budget runs out.
+    pub fn timeout_error(&self) -> QdxError {
+        QdxError::Query(format!(
+            "query batch exceeded total timeout of {}ms",
+            self.total_budget_ms
+        ))
+    }
+
+    /// Runs the batch in one transaction under its total timeout, telling a timeout apart
+    /// from a failed statement so the owner of the connection can decide what becomes of it.
+    pub async fn run_timed(
+        &self,
+        client: &mut Client,
+        policy: &ExecutionPolicy,
+        secret_to_redact: &str,
+    ) -> std::result::Result<Vec<QueryResult>, BatchFailure> {
+        let run = tokio::time::timeout(
+            self.timeout(),
+            self.run(client, policy, secret_to_redact),
+        )
+        .await;
+        match run {
+            Ok(Ok(results)) => Ok(results),
+            Ok(Err(err)) => Err(BatchFailure::Failed(err)),
+            Err(_) => Err(BatchFailure::TimedOut),
+        }
+    }
+
+    /// Runs the statements one after the other in a single transaction, with no timeout.
+    async fn run(
+        &self,
+        client: &mut Client,
+        policy: &ExecutionPolicy,
+        secret_to_redact: &str,
+    ) -> Result<Vec<QueryResult>> {
+        execute_query_inner(client, &self.statements, policy, secret_to_redact).await
+    }
+}
+
+/// Validates and runs a caller batch inside the policy's total timeout.
 pub async fn execute_query(
     client: &mut Client,
     sql: &str,
     policy: &ExecutionPolicy,
     secret_to_redact: &str,
 ) -> Result<Vec<QueryResult>> {
-    let statements = validate_sql_statements(sql, policy)?;
-    let total_budget_ms = policy
-        .timeout_ms
-        .saturating_mul(u64::try_from(statements.len().max(1)).unwrap_or(1));
-    let deadline = Duration::from_millis(total_budget_ms.max(1));
-
-    tokio::time::timeout(
-        deadline,
-        execute_query_inner(client, &statements, policy, secret_to_redact),
-    )
-    .await
-    .map_err(|_| {
-        QdxError::Query(format!(
-            "query batch exceeded total timeout of {total_budget_ms}ms"
-        ))
-    })?
+    let batch = PreparedBatch::prepare(sql, policy)?;
+    match batch.run_timed(client, policy, secret_to_redact).await {
+        Ok(results) => Ok(results),
+        Err(BatchFailure::Failed(err)) => Err(err),
+        Err(BatchFailure::TimedOut) => Err(batch.timeout_error()),
+    }
 }
 
 async fn execute_query_inner(
@@ -700,6 +770,50 @@ fn check_edit_count(edits: &[StagedEdit]) -> Result<()> {
     Ok(())
 }
 
+/// The `SELECT COUNT(*)` statement over `namespace.name`, narrowed by the caller's `filter`
+/// when there is one.
+fn count_rows_sql(namespace: &str, name: &str, filter: Option<&str>) -> String {
+    let target = format!("{}.{}", quote_ident(namespace), quote_ident(name));
+    let mut sql = format!("SELECT COUNT(*)::bigint FROM {target}");
+    if let Some(where_clause) = filter
+        .map(normalize_sql_where_clause)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push_str(" WHERE ");
+        sql.push_str(where_clause);
+    }
+    sql
+}
+
+/// [`count_rows_sql`] after [`validate_sql_statements`]: the single statement to execute.
+///
+/// The caller's filter is spliced into the statement, so it is never vetted as a fragment on
+/// its own. The exact statement the server would see is validated as a whole under a
+/// read-only policy, which also fails closed on backslash-quote lexing differentials, and the
+/// re-verified rendered statement is what runs.
+fn count_rows_statement(
+    namespace: &str,
+    name: &str,
+    filter: Option<&str>,
+    policy: &ExecutionPolicy,
+) -> Result<String> {
+    let sql = count_rows_sql(namespace, name, filter);
+    let statements = validate_sql_statements(
+        &sql,
+        &ExecutionPolicy {
+            readonly: true,
+            ..policy.clone()
+        },
+    )?;
+    match statements.as_slice() {
+        [statement] => Ok(statement.clone()),
+        _ => Err(QdxError::Query(format!(
+            "row count must stay a single statement, got {}",
+            statements.len()
+        ))),
+    }
+}
+
 pub async fn count_rows(
     client: &mut Client,
     namespace: &str,
@@ -708,16 +822,7 @@ pub async fn count_rows(
     policy: &ExecutionPolicy,
     secret_to_redact: &str,
 ) -> Result<u64> {
-    let target = format!("{}.{}", quote_ident(namespace), quote_ident(name));
-    let mut sql = format!("SELECT COUNT(*)::bigint FROM {target}");
-    if let Some(where_clause) = filter
-        .map(normalize_sql_where_clause)
-        .filter(|s| !s.is_empty())
-    {
-        validate_sql_where_clause(where_clause)?;
-        sql.push_str(" WHERE ");
-        sql.push_str(where_clause);
-    }
+    let sql = count_rows_statement(namespace, name, filter, policy)?;
 
     let tx = client
         .build_transaction()
@@ -776,6 +881,54 @@ mod tests {
             "INSERT INTO t VALUES (1) RETURNING id",
             false
         ));
+    }
+
+    #[test]
+    fn a_batch_without_budget_still_gets_one_millisecond() {
+        let unbudgeted = PreparedBatch {
+            statements: Vec::new(),
+            total_budget_ms: 0,
+        };
+        assert_eq!(unbudgeted.timeout(), Duration::from_millis(1));
+        assert_eq!(
+            unbudgeted.timeout_error().to_string(),
+            "query error: query batch exceeded total timeout of 0ms"
+        );
+
+        let budgeted = PreparedBatch {
+            statements: vec!["SELECT 1".to_string()],
+            total_budget_ms: 7_500,
+        };
+        assert_eq!(budgeted.timeout(), Duration::from_millis(7_500));
+        assert_eq!(
+            budgeted.timeout_error().to_string(),
+            "query error: query batch exceeded total timeout of 7500ms"
+        );
+    }
+
+    #[test]
+    fn count_rows_sql_quotes_the_target_and_splices_the_filter_behind_where() {
+        let plain = count_rows_sql("public", "users", None);
+        assert_eq!(plain, "SELECT COUNT(*)::bigint FROM \"public\".\"users\"");
+
+        // A hostile name can only ever name an identifier.
+        assert_eq!(
+            count_rows_sql("od\"d", "users\"; DROP TABLE t; --", None),
+            "SELECT COUNT(*)::bigint FROM \"od\"\"d\".\"users\"\"; DROP TABLE t; --\""
+        );
+
+        // An empty filter means no WHERE clause at all.
+        assert_eq!(count_rows_sql("public", "users", Some("")), plain);
+        assert_eq!(count_rows_sql("public", "users", Some("   ")), plain);
+
+        // The filter lands behind WHERE as written; `count_rows_statement` is what vets the
+        // spliced statement before it is executed.
+        let filtered = count_rows_sql("public", "users", Some("id = 7"));
+        assert!(
+            filtered.starts_with("SELECT COUNT(*)::bigint FROM \"public\".\"users\" WHERE "),
+            "{filtered}"
+        );
+        assert!(filtered.ends_with("id = 7"), "{filtered}");
     }
 
     fn fetched(budget: ByteBudget, rows: Vec<Vec<DataValue>>) -> FetchedRows {

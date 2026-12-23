@@ -16,3 +16,11 @@ To keep the repository clean and prevent accidental credential leaks:
 2. **Use safe placeholders in docs, examples, and screenshots:**
    - Use `localhost` / `127.0.0.1` or RFC 2606 domains (`example.com`, `db.example.com`) and synthetic sample rows only.
 3. **Never log unredacted connection strings or secrets** — route all URIs through `RedactedUri` and keep secrets wrapped in `SecretString`.
+
+## Security Guidelines for Contributors & AI Agents
+
+Before modifying SQL/MongoDB policy checks, database drivers, credential/vault handling, the remote API, or MCP transports, read:
+
+- [AGENTS.md](AGENTS.md) — mandatory security invariants and toolchain guardrails (automatically loaded by AI coding agents).
+- [docs/SECURITY_LESSONS.md](docs/SECURITY_LESSONS.md) — recurring vulnerability classes and fixes from Security Audit Runs 1–5.
+- [SECURITY.md](SECURITY.md) — runtime security guarantees and vulnerability reporting policy.

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -62,18 +62,35 @@ const MAX_TRACKED_KEY_IDS: usize = 4_096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound on the connections served at the same time, once the TLS handshake is done.
 /// One more is closed as soon as it is accepted instead of being served.
-const MAX_ACTIVE_CONNECTIONS: usize = 128;
+const MAX_ACTIVE_CONNECTIONS: usize = 256;
 /// Time a served connection may stay silent. One that carries no byte in either direction for
 /// this long is closed, which also releases its connection permit, so a peer that opens
 /// connections and never sends a request cannot hold every [`MAX_ACTIVE_CONNECTIONS`] permit.
-pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound on the connections served at the same time for one client address, so a single
-/// peer cannot take every [`MAX_ACTIVE_CONNECTIONS`] slot. The idle keep-alive connections of
-/// a client's pool hold their slot too, but only until [`IDLE_CONNECTION_TIMEOUT`] closes them.
-const MAX_CONNECTIONS_PER_PEER: usize = 16;
+pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on the connections served at the same time for one client address (or IPv6
+/// `/64` prefix), so a single peer cannot take every [`MAX_ACTIVE_CONNECTIONS`] slot. The idle
+/// keep-alive connections of a client's pool hold their slot too, but only until
+/// [`IDLE_CONNECTION_TIMEOUT`] closes them.
+const MAX_CONNECTIONS_PER_PEER: usize = 8;
 /// Age at which a served connection is closed, however active it is. The idle timeout alone
 /// would let a peer keep its slots forever by sending (or asking for) a byte now and then.
-const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(120);
+
+/// Buckets client addresses for per-peer connection limits: exact IPv4 address, or the `/64`
+/// prefix for IPv6 so one host cannot bypass per-peer limits using multiple `/128` addresses.
+fn peer_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
 
 /// Epoch seconds of the last `warn!` about a connection refused by the connection limit; see
 /// [`claim_warn_slot`]. Unauthenticated peers reach that branch on every connection attempt.
@@ -1014,7 +1031,9 @@ async fn handle_explain(
     let database = normalized_database(req.database.as_deref());
     let profile = resolve_authorized_profile(&state, &key, &name, database)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
-    if req.analyze && policy.readonly {
+    // `analyze = true` actually executes the query/pipeline, so validate under every policy
+    // (including non-readonly MongoDB cross-database `$out`/`$merge` checks).
+    if req.analyze {
         match profile.driver {
             DriverKind::Postgres => {
                 validate_sql_statements(&req.query, &policy)?;
@@ -1279,7 +1298,7 @@ impl<L: Listener<Addr = SocketAddr> + Send> Listener for ConnectionLimitedListen
                 // `io` is dropped here, which closes the connection at once.
                 continue;
             };
-            let Some(per_peer) = self.per_peer.try_acquire(addr.ip()) else {
+            let Some(per_peer) = self.per_peer.try_acquire(peer_bucket_ip(addr.ip())) else {
                 if claim_warn_slot(&PEER_CONNECTION_LIMIT_WARNED_AT, epoch_secs()) {
                     tracing::warn!(
                         %addr,

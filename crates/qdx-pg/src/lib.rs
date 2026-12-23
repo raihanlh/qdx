@@ -53,6 +53,9 @@ impl DriverFactory for PgDriverFactory {
 pub struct PgDriver {
     pool: Pool,
     secret_uri: SecretString,
+    /// The TLS mode the pool was built with: `Disable` once a `Prefer` profile fell back to
+    /// plaintext, so out-of-band requests reach the server the way its sessions do.
+    tls_mode: TlsMode,
 }
 
 impl PgDriver {
@@ -64,6 +67,7 @@ impl PgDriver {
             Ok(_) => Ok(Self {
                 pool,
                 secret_uri: secret_uri.clone(),
+                tls_mode: profile.tls_mode,
             }),
             Err(err) if profile.tls_mode == TlsMode::Prefer && is_tls_refusal(&err.to_string()) => {
                 // Downgrading is the one case that may carry the login in plaintext, so it
@@ -80,6 +84,7 @@ impl PgDriver {
                 Ok(Self {
                     pool: no_tls_pool,
                     secret_uri: secret_uri.clone(),
+                    tls_mode: TlsMode::Disable,
                 })
             }
             Err(err) => Err(QdxError::Connection(redact_secrets(
@@ -95,6 +100,40 @@ impl PgDriver {
             &[self.secret_uri.expose()],
         ))
     }
+
+    /// Asks the server, out of band, to stop the statement a timed-out batch left running.
+    ///
+    /// The request runs on a detached task: the caller has already been told the batch timed
+    /// out and must not wait on a session that may be stuck. It is best effort: when it does
+    /// not get through, the server still stops the statement at its `statement_timeout`, and
+    /// the connection is thrown away by [`discard_connection`] whatever happens here.
+    fn cancel_running_statement<F>(&self, cancel: F)
+    where
+        F: std::future::Future<Output = std::result::Result<(), tokio_postgres::Error>>
+            + Send
+            + 'static,
+    {
+        let secret_uri = self.secret_uri.clone();
+        tokio::spawn(async move {
+            if let Err(err) = cancel.await {
+                tracing::debug!(
+                    error = %redact_secrets(&err.to_string(), &[secret_uri.expose()]),
+                    "PostgreSQL cancel request after a batch timeout was not delivered"
+                );
+            }
+        });
+    }
+}
+
+/// Takes a pooled connection out of its wrapper so the pool forgets it.
+///
+/// A batch that hit its total timeout is dropped mid-statement, which stops only the client
+/// side: the backend can still be running inside the transaction the batch opened. Handing
+/// that connection to the next caller would run its statements inside the leftover
+/// transaction, so the bare client is taken out here and dropped, which closes the
+/// connection instead of recycling it.
+fn discard_connection(client: deadpool_postgres::Object) {
+    let _bare = deadpool_postgres::Object::take(client);
 }
 
 /// True only when a failed `Prefer` connection says the server would not take TLS.
@@ -168,7 +207,10 @@ fn pool_config(tls_mode: TlsMode, secret_uri: &SecretString) -> PgPoolConfig {
     cfg.application_name = Some("qdx".to_string());
     cfg.connect_timeout = Some(Duration::from_secs(10));
     cfg.manager = Some(ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
+        // Connections come back in whatever state their last request left them. `Fast` hands
+        // one out again without looking, even with a transaction still open after a client-side
+        // timeout; `Clean` resets the session first and a session it cannot reset is dropped.
+        recycling_method: RecyclingMethod::Clean,
     });
     cfg.pool = Some(PoolConfig {
         max_size: 8,
@@ -284,8 +326,38 @@ impl DatabaseDriver for PgDriver {
         query: &str,
         policy: &ExecutionPolicy,
     ) -> Result<Vec<QueryResult>> {
+        // Validate before a connection is checked out, so a rejected batch never holds one.
+        let batch = query::PreparedBatch::prepare(query, policy)?;
         let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        query::execute_query(&mut client, query, policy, self.secret_uri.expose()).await
+        let cancel_token = client.cancel_token();
+
+        match batch.run_timed(&mut client, policy, self.secret_uri.expose()).await {
+            Ok(results) => Ok(results),
+            Err(query::BatchFailure::Failed(err)) => Err(err),
+            Err(query::BatchFailure::TimedOut) => {
+                // The request must reach the server the way its session did.
+                match self.tls_mode {
+                    TlsMode::Disable => {
+                        self.cancel_running_statement(async move {
+                            cancel_token.cancel_query(NoTls).await
+                        });
+                    }
+                    tls_mode => {
+                        if let Ok(tls) = build_tls_connector(tls_mode) {
+                            self.cancel_running_statement(async move {
+                                cancel_token.cancel_query(tls).await
+                            });
+                        } else {
+                            tracing::warn!(
+                                "PostgreSQL TLS connector could not be rebuilt; a statement left by a timed-out batch was not cancelled"
+                            );
+                        }
+                    }
+                }
+                discard_connection(client);
+                Err(batch.timeout_error())
+            }
+        }
     }
 
     async fn browse_object(
@@ -374,6 +446,28 @@ mod tests {
                 .max_size,
             8
         );
+    }
+
+    #[test]
+    fn pool_config_resets_a_connection_before_it_is_handed_out_again() {
+        // A batch that hit its total timeout can leave its backend inside an open
+        // transaction. `Clean` runs `DISCARD ALL` before a connection is reused, and a
+        // session that cannot be reset is dropped rather than handed to the next caller as
+        // it is.
+        for tls_mode in [
+            TlsMode::Disable,
+            TlsMode::Prefer,
+            TlsMode::Require,
+            TlsMode::VerifyFull,
+        ] {
+            let uri = SecretString::new("postgres://user:secret@db.internal:5432/app");
+            let cfg = pool_config(tls_mode, &uri);
+            assert_eq!(
+                cfg.manager.expect("pool manager settings").recycling_method,
+                RecyclingMethod::Clean,
+                "for {tls_mode:?}"
+            );
+        }
     }
 
     #[test]

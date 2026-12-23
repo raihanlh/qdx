@@ -1,0 +1,51 @@
+# AGENTS.md — Security & Engineering Rules for `qdx`
+
+These rules are mandatory for AI coding agents and human contributors modifying `qdx`. Every rule below corresponds to a real vulnerability class caught and remediated during Security Audit Runs 1–5. See [docs/SECURITY_LESSONS.md](docs/SECURITY_LESSONS.md) for the full rationale and history, and [SECURITY.md](SECURITY.md) for user-facing security guarantees.
+
+## 1. SQL Parsing, Policy & Read-Only Enforcement (`qdx-core/src/policy.rs`, `qdx-pg/src/query.rs`)
+
+1. **Validate the exact string you execute.** Never validate raw caller SQL/filter text with `sqlparser` and then splice the raw text into a query. Always execute the rendered statement returned by `validate_sql_statements` (which re-parses the rendered output via `ensure_rendered_statement_matches` and asserts exact AST equality).
+2. **Fail closed on backslash-quote lexing differentials.** Plain `'...'` string literals containing backslash-quote sequences can be lexed differently by `sqlparser` versus PostgreSQL (`standard_conforming_strings = on` vs `off`). Scan both readings (`backslash_escapes = true/false`) and reject any input or rendered SQL where the emitted code stream differs.
+3. **Bound complexity *before* parsing.** Count all operator symbols and keyword operators (including `COLLATE`, `AT TIME ZONE`, `UNION`, `INTERSECT`, `EXCEPT`, `CASE`, `CAST`, `RLIKE`, `REGEXP`, `XOR`, `DIV`, `MOD`) and bound nesting depth before calling `Parser::parse_sql`. Bound recursive AST walks (`SetExpr::SetOperation` and expressions) with an explicit depth limit.
+4. **Match readonly function allow-lists strictly.** Allow only unqualified function names (`len == 1`) or `pg_catalog`-qualified names (`len == 2 && schema.eq_ignore_ascii_case("pg_catalog")`). Reject arbitrary schema-qualified calls (e.g. `public.lower(...)`, `evil.count(*)`).
+5. **Re-parse filter and browse clauses cleanly.** Pass constructed `count_rows` queries through `validate_sql_statements` under a readonly policy, and return re-verified rendered SQL from `build_sql_browse_query`.
+
+## 2. MongoDB Query & Pipeline Enforcement (`qdx-core/src/policy.rs`, `qdx-mongo/src/query.rs`)
+
+1. **Enforce structural boundaries under *both* readonly and write policies.** `ensure_pipeline_supported` must run regardless of `policy.readonly`, recursively inspecting nested sub-pipelines (`$lookup`, `$unionWith`, `$facet`, etc.).
+2. **Block cross-database `$out` and `$merge`.** Reject `$out` objects containing `"db"` and `$merge` stages whose `"into"` object contains `"db"` on both `/query` and `/explain` (including `analyze = true`), even when `allow_write` is enabled.
+3. **Validate `/explain` whenever `analyze = true`.** Do not gate validation on `policy.readonly` alone; `/explain` with `analyze = true` executes the query/pipeline.
+4. **Attach server-side `maxTimeMS`.** Client-side `tokio::time::timeout` alone lets MongoDB keep running writes. Pass `maxTimeMS` through `db.run_command` for write commands (`insert`, `update`, `delete`, etc.) alongside client timeouts.
+
+## 3. PostgreSQL Driver, Timeouts & Memory Bounds (`qdx-pg/src/`)
+
+1. **Re-assert `SET LOCAL statement_timeout` before every write-batch statement.** A prior `SET statement_timeout = 0` or `RESET ALL` in a write batch can otherwise clear the timeout for later statements.
+2. **Never recycle timed-out pooled connections.** Use `RecyclingMethod::Clean` in `pool_config`. When a client-side `tokio::time::timeout` expires on a pooled connection, send a best-effort cancellation (`cancel_token`) and permanently evict the connection (`deadpool_postgres::Object::take`) so it is never returned with an open transaction.
+3. **Bound database error text before formatting.** Truncate every PostgreSQL error field (`message`, `detail`, `hint`, non-DB source) on valid UTF-8 char boundaries before assembling error strings, so a small query like `repeat(...)` cannot allocate huge errors.
+4. **Cap decoded cells and result budgets — and note the upstream limit.** `qdx-pg` caps each decoded cell (`MAX_CELL_BYTES = 1 MiB`) and total kept result bytes (`MAX_RESULT_BYTES = 16 MiB`). *Known upstream boundary:* `tokio-postgres` buffers a single wire `DataRow` frame before `FromSql` runs, so cell truncation applies immediately after that frame is received.
+
+## 4. Secrets, Vault, Manifests & Export (`qdx-core/src/`)
+
+1. **Bind on-disk `secret_key` references to their canonical key.** Never trust an arbitrary vault entry name loaded from `remotes.yaml` (or imported YAML). Accept `secret_key` only when it matches the entry's canonical key (e.g. `remote:<name>:api_key`).
+2. **Restrict `api_key_env` names strictly.** Only allow `QDX_REMOTE_[A-Z0-9_]+` so shared manifests cannot exfiltrate unrelated environment variables (`AWS_SECRET_ACCESS_KEY`, `QDX_MCP_ACCESS_TOKEN`, etc.).
+3. **Expand `sanitize_uri` for every driver secret key.** Redact all secret-bearing PostgreSQL and MongoDB query parameters (including `password`, `passfile`, `sslpassword`, `sslkey`, `tlsCertificateKeyFilePassword`, `authMechanismProperties`, tokens, secrets, and API keys), case-insensitively and after percent-decoding.
+4. **Never rely on `standard_conforming_strings = on` during SQL export.** When a string literal contains `\`, emit PostgreSQL escape-string syntax (`E'...'`) with `\` doubled (`\\`) and `'` doubled (`''`).
+5. **Enforce private file permissions and zero-secret rules.** Local config dirs use `0700`, credential/config files use `0600`. Wrap secrets in `SecretString` / `zeroize`, never log raw URIs, and never commit real credentials or keys.
+
+## 5. Remote API, TLS & MCP Transport (`qdx-remote/`, `qdx-mcp/`, `qdx/`, `qdx-ui/`)
+
+1. **Throttle failed authentication *before* key verification.** Per-IP failure tracking must reject locked-out peers before running key verification, so attackers cannot mount unbounded guessing bursts.
+2. **Cap pre-auth connections by IPv4 address / IPv6 `/64` prefix.** Always pair global connection/handshake limits with per-peer caps, idle timeouts, and hard max connection lifetimes so one peer (or one IPv6 `/64`) cannot starve all listeners.
+3. **Normalize namespaces and pass only the normalized value downstream.** Never check `trimmed` and then pass the raw padded string to the database driver.
+4. **Never send bearer tokens over unauthenticated plaintext `http://` by default.** `HttpRemoteConnector` refuses plaintext `http://` (even on loopback) unless `insecure_skip_verify` is explicitly enabled; `qdx mcp install --transport http` requires explicit `--allow-insecure-http` for plaintext configs. Prefer `stdio` for local MCP clients and TLS for remote access.
+5. **Require matching SANs for non-loopback TLS.** Support configurable `tls_sans` for both Remote API and MCP self-signed certificates, regenerate certs when requested SANs are missing, and warn/refuse binding `0.0.0.0` with loopback-only SANs.
+6. **Verify daemon liveness before writing client configs.** Check `McpDaemonHandle::is_alive()` before trusting `mcp_running_addr` or installing HTTP MCP configs.
+
+## 6. Workspace & Toolchain Guardrails
+
+- **Do not edit `Cargo.toml` or `Cargo.lock`** unless explicitly requested.
+- **`sqlparser = "0.64"`** does **not** enable the `visitor` feature (`Visit`/`Visitor` traits do not exist — write direct AST walkers).
+- **`mongodb = "=3.10.2"`** has no `ClientOptions.socket_timeout` and no `Update::max_time` (use `db.run_command` with `"maxTimeMS"`).
+- **Rust 2024** reserves `gen` as a keyword.
+- **Disambiguate `.sum()`** on `usize` iterators with `.sum::<usize>()`.
+- **Verify offline**: always run `CARGO_NET_OFFLINE=true cargo test --workspace --no-fail-fast` before finishing changes.

@@ -143,8 +143,10 @@ pub struct RemoteYamlEntry {
     pub insecure_skip_verify: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Vault entry holding the bearer key. Bound exclusively by [`RemoteHostStore::add_remote`];
-    /// a value of this field coming from an imported YAML document is ignored.
+    /// Vault entry holding the bearer key. Bound exclusively by [`RemoteHostStore::add_remote`]
+    /// to [`canonical_secret_key`] of the entry's name; a value of this field coming from an
+    /// imported YAML document is ignored, and a manifest carrying any other value is refused
+    /// (see [`validate_secret_key`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +239,35 @@ pub fn validate_api_key_env_name(name: &str) -> Result<()> {
     )))
 }
 
+/// Canonical vault key holding the bearer key of the remote host named `name`. It is written
+/// exclusively by [`RemoteHostStore::add_remote`] and is the only vault entry a remote may name
+/// in its `secret_key` (see [`validate_secret_key`]).
+#[must_use]
+fn canonical_secret_key(name: &str) -> String {
+    format!("remote:{name}:api_key")
+}
+
+/// Returns an error unless `secret_key` is exactly the canonical vault key of the remote host
+/// named `name` ([`canonical_secret_key`]). The comparison is exact: no trimming, case folding
+/// or prefix match applies.
+///
+/// The vault also holds secrets that belong to other features (`mcp:access_token`), to connection
+/// profiles (`profile:<name>:uri`) and to other remotes (`remote:<other>:api_key`). `remotes.yaml`
+/// is a plain file, so a `secret_key` naming any of those would have that value read and sent as
+/// a bearer token to the URL in the same document, or overwritten or deleted through
+/// `add_remote` / `remove_remote`. A key that is not the remote's own is therefore refused
+/// everywhere a manifest or config is read, before the vault is consulted. The offending value
+/// is deliberately not repeated in the error.
+fn validate_secret_key(name: &str, secret_key: &str) -> Result<()> {
+    let expected = canonical_secret_key(name);
+    if secret_key == expected {
+        return Ok(());
+    }
+    Err(QdxError::Config(format!(
+        "remote host '{name}' may only use its own vault key '{expected}' (as written by `qdx remotes add`); its secret_key names a different vault entry. Remove the secret_key field from remotes.yaml and re-add the remote host"
+    )))
+}
+
 /// Returns `true` when both URLs name the same `(scheme, host, port)` destination, comparing
 /// default ports (so `https://h` and `https://h:443` match) and failing closed on unparsable input.
 fn same_origin(a: &str, b: &str) -> bool {
@@ -290,11 +321,11 @@ impl RemoteHostStore {
 
     pub fn list_remotes(&self) -> Result<Vec<RemoteHostConfig>> {
         let manifest = self.load_manifest()?;
-        Ok(manifest
+        manifest
             .remotes
             .into_iter()
             .map(|(name, entry)| entry_to_config(name, entry))
-            .collect())
+            .collect()
     }
 
     pub fn get_remote(&self, name: &str) -> Result<RemoteHostConfig> {
@@ -304,7 +335,7 @@ impl RemoteHostStore {
             .get(name)
             .cloned()
             .ok_or_else(|| QdxError::Config(format!("remote host '{name}' was not found")))?;
-        Ok(entry_to_config(name.to_string(), entry))
+        entry_to_config(name.to_string(), entry)
     }
 
     pub fn add_remote(&self, req: AddRemoteHostRequest) -> Result<RemoteHostConfig> {
@@ -349,7 +380,7 @@ impl RemoteHostStore {
         {
             let sk = old_secret_key
                 .clone()
-                .unwrap_or_else(|| format!("remote:{}:api_key", req.name));
+                .unwrap_or_else(|| canonical_secret_key(&req.name));
             self.secrets.set_secret(&sk, key)?;
             Some(sk)
         } else {
@@ -384,7 +415,7 @@ impl RemoteHostStore {
             return Err(err);
         }
 
-        Ok(entry_to_config(req.name, entry))
+        entry_to_config(req.name, entry)
     }
 
     pub fn remove_remote(&self, name: &str) -> Result<RemoteHostConfig> {
@@ -397,7 +428,7 @@ impl RemoteHostStore {
             let _ = self.secrets.delete_secret(sk);
         }
         self.save_manifest(&manifest)?;
-        Ok(entry_to_config(name.to_string(), removed))
+        entry_to_config(name.to_string(), removed)
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<RemoteHostConfig> {
@@ -410,7 +441,7 @@ impl RemoteHostStore {
         entry.updated_at = Some(Utc::now());
         let updated = entry.clone();
         self.save_manifest(&manifest)?;
-        Ok(entry_to_config(name.to_string(), updated))
+        entry_to_config(name.to_string(), updated)
     }
 
     /// Resolves the bearer API key for `remote`, checking `api_key_env` first (CI/headless)
@@ -419,7 +450,16 @@ impl RemoteHostStore {
     /// An `api_key_env` that is not a permitted `QDX_REMOTE_`-prefixed name is rejected outright,
     /// even when a vault key exists, so a tampered `remotes.yaml` can never select an arbitrary
     /// environment variable or one of qdx's own secret variables.
+    ///
+    /// Likewise a `secret_key` that is not the canonical vault key of `remote.name`
+    /// ([`canonical_secret_key`]) is rejected outright: before the vault is consulted, and even
+    /// when a permitted env var is set. A vault entry belonging to another feature, profile or
+    /// remote is thereby never read for (and sent to) this host.
     pub fn resolve_api_key(&self, remote: &RemoteHostConfig) -> Result<SecretString> {
+        if let Some(ref sk) = remote.secret_key {
+            validate_secret_key(&remote.name, sk)?;
+        }
+
         if let Some(ref env_name) = remote.api_key_env
             && !env_name.trim().is_empty()
         {
@@ -523,7 +563,7 @@ impl RemoteHostStore {
                 updated_at: Some(now),
             };
             manifest.remotes.insert(name.clone(), next_entry.clone());
-            imported.push(entry_to_config(name, next_entry));
+            imported.push(entry_to_config(name, next_entry)?);
         }
 
         self.save_manifest(&manifest)?;
@@ -565,6 +605,12 @@ impl RemoteHostStore {
         serde_yaml_ng::to_string(&out).map_err(|err| QdxError::Config(err.to_string()))
     }
 
+    /// Reads the manifest, refusing the whole document when any remote's `secret_key` is not
+    /// that remote's own canonical vault key ([`validate_secret_key`]).
+    ///
+    /// The manifest is a plain file, so an edited `secret_key` must not reach any caller: beyond
+    /// being read by [`Self::resolve_api_key`], `add_remote` writes to and `remove_remote`
+    /// deletes from the entry a remote names, and a foreign vault entry must never be that target.
     fn load_manifest(&self) -> Result<RemoteYamlManifest> {
         if !self.manifest_path.exists() {
             return Ok(RemoteYamlManifest::default());
@@ -573,7 +619,14 @@ impl RemoteHostStore {
         if raw.trim().is_empty() {
             return Ok(RemoteYamlManifest::default());
         }
-        serde_yaml_ng::from_str(&raw).map_err(|err| QdxError::Config(err.to_string()))
+        let manifest: RemoteYamlManifest =
+            serde_yaml_ng::from_str(&raw).map_err(|err| QdxError::Config(err.to_string()))?;
+        for (name, entry) in &manifest.remotes {
+            if let Some(ref sk) = entry.secret_key {
+                validate_secret_key(name, sk)?;
+            }
+        }
+        Ok(manifest)
     }
 
     fn save_manifest(&self, manifest: &RemoteYamlManifest) -> Result<()> {
@@ -583,9 +636,15 @@ impl RemoteHostStore {
     }
 }
 
-fn entry_to_config(name: String, entry: RemoteYamlEntry) -> RemoteHostConfig {
+/// Converts a manifest entry into its runtime config, refusing an entry whose `secret_key` is
+/// not the canonical vault key of `name` so that a [`RemoteHostConfig`] built here never carries
+/// a foreign vault key.
+fn entry_to_config(name: String, entry: RemoteYamlEntry) -> Result<RemoteHostConfig> {
+    if let Some(ref sk) = entry.secret_key {
+        validate_secret_key(&name, sk)?;
+    }
     let now = Utc::now();
-    RemoteHostConfig {
+    Ok(RemoteHostConfig {
         name,
         url: entry.url,
         api_key_env: entry.api_key_env,
@@ -595,7 +654,7 @@ fn entry_to_config(name: String, entry: RemoteYamlEntry) -> RemoteHostConfig {
         enabled: entry.enabled,
         created_at: entry.created_at.unwrap_or(now),
         updated_at: entry.updated_at.unwrap_or(now),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1087,5 +1146,232 @@ remotes:
             .unwrap();
         assert_eq!(added.url, "https://db.internal:28431");
         assert_eq!(added.ca_cert_path.as_deref(), Some("/etc/qdx/ca.pem"));
+    }
+
+    /// Vault entries that belong to something other than a given remote: another feature's
+    /// bearer token, a connection profile URI and a sibling remote's API key.
+    const FOREIGN_SECRETS: [(&str, &str); 3] = [
+        ("mcp:access_token", "mcp-token-VALUE"),
+        ("profile:prod:uri", "postgres://prod-internal/VALUE"),
+        ("remote:other:api_key", "other-remote-key-VALUE"),
+    ];
+
+    fn seed_foreign_secrets(secrets: &MemorySecretStore) {
+        for (key, value) in FOREIGN_SECRETS {
+            secrets.set_secret(key, &SecretString::new(value)).unwrap();
+        }
+    }
+
+    /// The foreign entries must still hold exactly what was seeded: a refused operation never
+    /// reads, overwrites or deletes anything on behalf of the tampered remote.
+    fn assert_foreign_secrets_intact(secrets: &MemorySecretStore) {
+        for (key, value) in FOREIGN_SECRETS {
+            assert_eq!(secrets.get_secret(key).unwrap().unwrap().expose(), value, "{key}");
+        }
+    }
+
+    /// Asserts that `err` is the refusal raised for remote `name` naming `foreign_key`: a
+    /// [`QdxError::Config`] that identifies the remote and its own key and repeats neither the
+    /// foreign key nor its value.
+    fn assert_secret_key_refused(
+        err: &QdxError,
+        name: &str,
+        foreign_key: &str,
+        foreign_value: &str,
+        context: &str,
+    ) {
+        let msg = err.to_string();
+        assert!(
+            matches!(err, QdxError::Config(_))
+                && msg.contains(&format!("remote host '{name}'"))
+                && msg.contains(&canonical_secret_key(name)),
+            "{context}: {name} -> {foreign_key}: {msg}"
+        );
+        assert!(
+            !msg.contains(foreign_key) && !msg.contains(foreign_value),
+            "{context}: {name} -> {foreign_key} echoed in: {msg}"
+        );
+    }
+
+    /// Rewrites the on-disk manifest so that remote `name` references `secret_key` instead of
+    /// the key `add_remote` bound for it, the way a write to `remotes.yaml` would.
+    fn tamper_manifest_secret_key(path: &Path, name: &str, secret_key: &str) {
+        let on_disk = fs::read_to_string(path).unwrap();
+        let mut manifest: RemoteYamlManifest = serde_yaml_ng::from_str(&on_disk).unwrap();
+        manifest
+            .remotes
+            .get_mut(name)
+            .unwrap()
+            .secret_key = Some(secret_key.to_string());
+        fs::write(path, serde_yaml_ng::to_string(&manifest).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn resolve_api_key_refuses_a_foreign_secret_key_before_consulting_the_vault() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            secrets.clone(),
+        );
+        let bastion = store
+            .add_remote(add_request("bastion", "https://db.internal:28431", None))
+            .unwrap();
+        let other = store
+            .add_remote(add_request("other", "https://other.internal:28431", None))
+            .unwrap();
+        seed_foreign_secrets(&secrets);
+
+        // `add_remote` binds the canonical key of each remote, and that key keeps resolving.
+        assert_eq!(bastion.secret_key.as_deref(), Some("remote:bastion:api_key"));
+        assert_eq!(other.secret_key.as_deref(), Some("remote:other:api_key"));
+        assert_eq!(
+            store.resolve_api_key(&bastion).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
+
+        // Every foreign entry is present in the vault, so a lookup through one of them would
+        // hand that value out as the bearer key for `bastion`.
+        for (foreign_key, foreign_value) in FOREIGN_SECRETS {
+            let hijacked = RemoteHostConfig {
+                secret_key: Some(foreign_key.to_string()),
+                ..bastion.clone()
+            };
+            let err = store.resolve_api_key(&hijacked).unwrap_err();
+            assert_secret_key_refused(&err, "bastion", foreign_key, foreign_value, "resolve_api_key");
+
+            // Refused outright, even when a permitted env var could have supplied the key.
+            let hijacked = RemoteHostConfig {
+                api_key_env: Some("QDX_REMOTE_BASTION_KEY".into()),
+                secret_key: Some(foreign_key.to_string()),
+                ..bastion.clone()
+            };
+            let err = store.resolve_api_key(&hijacked).unwrap_err();
+            assert_secret_key_refused(
+                &err,
+                "bastion",
+                foreign_key,
+                foreign_value,
+                "resolve_api_key with api_key_env",
+            );
+        }
+        assert_foreign_secrets_intact(&secrets);
+
+        // A sibling remote's key is foreign in both directions.
+        let hijacked = RemoteHostConfig {
+            secret_key: Some("remote:bastion:api_key".into()),
+            ..other.clone()
+        };
+        let err = store.resolve_api_key(&hijacked).unwrap_err();
+        assert_secret_key_refused(
+            &err,
+            "other",
+            "remote:bastion:api_key",
+            "qdx_ak_supersecret123",
+            "sibling key",
+        );
+
+        // Only an exact match is accepted: whitespace, case and neighbouring keys are refused.
+        for near_miss in [
+            "remote:bastion:api_key ",
+            " remote:bastion:api_key",
+            "remote:bastion:api_key\n",
+            "Remote:bastion:api_key",
+            "remote:bastion:API_KEY",
+            "remote:bastion:api_keys",
+            "remote:bastion:api_key:old",
+            "remote:bastion:refresh_token",
+            "remote::api_key",
+            "remote:bastion",
+            "bastion:api_key",
+            "",
+        ] {
+            let hijacked = RemoteHostConfig {
+                secret_key: Some(near_miss.to_string()),
+                ..bastion.clone()
+            };
+            let err = store.resolve_api_key(&hijacked).unwrap_err();
+            assert!(matches!(err, QdxError::Config(_)), "{near_miss:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn tampered_manifest_secret_key_is_refused_without_touching_foreign_secrets() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            secrets.clone(),
+        );
+        let bastion = store
+            .add_remote(add_request("bastion", "https://db.internal:28431", None))
+            .unwrap();
+        store
+            .add_remote(add_request("other", "https://other.internal:28431", None))
+            .unwrap();
+        seed_foreign_secrets(&secrets);
+        let originals = store.list_remotes().unwrap();
+        assert_eq!(originals.len(), 2);
+        assert_eq!(
+            store.resolve_api_key(&bastion).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
+
+        // `bastion` re-bound to each foreign entry, then the sibling remote re-bound to the key
+        // of `bastion`.
+        let mut tampers: Vec<(&str, &str, &str)> = FOREIGN_SECRETS
+            .iter()
+            .map(|(key, value)| ("bastion", *key, *value))
+            .collect();
+        tampers.push(("other", "remote:bastion:api_key", "qdx_ak_supersecret123"));
+
+        for (name, foreign_key, foreign_value) in tampers {
+            tamper_manifest_secret_key(store.manifest_path(), name, foreign_key);
+
+            // Every path that reads the manifest refuses the document as a whole, so the config
+            // below never leaves the store; `resolve_api_key` refuses it on its own as well.
+            let refused = |context: &str, err: QdxError| {
+                assert_secret_key_refused(&err, name, foreign_key, foreign_value, context);
+            };
+            refused("load_manifest", store.load_manifest().unwrap_err());
+            refused("list_remotes", store.list_remotes().unwrap_err());
+            refused("get_remote", store.get_remote(name).unwrap_err());
+            refused("set_enabled", store.set_enabled(name, false).unwrap_err());
+            refused("remove_remote", store.remove_remote(name).unwrap_err());
+            refused(
+                "add_remote",
+                store
+                    .add_remote(AddRemoteHostRequest {
+                        replace: true,
+                        ..add_request(name, "https://db.internal:28431", None)
+                    })
+                    .unwrap_err(),
+            );
+            refused("import_yaml", store.import_yaml("version: 1\n", true).unwrap_err());
+            refused("export_yaml", store.export_yaml().unwrap_err());
+
+            let as_read = RemoteHostConfig {
+                secret_key: Some(foreign_key.to_string()),
+                ..originals
+                    .iter()
+                    .find(|r| r.name.as_str() == name)
+                    .unwrap()
+                    .clone()
+            };
+            refused("resolve_api_key", store.resolve_api_key(&as_read).unwrap_err());
+
+            // Nothing was read, overwritten (`add_remote --replace`) or deleted (`remove_remote`)
+            // on behalf of the tampered entry.
+            assert_foreign_secrets_intact(&secrets);
+            tamper_manifest_secret_key(store.manifest_path(), name, &canonical_secret_key(name));
+        }
+
+        // With the bound keys restored, the manifest is usable again.
+        assert_eq!(store.list_remotes().unwrap().len(), 2);
+        let restored = store.get_remote("bastion").unwrap();
+        assert_eq!(
+            store.resolve_api_key(&restored).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
     }
 }
