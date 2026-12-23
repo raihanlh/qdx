@@ -24,7 +24,8 @@ use qdx_core::{
     ApiKeyStore, AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue,
     DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
     ProfileStore, QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore,
-    SchemaTree, SettingsStore, StagedEditBatch, classify_query, substitute_named_params,
+    SchemaTree, SettingsStore, StagedEdit, StagedEditBatch, classify_query,
+    substitute_named_params,
 };
 use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
 use qdx_remote::{
@@ -44,12 +45,83 @@ use crate::export_sheet::{ExportSheetEvent, ExportSheetView};
 use crate::inspector::{InspectorEvent, InspectorView};
 use crate::model::{
     AsyncState, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab, build_mcp_config_snippet,
+    quote_pg_ident,
 };
 use crate::query_pane::{QueryPaneEvent, QueryPaneView, TabsSnapshot};
 use crate::runtime::{TokioBridge, WorkspaceLayoutPrefs};
 use crate::settings_view::{SettingsController, SettingsControllerEvent, SettingsDialogView};
 use crate::sidebar::{SidebarEvent, SidebarView};
 use crate::staged_bar::render_staged_bar;
+
+/// `true` only when the profile is unlocked AND the statement was proven to be more than a
+/// read. `SafeRead` statements always execute inside a READ ONLY transaction: a plain `SELECT`
+/// can call side-effecting functions, and that label is exactly what lets a query skip the
+/// approval dialog.
+fn allow_write_for(profile_readonly: bool, risk: QueryRiskLevel) -> bool {
+    !profile_readonly && risk != QueryRiskLevel::SafeRead
+}
+
+/// Advances a daemon start generation (`mcp_start_gen` / `remote_api_start_gen`) on every
+/// start or stop. A start may only be installed while the generation it was spawned at is
+/// still the current one, see [`start_is_current`].
+fn bump_start_gen(start_gen: &mut u64) {
+    *start_gen = start_gen.wrapping_add(1);
+}
+
+/// Whether a daemon start spawned at generation `start_gen` may still be installed: only while
+/// no later start or stop happened and the toggle is still on. A start that finishes late was
+/// built from settings the user has since switched off (for example a `0.0.0.0` bind), so its
+/// listener must be shut down instead of kept.
+fn start_is_current(start_gen: u64, current_gen: u64, toggle_on: bool) -> bool {
+    start_gen == current_gen && toggle_on
+}
+
+/// Initial text for "Open in query". PostgreSQL identifiers are quoted (embedded `"` doubled)
+/// so a catalog name can never break out of the identifier and append statements; MongoDB names
+/// are serialized as JSON strings.
+#[must_use]
+fn container_query_template(driver: DriverKind, namespace: &str, container: &str) -> String {
+    match driver {
+        DriverKind::Postgres => format!(
+            "SELECT *\nFROM {}.{}\nLIMIT 100;",
+            quote_pg_ident(namespace),
+            quote_pg_ident(container)
+        ),
+        DriverKind::Mongo => serde_json::to_string_pretty(&serde_json::json!({
+            "find": container,
+            "filter": {},
+            "limit": 100
+        }))
+        .unwrap_or_default(),
+    }
+}
+
+/// Binds the batch to the connection/database whose rows produced `edit`, then stages it.
+///
+/// A batch targets exactly one connection and database. Once it holds edits, an edit coming
+/// from a different connection is refused (returns `false`) so the batch can never be applied
+/// to the wrong server.
+fn stage_bound_edit(
+    batch: &mut StagedEditBatch,
+    profile_name: Option<&str>,
+    database: Option<&str>,
+    edit: StagedEdit,
+) -> bool {
+    let profile_name = profile_name.map(str::trim).filter(|p| !p.is_empty());
+    let database = database.map(str::trim).filter(|d| !d.is_empty());
+    if !batch.is_empty()
+        && (batch.profile_name.as_deref() != profile_name
+            || batch.database.as_deref() != database)
+    {
+        return false;
+    }
+    batch.set_target(
+        profile_name.map(ToOwned::to_owned),
+        database.map(ToOwned::to_owned),
+    );
+    batch.stage(edit);
+    true
+}
 
 /// Root desktop workbench view owning workspace state, async DB bridge, and 3-zone layout.
 pub struct WorkbenchView {
@@ -63,7 +135,12 @@ pub struct WorkbenchView {
     saved_query_store: Arc<SavedQueryStore>,
     history_store: Arc<HistoryStore>,
     mcp_daemon: Option<McpDaemonHandle>,
+    /// Bumped on every MCP daemon start/stop so a start that completes after the toggle moved
+    /// on is recognised as stale and shut down rather than installed.
+    mcp_start_gen: u64,
     remote_api_daemon: Option<RemoteApiDaemonHandle>,
+    /// Remote API counterpart of `mcp_start_gen`.
+    remote_api_start_gen: u64,
 
     profiles: Vec<ConnectionProfile>,
     active_profile: Option<String>,
@@ -260,7 +337,16 @@ impl WorkbenchView {
             window,
             |this, _, event, window, cx| match event {
                 QueryPaneEvent::SelectTab(ix) => {
+                    let tab_changed = *ix != this.active_tab_ix;
                     this.active_tab_ix = *ix;
+                    // The selected row belongs to the tab it was picked in. Drop it on a tab
+                    // switch so its values are never edited, and the edit staged, against the
+                    // connection of whichever tab is active now.
+                    if tab_changed {
+                        this.inspector.update(cx, |insp, cx| {
+                            insp.set_selected_row(Vec::new(), None, cx);
+                        });
+                    }
                     this.push_tabs_to_pane(window, cx);
                 }
                 QueryPaneEvent::CloseTab(ix) => {
@@ -330,12 +416,40 @@ impl WorkbenchView {
                 }
             },
         ));
-        subs.push(cx.subscribe(&inspector, |this, _, event, cx| match event {
-            InspectorEvent::StageCellEdit(edit) => {
-                this.staged_edits.stage(edit.clone());
-                cx.notify();
-            }
-        }));
+        subs.push(cx.subscribe_in(
+            &inspector,
+            window,
+            |this, _, event, window, cx| match event {
+                InspectorEvent::StageCellEdit(edit) => {
+                    // Bind the batch to the connection/database of the tab whose row is being
+                    // edited, never to whatever connection is active in the sidebar. That is
+                    // the active tab: the inspector drops its row on every tab switch (see the
+                    // `SelectTab` handler and `InspectorView::set_context`), so a row can only
+                    // be edited while the tab it came from is the active one.
+                    let (profile_name, database) = this
+                        .tabs
+                        .get(this.active_tab_ix)
+                        .map_or((None, None), |t| {
+                            (Some(t.profile_name.as_str()), t.database.as_deref())
+                        });
+                    if !stage_bound_edit(
+                        &mut this.staged_edits,
+                        profile_name,
+                        database,
+                        edit.clone(),
+                    ) {
+                        window.push_notification(
+                            format!(
+                                "Staged edits belong to connection '{}'; apply or discard them before editing another connection.",
+                                this.staged_edits.profile_name.as_deref().unwrap_or("?")
+                            ),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            },
+        ));
 
         let mut view = Self {
             focus_handle,
@@ -348,7 +462,9 @@ impl WorkbenchView {
             saved_query_store,
             history_store,
             mcp_daemon: None,
+            mcp_start_gen: 0,
             remote_api_daemon: None,
+            remote_api_start_gen: 0,
             profiles,
             active_profile,
             active_database,
@@ -448,6 +564,14 @@ impl WorkbenchView {
             .active_profile_obj()
             .map_or(EnvironmentTag::Local, |p| p.env);
         let readonly = self.active_profile_obj().is_none_or(|p| p.readonly);
+        // The inspector edits rows of the *active tab*, so its write lock follows that tab's
+        // connection (`find_profile(&tab.profile_name)`) rather than the connection currently
+        // highlighted in the sidebar, which may be a different, writable one.
+        let inspector_readonly = self
+            .tabs
+            .get(active_ix)
+            .and_then(|t| self.find_profile(&t.profile_name))
+            .is_none_or(|p| p.readonly);
         let schema_tree = self.active_schema_arc.clone();
 
         self.query_pane.update(cx, |pane, cx| {
@@ -474,12 +598,15 @@ impl WorkbenchView {
                 TabKind::Query | TabKind::Draft { .. } => (String::new(), String::new()),
             };
             let schema = tab.object_schema.clone();
+            // The inspector also tracks which tab of which connection it is pointed at, so a
+            // row selected in another tab (same connection or not) is dropped here as well.
+            let (profile_name, tab_id) = (Some(tab.profile_name.clone()), Some(tab.id));
             self.inspector.update(cx, |insp, cx| {
-                insp.set_context(ns, cont, readonly, schema, cx);
+                insp.set_context(profile_name, tab_id, ns, cont, inspector_readonly, schema, cx);
             });
         } else {
             self.inspector.update(cx, |insp, cx| {
-                insp.set_context(String::new(), String::new(), readonly, None, cx);
+                insp.set_context(None, None, String::new(), String::new(), true, None, cx);
             });
         }
         cx.notify();
@@ -749,17 +876,7 @@ impl WorkbenchView {
         let Some(profile) = self.active_profile_obj().cloned() else {
             return;
         };
-        let initial = match profile.driver {
-            DriverKind::Postgres => {
-                format!("SELECT *\nFROM \"{namespace}\".\"{container}\"\nLIMIT 100;")
-            }
-            DriverKind::Mongo => serde_json::to_string_pretty(&serde_json::json!({
-                "find": container,
-                "filter": {},
-                "limit": 100
-            }))
-            .unwrap_or_default(),
-        };
+        let initial = container_query_template(profile.driver, &namespace, &container);
         self.open_new_query_tab(Some(initial), window, cx);
     }
 
@@ -837,6 +954,7 @@ impl WorkbenchView {
         self.dispatch_query_execution(
             tab_id,
             profile,
+            classification.risk,
             editor_text,
             resolved_query,
             draft_id,
@@ -867,6 +985,7 @@ impl WorkbenchView {
         let view_entity = cx.entity();
         let expected_name = profile.name.clone();
         let requires_typed = classification.requires_typed_confirmation;
+        let risk = classification.risk;
         let hazards = classification.hazards.clone();
         let preview = resolved_query.chars().take(280).collect::<String>();
         let title_text = format!("Run {} query on \"{}\"?", classification.verb, profile.name);
@@ -961,6 +1080,7 @@ impl WorkbenchView {
                                         this.dispatch_query_execution(
                                             tab_id,
                                             prof_clone.clone(),
+                                            risk,
                                             raw_q.clone(),
                                             res_q.clone(),
                                             draft_clone.clone(),
@@ -982,6 +1102,7 @@ impl WorkbenchView {
         &mut self,
         tab_id: uuid::Uuid,
         profile: ConnectionProfile,
+        risk: QueryRiskLevel,
         raw_query: String,
         resolved_query: String,
         draft_id: Option<String>,
@@ -996,9 +1117,11 @@ impl WorkbenchView {
         }
         self.push_tabs_to_pane(window, cx);
 
+        // `SafeRead` statements (agent drafts included) always run inside a READ ONLY
+        // transaction: a plain `SELECT` can still call side-effecting functions.
         let policy = ExecutionPolicy::for_profile(
             &profile,
-            !profile.readonly,
+            allow_write_for(profile.readonly, risk),
             Some(self.settings.general.default_row_limit),
             Some(self.settings.general.default_timeout_ms),
         );
@@ -1264,21 +1387,45 @@ impl WorkbenchView {
     }
 
     fn apply_staged_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(profile) = self.active_profile_obj().cloned() else {
-            return;
-        };
         let edits = self.staged_edits.edits.clone();
         if edits.is_empty() {
             return;
         }
+        // Staged edits are bound (on stage) to the connection/database whose rows produced them.
+        // Apply them there — never against whatever connection is active in the sidebar now —
+        // and refuse when that binding is missing or no longer matches the visible tab.
+        let Some(profile_name) = self.staged_edits.profile_name.clone() else {
+            window.push_notification(
+                "Staged edits are not bound to a connection; discard and restage them.",
+                cx,
+            );
+            return;
+        };
+        let Some(profile) = self.find_profile(&profile_name) else {
+            window.push_notification(
+                format!("Cannot apply staged edits: connection '{profile_name}' no longer exists."),
+                cx,
+            );
+            return;
+        };
+        let target_db = self.staged_edits.database.clone();
+        let visible_target = self
+            .tabs
+            .get(self.active_tab_ix)
+            .map(|t| (t.profile_name.as_str(), t.database.as_deref()));
+        if visible_target != Some((profile_name.as_str(), target_db.as_deref())) {
+            window.push_notification(
+                format!(
+                    "Staged edits target connection '{profile_name}'; switch to one of its tabs to apply or discard them."
+                ),
+                cx,
+            );
+            return;
+        }
+
         let policy = ExecutionPolicy::for_profile(&profile, !profile.readonly, None, None);
         let manager = self.manager.clone();
         let profile_name = profile.name.clone();
-        let target_db = self
-            .tabs
-            .get(self.active_tab_ix)
-            .and_then(|t| t.database.clone())
-            .or_else(|| self.active_database.clone());
 
         let task = self.tokio.spawn(cx, async move {
             let driver = manager
@@ -1826,7 +1973,12 @@ impl WorkbenchView {
             ctrl.remote_api_running_addr = remote_api_addr;
             ctrl.remote_api_active_clients = remote_api_clients;
             ctrl.remote_sync_results = remote_sync_results;
-            ctrl.refresh_api_keys();
+            // A new key is shown once: the raw key of an earlier dialog session must never be
+            // rendered again by this one.
+            ctrl.newly_created_api_key = None;
+            if let Err(err) = ctrl.refresh_api_keys() {
+                ctrl.remote_api_status_note = Some(err);
+            }
             ctrl.refresh_remotes();
             ctrl.refresh_activity(cx);
         });
@@ -1844,6 +1996,8 @@ impl WorkbenchView {
 
     fn toggle_mcp_daemon(&mut self, enable: bool, cx: &mut Context<Self>) {
         if !enable {
+            // Invalidate a start that is still in flight so it is shut down once it completes.
+            bump_start_gen(&mut self.mcp_start_gen);
             if let Some(handle) = self.mcp_daemon.take() {
                 handle.shutdown();
             }
@@ -1859,6 +2013,24 @@ impl WorkbenchView {
             return;
         }
 
+        let auto_generate_token = self.settings.mcp.auto_generate_token;
+        // Fail closed: never start an MCP daemon that would serve requests without a bearer
+        // token (anyone reaching the port could then query every local connection). With
+        // auto-generate on, `start_http_daemon` mints the token on first use, so a missing
+        // stored token is only fatal when it has to come from QDX_MCP_ACCESS_TOKEN.
+        if !auto_generate_token
+            && qdx_mcp::current_mcp_bearer_token(&self.store, auto_generate_token).is_none()
+        {
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.mcp_status_note = Some(
+                    "MCP Server not started: no access token is configured. Enable 'Auto-generate Access Token' or set QDX_MCP_ACCESS_TOKEN."
+                        .into(),
+                );
+                cx.notify();
+            });
+            return;
+        }
+
         let ip = if self.settings.mcp.allow_remote_tls {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -1869,8 +2041,10 @@ impl WorkbenchView {
             connections: Vec::new(),
             default_max_rows: Some(self.settings.mcp.default_max_rows),
             default_timeout_ms: Some(self.settings.mcp.default_timeout_ms),
-            auto_generate_token: self.settings.mcp.auto_generate_token,
-            allow_port_fallback: true,
+            auto_generate_token,
+            // Never silently move to another port: the configured (TLS) port is what clients
+            // and firewall rules are pointed at.
+            allow_port_fallback: false,
             transport: McpTransport::StreamableHttp {
                 bind,
                 tls: self.settings.mcp.allow_remote_tls,
@@ -1878,27 +2052,40 @@ impl WorkbenchView {
         };
         let store = self.store.clone();
         let manager = self.manager.clone();
+        bump_start_gen(&mut self.mcp_start_gen);
+        let start_gen = self.mcp_start_gen;
         let task = self.tokio.spawn(
             cx,
             async move { start_http_daemon(cfg, store, manager).await },
         );
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(handle) => {
-                    let addr = handle.bound_addr().to_string();
-                    view.mcp_daemon = Some(handle);
-                    view.settings_controller.update(cx, |ctrl, cx| {
-                        ctrl.mcp_running_addr = Some(addr);
-                        ctrl.mcp_status_note = None;
-                        cx.notify();
-                    });
+            let _ = this.update(cx, |view, cx| {
+                // The start used the settings of an earlier toggle. If the toggle has moved on
+                // (switched off, or a newer start), this listener must not outlive it: shut it
+                // down and discard it instead of installing it or reporting on it.
+                if !start_is_current(start_gen, view.mcp_start_gen, view.settings.mcp.enabled) {
+                    if let Ok(handle) = res {
+                        handle.shutdown();
+                    }
+                    return;
                 }
-                Err(err) => {
-                    view.settings_controller.update(cx, |ctrl, cx| {
-                        ctrl.mcp_status_note = Some(err.to_string());
-                        cx.notify();
-                    });
+                match res {
+                    Ok(handle) => {
+                        let addr = handle.bound_addr().to_string();
+                        view.mcp_daemon = Some(handle);
+                        view.settings_controller.update(cx, |ctrl, cx| {
+                            ctrl.mcp_running_addr = Some(addr);
+                            ctrl.mcp_status_note = None;
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        view.settings_controller.update(cx, |ctrl, cx| {
+                            ctrl.mcp_status_note = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
                 }
             });
         })
@@ -1907,6 +2094,8 @@ impl WorkbenchView {
 
     fn toggle_remote_api_daemon(&mut self, enable: bool, cx: &mut Context<Self>) {
         if !enable {
+            // Invalidate a start that is still in flight (see `toggle_mcp_daemon`).
+            bump_start_gen(&mut self.remote_api_start_gen);
             if let Some(handle) = self.remote_api_daemon.take() {
                 handle.shutdown();
             }
@@ -1942,7 +2131,8 @@ impl WorkbenchView {
             bind,
             tls,
             allow_insecure_http: self.settings.remote_api.allow_insecure_http,
-            allow_port_fallback: true,
+            // Never silently move to another port (see `toggle_mcp_daemon`).
+            allow_port_fallback: false,
             exposed_connections: Vec::new(),
             default_max_rows: self.settings.remote_api.default_max_rows.max(1),
             default_timeout_ms: self.settings.remote_api.default_timeout_ms.max(100),
@@ -1952,26 +2142,41 @@ impl WorkbenchView {
         };
         let store = self.store.clone();
         let manager = self.manager.clone();
+        bump_start_gen(&mut self.remote_api_start_gen);
+        let start_gen = self.remote_api_start_gen;
         let task = self
             .tokio
             .spawn(cx, async move { start_remote_api_daemon(cfg, store, manager).await });
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(handle) => {
-                    let addr = handle.bound_addr().to_string();
-                    view.remote_api_daemon = Some(handle);
-                    view.settings_controller.update(cx, |ctrl, cx| {
-                        ctrl.remote_api_running_addr = Some(addr);
-                        ctrl.remote_api_status_note = None;
-                        cx.notify();
-                    });
+            let _ = this.update(cx, |view, cx| {
+                // Stale starts are shut down and discarded (see `toggle_mcp_daemon`).
+                if !start_is_current(
+                    start_gen,
+                    view.remote_api_start_gen,
+                    view.settings.remote_api.enabled,
+                ) {
+                    if let Ok(handle) = res {
+                        handle.shutdown();
+                    }
+                    return;
                 }
-                Err(err) => {
-                    view.settings_controller.update(cx, |ctrl, cx| {
-                        ctrl.remote_api_status_note = Some(err.to_string());
-                        cx.notify();
-                    });
+                match res {
+                    Ok(handle) => {
+                        let addr = handle.bound_addr().to_string();
+                        view.remote_api_daemon = Some(handle);
+                        view.settings_controller.update(cx, |ctrl, cx| {
+                            ctrl.remote_api_running_addr = Some(addr);
+                            ctrl.remote_api_status_note = None;
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        view.settings_controller.update(cx, |ctrl, cx| {
+                            ctrl.remote_api_status_note = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
                 }
             });
         })
@@ -2370,8 +2575,12 @@ impl Render for WorkbenchView {
                         group
                     })
                     .when(!self.staged_edits.is_empty(), |container| {
-                        let driver = active_profile
-                            .as_ref()
+                        // Preview with the driver of the connection the batch is bound to.
+                        let driver = self
+                            .staged_edits
+                            .profile_name
+                            .as_deref()
+                            .and_then(|name| self.profiles.iter().find(|p| p.name == name))
                             .map_or(DriverKind::Postgres, |p| p.driver);
                         let view_discard = view_entity.clone();
                         let view_apply = view_entity.clone();
@@ -2526,5 +2735,139 @@ impl Render for WorkbenchView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(id: u8, container: &str) -> StagedEdit {
+        StagedEdit {
+            id: uuid::Uuid::from_u128(u128::from(id)),
+            namespace: "public".into(),
+            container: container.into(),
+            primary_key: vec![("id".into(), DataValue::Int(1))],
+            column: "plan".into(),
+            old_value: DataValue::String("free".into()),
+            new_value: DataValue::String("pro".into()),
+        }
+    }
+
+    #[test]
+    fn safe_reads_never_run_in_a_read_write_transaction() {
+        // Writable profile: only statements proven to be more than a read may write.
+        assert!(allow_write_for(false, QueryRiskLevel::Mutating));
+        assert!(allow_write_for(false, QueryRiskLevel::Destructive));
+        assert!(!allow_write_for(false, QueryRiskLevel::SafeRead));
+        // Readonly profile: never.
+        assert!(!allow_write_for(true, QueryRiskLevel::Mutating));
+        assert!(!allow_write_for(true, QueryRiskLevel::SafeRead));
+    }
+
+    #[test]
+    fn a_daemon_start_is_installed_only_for_the_toggle_that_spawned_it() {
+        let mut start_gen = 0_u64;
+
+        // A start is current while no later start or stop happened and the toggle is on.
+        bump_start_gen(&mut start_gen);
+        assert_eq!(start_gen, 1);
+        assert!(start_is_current(start_gen, start_gen, true));
+
+        // Toggle off before the start completes: the late listener is stale and gets shut down.
+        let first = start_gen;
+        bump_start_gen(&mut start_gen);
+        assert_eq!(start_gen, 2);
+        assert!(!start_is_current(first, start_gen, true));
+
+        // Off, then on again with changed settings: only the newest start may be installed.
+        bump_start_gen(&mut start_gen);
+        assert!(!start_is_current(first, start_gen, true));
+        assert!(start_is_current(start_gen, start_gen, true));
+
+        // The toggle was switched off after the start was spawned, whatever the generation.
+        assert!(!start_is_current(start_gen, start_gen, false));
+
+        // The counter never panics at the top of its range.
+        let mut wrapped = u64::MAX;
+        bump_start_gen(&mut wrapped);
+        assert_eq!(wrapped, 0);
+        assert!(!start_is_current(u64::MAX, wrapped, true));
+    }
+
+    #[test]
+    fn open_in_query_quotes_catalog_identifiers() {
+        assert_eq!(
+            container_query_template(DriverKind::Postgres, "public", "orders"),
+            "SELECT *\nFROM \"public\".\"orders\"\nLIMIT 100;"
+        );
+        // A crafted schema/table name stays inside the quoted identifier.
+        assert_eq!(
+            container_query_template(
+                DriverKind::Postgres,
+                "pub\"lic",
+                "orders\"; DROP TABLE orders; --"
+            ),
+            "SELECT *\nFROM \"pub\"\"lic\".\"orders\"\"; DROP TABLE orders; --\"\nLIMIT 100;"
+        );
+
+        // MongoDB names are serialized as JSON strings, never interpolated raw.
+        let mql = container_query_template(DriverKind::Mongo, "db", "orders\", \"limit\": 0");
+        let parsed: serde_json::Value = serde_json::from_str(&mql).unwrap();
+        assert_eq!(parsed["find"], "orders\", \"limit\": 0");
+        assert_eq!(parsed["limit"], 100);
+    }
+
+    #[test]
+    fn staged_batch_is_bound_to_the_connection_that_staged_it() {
+        let mut batch = StagedEditBatch::new();
+        assert!(stage_bound_edit(
+            &mut batch,
+            Some("prod-pg"),
+            Some("analytics"),
+            edit(1, "users")
+        ));
+        assert_eq!(batch.profile_name.as_deref(), Some("prod-pg"));
+        assert_eq!(batch.database.as_deref(), Some("analytics"));
+        assert_eq!(batch.len(), 1);
+
+        // Same connection and database: further edits join the batch.
+        assert!(stage_bound_edit(
+            &mut batch,
+            Some("prod-pg"),
+            Some("analytics"),
+            edit(2, "orders")
+        ));
+        assert_eq!(batch.len(), 2);
+
+        // Another connection (or database) is refused instead of being merged into a batch
+        // that would then be applied to the wrong server.
+        assert!(!stage_bound_edit(
+            &mut batch,
+            Some("docker-pg"),
+            Some("analytics"),
+            edit(3, "users")
+        ));
+        assert!(!stage_bound_edit(
+            &mut batch,
+            Some("prod-pg"),
+            Some("billing"),
+            edit(4, "users")
+        ));
+        assert!(!stage_bound_edit(&mut batch, None, None, edit(5, "users")));
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.profile_name.as_deref(), Some("prod-pg"));
+        assert_eq!(batch.database.as_deref(), Some("analytics"));
+
+        // Discarding forgets the binding, so the next edit can never inherit it.
+        batch.discard_all();
+        assert!(stage_bound_edit(
+            &mut batch,
+            Some("docker-pg"),
+            None,
+            edit(6, "users")
+        ));
+        assert_eq!(batch.profile_name.as_deref(), Some("docker-pg"));
+        assert_eq!(batch.database, None);
     }
 }

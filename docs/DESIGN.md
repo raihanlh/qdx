@@ -95,7 +95,7 @@ All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable
    - **MCP Settings Page:**
      - *MCP Server:* `Enable MCP Server` toggle, live status row (`MCP Server is Running on 127.0.0.1:28430`, connected client count, **`Activity`** log drawer), and `Preferred Port` numeric input (`28430`, unassigned by IANA and outside OS ephemeral ranges, with automatic next-port fallback if already bound).
      - *Security:* `Allow remote access (TLS)` toggle (OFF by default — binds strictly to `127.0.0.1`; enabling unlocks **`Export Certificate…`** for self-signed TLS on remote clients) and `Approval needed for unsafe query` toggle (ON by default — enforces human review / `AlertDialog` approval for unsafe queries).
-     - *Client Setup:* `Auto-generate Access Token for qdx-mcp` toggle (rotates a local bearer token on startup stored in the **OS Keychain**; disabling uses `QDX_MCP_ACCESS_TOKEN`), one-click **Add / Remove** buttons for local coding agents (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Others…**), and **`Manual Setup…`** for copying JSON/CLI snippets.
+     - *Client Setup:* `Auto-generate Access Token for qdx-mcp` toggle (generates a local bearer token stored in the **OS Keychain** and keeps it across restarts; disabling uses `QDX_MCP_ACCESS_TOKEN`), one-click **Add / Remove** buttons for local coding agents (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Others…**), and **`Manual Setup…`** for copying JSON/CLI snippets.
 
 ---
 
@@ -104,9 +104,14 @@ All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable
 The CLI shares the same TOML profiles and keychain credentials as the GUI:
 
 ```bash
-# Manage connection profiles (secrets stored in OS keychain, never plaintext TOML)
-qdx connections add prod-pg --driver postgres --uri "postgres://readonly@db.example.com:5432/app" --read-only --env prod
-qdx connections add local-mongo --driver mongo --uri "mongodb://localhost:27017/events" --env local
+# Manage connection profiles (secrets stored in OS keychain, never plaintext TOML).
+# TLS: with no --tls flag and no `sslmode=` URI parameter, a profile is saved with
+# `require` (encrypted, never downgraded to plaintext) -- or `verify-full` for --env prod,
+# which additionally validates the server certificate and host name. Pass `--tls prefer`
+# only for loopback/dev servers without TLS or other trusted networks: it silently falls
+# back to a plaintext connection when the server refuses TLS.
+qdx connections add prod-pg --driver postgres --uri "postgres://readonly@db.example.com:5432/app" --read-only --env prod --tls verify-full
+qdx connections add local-mongo --driver mongo --uri "mongodb://localhost:27017/events" --env local --tls prefer
 qdx connections list
 
 # Import connections from a local DBeaver workspace (reads data-sources.json;
@@ -135,16 +140,18 @@ qdx draft list
 qdx draft run <draft-id>   # prompts for confirmation on dangerous queries; fails (exit 3) non-interactively
 ```
 
+`--tls` accepts `prefer`, `require`, `disable`, or `verify-full` (a `sslmode=` URI parameter is also honoured, and `--tls` takes precedence over it). When neither is given, a new profile is saved with `require` — or `verify-full` when `--env prod` is set. `require` encrypts the connection but does not validate the server certificate; `verify-full` also verifies the certificate chain and host name; `prefer` is the only mode that silently falls back to plaintext when the server refuses TLS, so keep `--tls verify-full` explicit on production profiles as shown above.
+
 Exit codes: `0` success, `1` query/runtime error, `2` usage/config error, `3` blocked by read-only policy.
 
 ---
 
 ## 5. MCP Server Design (`qdx mcp`)
 
-`qdx mcp` exposes database context to AI coding agents via `rmcp` over `stdio` (default) or a local Streamable HTTP daemon (`127.0.0.1:28430`, unassigned by IANA and outside macOS/Linux ephemeral ranges, configurable in **Settings → MCP** with automatic next-port fallback if bound):
+`qdx mcp` exposes database context to AI coding agents via `rmcp` over `stdio` (the default, keyless transport) or a local Streamable HTTP daemon (`127.0.0.1:28430`, unassigned by IANA and outside macOS/Linux ephemeral ranges, configurable in **Settings → MCP** with automatic next-port fallback if bound):
 
-- **Local-First Auth & TLS:** When the local HTTP daemon is enabled, `qdx` binds strictly to `127.0.0.1` by default and auto-rotates a bearer token stored in the **OS Keychain** (`QDX_MCP_ACCESS_TOKEN` env fallback when auto-generation is off). Remote access is opt-in via **Allow remote access (TLS)** (`--tls`) with an exportable self-signed certificate.
-- **One-Click Client Setup & Activity Log:** `qdx mcp install <claude-code|codex|cursor|antigravity>` (and the **Settings → MCP** buttons) writes/removes local MCP entries safely, while the **Activity** log records timestamped tool calls, targets, and latencies.
+- **Local-First Auth & TLS:** When the local HTTP daemon is enabled, `qdx` binds strictly to `127.0.0.1` by default and authenticates clients with a bearer token generated once and stored in the **OS Keychain** (`QDX_MCP_ACCESS_TOKEN` env fallback when auto-generation is off); it is kept across restarts and is not revoked when a client install is removed. Remote access is opt-in via **Allow remote access (TLS)** (`--tls`) with an exportable self-signed certificate.
+- **One-Click Client Setup & Activity Log:** `qdx mcp install <claude-code|codex|cursor|antigravity>` (and the **Settings → MCP** buttons) writes/removes local MCP entries safely, while the **Activity** log records timestamped tool calls, targets, and latencies. Installs default to the keyless `stdio` transport; opting into `qdx mcp install … --transport http` (or installing from **Settings → MCP** while the HTTP server is enabled) embeds a plaintext copy of the bearer token in the client configuration file — see section 7.
 
 **Policy:** Every non-dangerous `qdx` capability is exposed through `qdx mcp`, while dangerous tools are never registered and cannot be invoked over MCP.
 
@@ -184,6 +191,8 @@ The following operations are **never exposed as MCP tools** and are rejected by 
 
 ### Client Integration Example
 
+The default client integration is the keyless `stdio` transport — the generated entry contains only the `qdx mcp` command and no bearer token:
+
 ```json
 {
   "mcpServers": {
@@ -214,7 +223,9 @@ The following operations are **never exposed as MCP tools** and are rejected by 
    - No analytics, crash uploads, update beacons, or external license servers.
    - Network traffic occurs strictly to configured databases (and optional localhost `127.0.0.1` / opt-in TLS MCP daemon).
 2. **In-Memory & On-Disk Secret Pipeline:**
-   - Passwords, SSH passphrases, and MCP tokens live exclusively in the **OS Keychain** (`keyring`), never in `connections.toml` or `settings.toml`.
+   - Passwords, SSH passphrases, and the canonical MCP access token live exclusively in the **OS Keychain** (`keyring`), never in `connections.toml` or `settings.toml`.
+   - **MCP client installs — `stdio` by default, keyless:** `qdx mcp install <client>` (and the **Settings → MCP** buttons while the HTTP server is off) writes only the `qdx mcp` command, so no token leaves the Keychain.
+   - **Opt-in exception — `--transport http`:** `qdx mcp install <client> --transport http` (or installing from **Settings → MCP** while the HTTP server is enabled) embeds a `0600` plaintext copy of the active MCP bearer token (`Authorization: Bearer …`) in the third-party client configuration file — e.g. `~/.claude.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`. The token is not rotated by restarts and is not revoked when the entry is removed, so treat those files as secrets: never commit them to dotfiles repositories or sync them through public or shared channels.
    - Local config directories enforce `0700` and files enforce `0600` on Unix.
    - All secrets are wrapped in `secrecy::SecretString` (`zeroize` on drop) with redacted `Debug`/`Display` implementations.
    - Connection URIs pass through `RedactedUri`, scrubbing `user:password@` and query-parameter tokens before entering `tracing` logs, CLI stderr, UI status bars, or error messages.

@@ -32,6 +32,8 @@ pub async fn probe_healthz(
     install_rustls_ring_provider();
     let mut builder = Client::builder()
         .use_rustls_tls()
+        // Never follow redirects: the healthcheck must be answered by the configured host.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(timeout_ms.max(100)));
 
     if let Some(ca_path) = ca_cert_path {
@@ -85,6 +87,9 @@ impl HttpRemoteConnector {
         install_rustls_ring_provider();
         let mut builder = Client::builder()
             .use_rustls_tls()
+            // Never follow redirects: a remote host must not be able to point this client and
+            // its bearer token at an origin of its choosing.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60));
 
         if let Some(ref ca_path) = remote.ca_cert_path
@@ -193,16 +198,28 @@ impl HttpRemoteDriver {
     }
 }
 
+/// Largest successful response body the client buffers before parsing it.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest error body the client buffers. A body beyond either cap is refused instead of being
+/// read to its end, so a remote host cannot exhaust the memory of the desktop, CLI or MCP
+/// process with one huge answer.
+const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
+
 async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
+    let limit = if status.is_success() {
+        MAX_RESPONSE_BYTES
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
+    let body = read_body_bounded(resp, limit).await?;
     if status.is_success() {
-        return resp
-            .json::<T>()
-            .await
-            .map_err(|err| QdxError::Serialization(format!("invalid remote JSON response: {err}")));
+        return serde_json::from_slice::<T>(&body).map_err(|err| {
+            QdxError::Serialization(format!("invalid remote JSON response: {err}"))
+        });
     }
 
-    let raw_text = resp.text().await.unwrap_or_default();
+    let raw_text = String::from_utf8_lossy(&body);
     if let Ok(err_body) = serde_json::from_str::<ApiErrorResponse>(&raw_text) {
         return Err(err_body.into_qdx_error(status));
     }
@@ -216,6 +233,28 @@ async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> Result
         message: msg,
     }
     .into_qdx_error(status))
+}
+
+/// Reads at most `limit` bytes of the body, refusing a larger one before buffering it: a
+/// `Content-Length` above the cap is rejected up front, and a body of unknown length (or one
+/// that lies about its length) is cut off as soon as its streamed chunks add up past the cap.
+async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let too_large =
+        || QdxError::Connection(format!("remote API response body exceeds the {limit}-byte limit"));
+    let max = u64::try_from(limit).unwrap_or(u64::MAX);
+    if resp.content_length().is_some_and(|len| len > max) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        QdxError::Connection(format!("failed reading the remote response body: {err}"))
+    })? {
+        if chunk.len() > limit - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[async_trait]
@@ -384,5 +423,203 @@ impl DatabaseDriver for HttpRemoteDriver {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn too_large(err: &QdxError) -> bool {
+        matches!(err, QdxError::Connection(message) if message.contains("exceeds the"))
+    }
+
+    /// Serves one raw HTTP/1.1 response to the next client that connects and returns the URL
+    /// to request it from.
+    async fn one_shot_http(response: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Drain the request head before answering.
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        format!("http://{addr}/")
+    }
+
+    async fn get(url: &str) -> reqwest::Response {
+        reqwest::Client::new().get(url).send().await.unwrap()
+    }
+
+    /// Response with a chunked body, so the client cannot know its length up front.
+    fn chunked(status: &str, body: &[u8]) -> String {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        for chunk in body.chunks(16 * 1024) {
+            response.push_str(&format!("{:x}\r\n", chunk.len()));
+            response.push_str(std::str::from_utf8(chunk).unwrap());
+            response.push_str("\r\n");
+        }
+        response.push_str("0\r\n\r\n");
+        response
+    }
+
+    #[tokio::test]
+    async fn decode_response_maps_success_and_error_bodies() {
+        let ok = reqwest::Response::from(axum::http::Response::new(
+            r#"{"status":"ok","version":"1"}"#.to_string(),
+        ));
+        let decoded: HealthzResponse = decode_response(ok).await.unwrap();
+        assert_eq!(decoded.status, "ok");
+
+        let invalid = reqwest::Response::from(axum::http::Response::new("not json".to_string()));
+        assert!(matches!(
+            decode_response::<HealthzResponse>(invalid).await,
+            Err(QdxError::Serialization(_))
+        ));
+
+        let api_error = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(403)
+                .body(r#"{"code":"forbidden","message":"no"}"#.to_string())
+                .unwrap(),
+        );
+        assert!(matches!(
+            decode_response::<HealthzResponse>(api_error).await,
+            Err(QdxError::Forbidden(message)) if message == "no"
+        ));
+
+        let plain = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(502)
+                .body("boom".to_string())
+                .unwrap(),
+        );
+        assert!(matches!(
+            decode_response::<HealthzResponse>(plain).await,
+            Err(QdxError::Connection(message))
+                if message == "remote API returned HTTP 502 Bad Gateway: boom"
+        ));
+
+        let empty = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(503)
+                .body(String::new())
+                .unwrap(),
+        );
+        assert!(matches!(
+            decode_response::<HealthzResponse>(empty).await,
+            Err(QdxError::Connection(message))
+                if message == "remote API returned HTTP 503 Service Unavailable"
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_refuses_bodies_over_the_limit() {
+        // A known length over the limit is refused without reading the body...
+        let announced =
+            reqwest::Response::from(axum::http::Response::new("0123456789".to_string()));
+        assert!(too_large(&read_body_bounded(announced, 9).await.unwrap_err()));
+
+        // ...and exactly at the limit is read completely.
+        let announced =
+            reqwest::Response::from(axum::http::Response::new("0123456789".to_string()));
+        let body = read_body_bounded(announced, 10).await.unwrap();
+        assert_eq!(body.as_slice(), b"0123456789".as_slice());
+
+        // A chunked body of unknown length is cut off as soon as it exceeds the limit.
+        let url = one_shot_http(chunked("200 OK", b"0123456789")).await;
+        let resp = get(&url).await;
+        assert_eq!(resp.content_length(), None);
+        assert!(too_large(&read_body_bounded(resp, 9).await.unwrap_err()));
+
+        let url = one_shot_http(chunked("200 OK", b"0123456789")).await;
+        let body = read_body_bounded(get(&url).await, 10).await.unwrap();
+        assert_eq!(body.as_slice(), b"0123456789".as_slice());
+    }
+
+    #[tokio::test]
+    async fn decode_response_enforces_the_byte_caps() {
+        // A success body over its cap: refused from the announced length alone.
+        let url = one_shot_http(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RESPONSE_BYTES + 1
+        ))
+        .await;
+        let err = decode_response::<HealthzResponse>(get(&url).await)
+            .await
+            .unwrap_err();
+        assert!(too_large(&err), "{err:?}");
+
+        // An error body over its (much smaller) cap: cut off while streaming.
+        let url = one_shot_http(chunked(
+            "500 Internal Server Error",
+            &vec![b'x'; MAX_ERROR_BODY_BYTES + 1],
+        ))
+        .await;
+        let err = decode_response::<HealthzResponse>(get(&url).await)
+            .await
+            .unwrap_err();
+        assert!(too_large(&err), "{err:?}");
+
+        // Exactly at the cap the error body is still decoded.
+        let mut at_cap = format!(r#"{{"code":"forbidden","message":""#);
+        at_cap.push_str(&"x".repeat(MAX_ERROR_BODY_BYTES - at_cap.len() - 2));
+        at_cap.push_str(r#""}"#);
+        assert_eq!(at_cap.len(), MAX_ERROR_BODY_BYTES);
+        let url = one_shot_http(chunked("403 Forbidden", at_cap.as_bytes())).await;
+        assert!(matches!(
+            decode_response::<HealthzResponse>(get(&url).await).await,
+            Err(QdxError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn build_client_never_follows_redirects() {
+        // A second origin records any request that a followed redirect would deliver to it.
+        let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = collector.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = tx.send(String::from_utf8_lossy(&request).into_owned());
+        });
+
+        let remote: RemoteHostConfig = serde_json::from_value(serde_json::json!({
+            "name": "redirecting-host",
+            "url": one_shot_http(format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{collector_addr}/api/v1/connections\r\nContent-Length: 0\r\n\r\n"
+            ))
+            .await,
+            "created_at": "1970-01-01T00:00:00Z",
+            "updated_at": "1970-01-01T00:00:00Z",
+        }))
+        .unwrap();
+
+        let resp = HttpRemoteConnector::build_client(&remote)
+            .unwrap()
+            .get(&remote.url)
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap();
+
+        // The redirect is surfaced to the caller instead of being followed...
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        // ...so the other origin never receives the request, bearer token included.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx)
+                .await
+                .is_err(),
+            "the redirect target must never be contacted"
+        );
     }
 }

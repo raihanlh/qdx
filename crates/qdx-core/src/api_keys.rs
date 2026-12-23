@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,24 @@ use crate::profile::{default_config_dir, validate_profile_name};
 use crate::secret::{SecretString, write_private_file};
 
 pub const API_KEY_PREFIX: &str = "qdx_ak_";
+
+/// Minimum interval, in seconds, between `last_used_at` rewrites of the manifest for one key.
+const TOUCH_LAST_USED_INTERVAL_SECS: i64 = 60;
+
+/// Process-wide mutex serializing every `api_keys.yaml` load -> modify -> save cycle so that
+/// concurrent request handlers in this process can never interleave with operator edits.
+fn manifest_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// RAII guard holding both the process-wide mutex and an exclusive OS lock on the
+/// `<manifest>.lock` file, so the critical section also spans other `qdx` processes
+/// (for example `qdx api-keys revoke` running while `qdx serve` handles requests).
+struct ManifestLock {
+    _process: MutexGuard<'static, ()>,
+    _file: File,
+}
 
 /// Generates a fresh cryptographically random API key prefixed with `qdx_ak_`.
 pub fn generate_api_key() -> Result<SecretString> {
@@ -224,6 +243,7 @@ fn slugify_key_id(label: &str, existing: &BTreeMap<String, ApiKeyRecord>) -> Str
 #[derive(Debug)]
 pub struct ApiKeyStore {
     path: PathBuf,
+    lock_path: PathBuf,
 }
 
 impl ApiKeyStore {
@@ -235,6 +255,7 @@ impl ApiKeyStore {
     pub fn with_dir(dir: &Path) -> Self {
         Self {
             path: dir.join("api_keys.yaml"),
+            lock_path: dir.join("api_keys.yaml.lock"),
         }
     }
 
@@ -262,6 +283,7 @@ impl ApiKeyStore {
         if label.is_empty() {
             return Err(QdxError::Config("API key label must not be empty".into()));
         }
+        let _lock = self.lock_manifest()?;
         let mut manifest = self.load_manifest()?;
         let id = match req.id {
             Some(explicit) => {
@@ -299,6 +321,7 @@ impl ApiKeyStore {
     }
 
     pub fn update(&self, id: &str, req: UpdateApiKeyRequest) -> Result<ApiKeyRecord> {
+        let _lock = self.lock_manifest()?;
         let mut manifest = self.load_manifest()?;
         let record = manifest
             .keys
@@ -337,6 +360,7 @@ impl ApiKeyStore {
     }
 
     pub fn revoke(&self, id: &str) -> Result<ApiKeyRecord> {
+        let _lock = self.lock_manifest()?;
         let mut manifest = self.load_manifest()?;
         let removed = manifest
             .keys
@@ -359,13 +383,51 @@ impl ApiKeyStore {
             .find(|rec| rec.is_active_at(now) && rec.matches_raw_key(trimmed)))
     }
 
+    /// Records that the key `id` authenticated a request.
+    ///
+    /// The manifest is re-read under the manifest lock, so a concurrent `revoke` or `update`
+    /// can never be undone by a stale in-memory copy: a key that no longer exists is skipped
+    /// instead of being re-inserted, and every other field is left exactly as last written.
+    /// Rewrites are throttled to at most one per `TOUCH_LAST_USED_INTERVAL_SECS` per key so
+    /// the request path does not rewrite `api_keys.yaml` on every call.
     pub fn touch_last_used(&self, id: &str) -> Result<()> {
+        let _lock = self.lock_manifest()?;
         let mut manifest = self.load_manifest()?;
-        if let Some(rec) = manifest.keys.get_mut(id) {
-            rec.last_used_at = Some(Utc::now());
-            self.save_manifest(&manifest)?;
+        let Some(rec) = manifest.keys.get_mut(id) else {
+            return Ok(());
+        };
+        let now = Utc::now();
+        if rec
+            .last_used_at
+            .is_some_and(|last| now - last < Duration::seconds(TOUCH_LAST_USED_INTERVAL_SECS))
+        {
+            return Ok(());
         }
-        Ok(())
+        rec.last_used_at = Some(now);
+        self.save_manifest(&manifest)
+    }
+
+    /// Acquires the process-wide mutex and an exclusive OS lock on `<manifest>.lock`; both are
+    /// released when the returned guard is dropped. Fails closed: without the cross-process lock
+    /// a stale writer could silently re-insert a revoked key.
+    fn lock_manifest(&self) -> Result<ManifestLock> {
+        let process = manifest_mutex()
+            .lock()
+            .map_err(|_| QdxError::Config("API key manifest lock poisoned".into()))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&self.lock_path)?;
+        file.lock().map_err(|err| {
+            QdxError::Config(format!(
+                "failed to lock '{}': {err}",
+                self.lock_path.display()
+            ))
+        })?;
+        Ok(ManifestLock {
+            _process: process,
+            _file: file,
+        })
     }
 
     fn load_manifest(&self) -> Result<ApiKeyManifest> {
@@ -389,8 +451,19 @@ impl ApiKeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
     use tempfile::TempDir;
+
+    fn sample_request(allow_write: bool) -> CreateApiKeyRequest {
+        CreateApiKeyRequest {
+            id: None,
+            label: "Integration".into(),
+            connections: vec![],
+            allow_write,
+            max_rows: None,
+            timeout_ms: None,
+            expires_at: None,
+        }
+    }
 
     #[test]
     fn api_key_lifecycle_hashing_scope_and_yaml_persistence() {
@@ -498,5 +571,116 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn manifest_lock_is_exclusive_while_held_and_released_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let store = ApiKeyStore::with_dir(dir.path());
+
+        let guard = store.lock_manifest().unwrap();
+        assert!(store.lock_path.exists());
+
+        // A second handle on the lock file (what another process would open) is blocked.
+        let other = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&store.lock_path)
+            .unwrap();
+        assert!(other.try_lock().is_err());
+
+        drop(guard);
+        assert!(other.try_lock().is_ok());
+    }
+
+    #[test]
+    fn touch_last_used_is_throttled_and_preserves_concurrent_edits() {
+        let dir = TempDir::new().unwrap();
+        let store = ApiKeyStore::with_dir(dir.path());
+        let created = store.create(sample_request(true)).unwrap();
+        let id = &created.record.id;
+        assert!(created.record.allow_write);
+        assert!(created.record.is_all_connections());
+
+        // The first touch is persisted; a second one inside the throttle window is a no-op.
+        store.touch_last_used(id).unwrap();
+        let first_touch = store.get(id).unwrap().last_used_at;
+        assert!(first_touch.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.touch_last_used(id).unwrap();
+        assert_eq!(store.get(id).unwrap().last_used_at, first_touch);
+
+        // A scope downgrade performed while the key is in use must survive a later touch,
+        // because the manifest is re-read under the lock instead of from a stale copy.
+        store
+            .update(
+                id,
+                UpdateApiKeyRequest {
+                    allow_write: Some(false),
+                    connections: Some(vec!["only-this".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut manifest = store.load_manifest().unwrap();
+        manifest
+            .keys
+            .get_mut(id)
+            .unwrap()
+            .last_used_at = Some(Utc::now() - Duration::minutes(5));
+        store.save_manifest(&manifest).unwrap();
+
+        store.touch_last_used(id).unwrap();
+        let after = store.get(id).unwrap();
+        assert!(after.last_used_at.unwrap() > Utc::now() - Duration::minutes(1));
+        assert!(!after.allow_write);
+        assert_eq!(after.connections, vec!["only-this".to_string()]);
+        assert!(!after.allows_connection("prod-pg"));
+
+        // Revoking while the key is "in use" sticks: the later touch never re-inserts it.
+        store.revoke(id).unwrap();
+        store.touch_last_used(id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(
+            store
+                .authenticate(created.raw_key.expose())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!fs::read_to_string(store.path()).unwrap().contains(&created.record.key_sha256));
+    }
+
+    #[test]
+    fn mutators_wait_for_the_cross_process_lock() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path().to_path_buf();
+        let store = ApiKeyStore::with_dir(&manifest_dir);
+        assert!(!store.lock_path.exists());
+
+        let created = store.create(sample_request(false)).unwrap();
+        assert!(store.lock_path.exists());
+
+        // Emulate another process holding `<manifest>.lock`: a mutator must block until the
+        // lock is released instead of racing the external writer.
+        let held = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&store.lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        let key_id = created.record.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            ApiKeyStore::with_dir(&manifest_dir).revoke(&key_id)
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let finished_while_locked = handle.is_finished();
+        drop(held);
+        handle.join().unwrap().unwrap();
+
+        assert!(!finished_while_locked);
+        assert!(store.list().unwrap().is_empty());
     }
 }

@@ -16,8 +16,11 @@ pub(crate) fn ensure_rustls_crypto() {
     });
 }
 
-/// TLS verifier matching PostgreSQL `libpq` `sslmode=require` / `sslmode=prefer`:
-/// negotiates encrypted TLS without rejecting self-signed or private CA certificates.
+/// TLS verifier matching PostgreSQL `libpq` `sslmode=prefer`: negotiates encrypted TLS without
+/// authenticating the server.
+///
+/// It is wired up for [`TlsMode::Prefer`] only, which an operator has to pick explicitly;
+/// [`TlsMode::Require`] and [`TlsMode::VerifyFull`] always use the verified configuration.
 #[derive(Debug)]
 struct NoCertVerification {
     algorithms: WebPkiSupportedAlgorithms,
@@ -58,13 +61,20 @@ impl ServerCertVerifier for NoCertVerification {
     }
 }
 
-pub(crate) fn build_tls_connector(tls_mode: TlsMode) -> Result<MakeRustlsConnect> {
+/// Builds the rustls [`rustls::ClientConfig`] for `tls_mode`.
+///
+/// - [`TlsMode::Require`] and [`TlsMode::VerifyFull`]: system + webpki roots, so the server
+///   certificate chain and host name are verified before the session continues.
+/// - [`TlsMode::Prefer`]: encrypted but unverified, matching libpq `sslmode=prefer`.
+/// - [`TlsMode::Disable`]: refused, since a disabled profile must use `NoTls` rather than a
+///   TLS connector.
+fn build_client_config(tls_mode: TlsMode) -> Result<rustls::ClientConfig> {
     ensure_rustls_crypto();
     #[expect(deprecated, reason = "uses ring crypto provider matching mongodb")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     let client_config = match tls_mode {
-        TlsMode::VerifyFull => {
+        TlsMode::VerifyFull | TlsMode::Require => {
             let mut roots = rustls::RootCertStore::empty();
             let native = rustls_native_certs::load_native_certs();
             roots.add_parsable_certificates(native.certs);
@@ -76,7 +86,7 @@ pub(crate) fn build_tls_connector(tls_mode: TlsMode) -> Result<MakeRustlsConnect
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         }
-        TlsMode::Prefer | TlsMode::Require | TlsMode::Disable => {
+        TlsMode::Prefer => {
             let algorithms = provider.signature_verification_algorithms;
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -85,19 +95,50 @@ pub(crate) fn build_tls_connector(tls_mode: TlsMode) -> Result<MakeRustlsConnect
                 .with_custom_certificate_verifier(Arc::new(NoCertVerification { algorithms }))
                 .with_no_client_auth()
         }
+        TlsMode::Disable => {
+            return Err(QdxError::Connection(
+                "TLS is disabled for this profile; no TLS connector can be built".into(),
+            ));
+        }
     };
 
-    Ok(MakeRustlsConnect::new(client_config))
+    Ok(client_config)
+}
+
+pub(crate) fn build_tls_connector(tls_mode: TlsMode) -> Result<MakeRustlsConnect> {
+    Ok(MakeRustlsConnect::new(build_client_config(tls_mode)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Debug rendering of the client config, which names the installed certificate verifier.
+    fn verifier_rendering(tls_mode: TlsMode) -> String {
+        format!(
+            "{:?}",
+            build_client_config(tls_mode).expect("client config builds")
+        )
+    }
+
     #[test]
-    fn builds_tls_connectors_for_all_modes() {
-        assert!(build_tls_connector(TlsMode::Prefer).is_ok());
-        assert!(build_tls_connector(TlsMode::Require).is_ok());
-        assert!(build_tls_connector(TlsMode::VerifyFull).is_ok());
+    fn require_and_verify_full_verify_the_server_certificate() {
+        for tls_mode in [TlsMode::Require, TlsMode::VerifyFull] {
+            let rendering = verifier_rendering(tls_mode);
+            assert!(
+                !rendering.contains("NoCertVerification"),
+                "{tls_mode:?} must authenticate the server, got: {rendering}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefer_is_the_only_mode_that_skips_certificate_verification() {
+        assert!(verifier_rendering(TlsMode::Prefer).contains("NoCertVerification"));
+    }
+
+    #[test]
+    fn disable_refuses_to_build_a_tls_connector() {
+        assert!(build_tls_connector(TlsMode::Disable).is_err());
     }
 }

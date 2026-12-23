@@ -194,6 +194,15 @@ impl WorkspaceTab {
     }
 }
 
+/// Quotes a PostgreSQL identifier (schema, table, or column name) for interpolation into SQL.
+///
+/// Server-supplied catalog names are wrapped in double quotes with any embedded `"` doubled,
+/// so a crafted name can never terminate the identifier and append statements of its own.
+#[must_use]
+pub fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
 /// Generates a clean MCP client configuration snippet for Claude / Cursor / Antigravity.
 #[must_use]
 pub fn build_mcp_config_snippet(profile_names: &[String]) -> String {
@@ -245,5 +254,24 @@ pub fn query_templates(driver: DriverKind) -> Vec<(&'static str, &'static str)> 
                 "{\n  \"aggregate\": \"orders\",\n  \"pipeline\": [\n    { \"$match\": { \"status\": \"paid\" } },\n    { \"$lookup\": {\n      \"from\": \"users\",\n      \"localField\": \"user_id\",\n      \"foreignField\": \"_id\",\n      \"as\": \"customer\"\n    } },\n    { \"$limit\": 50 }\n  ]\n}",
             ),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_pg_ident_keeps_embedded_quotes_inside_the_identifier() {
+        assert_eq!(quote_pg_ident("public"), "\"public\"");
+        assert_eq!(quote_pg_ident(""), "\"\"");
+
+        // A name carrying `"` plus `;` stays one identifier instead of ending the quoted
+        // identifier and appending a second statement.
+        assert_eq!(
+            quote_pg_ident("users\"; DROP TABLE orders; --"),
+            "\"users\"\"; DROP TABLE orders; --\""
+        );
+        assert_eq!(quote_pg_ident("\""), "\"\"\"\"");
     }
 }

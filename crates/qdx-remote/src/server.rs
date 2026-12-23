@@ -1,26 +1,33 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path as AxumPath, Request, State},
+    extract::{ConnectInfo, Path as AxumPath, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
+    serve::{Listener, ListenerExt},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use qdx_core::{
     ActivityLogStore, ApiKeyRecord, ApiKeyStore, ConnectionHealth, ConnectionManager,
     ConnectionProfile, DriverKind, ExecutionPolicy, ExplainPlan, JoinSuggestion, MutationResult,
     ObjectSchema, ObjectStats, ProfileStore, QdxError, QueryResult, RemoteConnectionInfo, Result,
     SchemaTree, parse_and_validate_mongo_command, redact_secrets, validate_sql_statements,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::protocol::{
     ApiError, ApiErrorResponse, ApplyStagedEditsRequest, BrowseApiRequest, CountRowsRequest,
@@ -29,16 +36,53 @@ use crate::protocol::{
     SuggestJoinsRequest, default_capabilities_for_driver,
 };
 use crate::tls::{
-    TlsConfig, TlsListener, build_tls_acceptor, ensure_remote_self_signed_tls_files,
+    TlsConfig, TlsListener, build_tls_acceptor, claim_warn_slot, ensure_remote_self_signed_tls_files,
+    epoch_secs,
 };
 
 const API_KEY_HEADER: &str = "x-qdx-api-key";
+
+/// Failed API-key authentications one client address may accumulate before it is throttled.
+const MAX_AUTH_FAILURES: usize = 10;
+/// Window over which [`MAX_AUTH_FAILURES`] failed authentications are counted.
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Upper bound on the client addresses tracked by the failed-authentication limiter, so
+/// unauthenticated peers cannot grow the table without limit.
+const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
+/// Minimum interval between `last_used_at` rewrites of the API key manifest for one key.
+const TOUCH_LAST_USED_INTERVAL: Duration = Duration::from_secs(60);
+/// Maximum number of requests one API key may have in flight at the same time, so a single
+/// key cannot hold every pooled connection of a profile it shares with other keys.
+const MAX_IN_FLIGHT_PER_KEY: usize = 4;
+/// Upper bound on the key IDs tracked by the per-key in-flight limiter; keys without a request
+/// in flight are forgotten once it is reached.
+const MAX_TRACKED_KEY_IDS: usize = 4_096;
+/// Upper bound on the execution of one request, so a handler that never returns cannot hold
+/// its connection and its key's permits indefinitely.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound on the connections served at the same time, once the TLS handshake is done.
+/// One more is closed as soon as it is accepted instead of being served.
+const MAX_ACTIVE_CONNECTIONS: usize = 128;
+/// Time a served connection may stay silent. One that carries no byte in either direction for
+/// this long is closed, which also releases its connection permit, so a peer that opens
+/// connections and never sends a request cannot hold every [`MAX_ACTIVE_CONNECTIONS`] permit.
+pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Epoch seconds of the last `warn!` about a connection refused by the connection limit; see
+/// [`claim_warn_slot`]. Unauthenticated peers reach that branch on every connection attempt.
+static CONNECTION_LIMIT_WARNED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Epoch seconds of the last `warn!` about an API key manifest that could not be read; see
+/// [`claim_warn_slot`]. Every request retries the read while it keeps failing.
+static MANIFEST_LOAD_FAILED_AT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct RemoteServerConfig {
     pub bind: SocketAddr,
     pub tls: TlsConfig,
     pub allow_insecure_http: bool,
+    /// Opt-in only: by default the server fails to start when its configured port is busy, so
+    /// clients never send their API key to whichever process holds that port.
     pub allow_port_fallback: bool,
     /// Optional server-wide connection allowlist (`[]` or `["*"]` exposes all local profiles).
     pub exposed_connections: Vec<String>,
@@ -58,7 +102,7 @@ impl Default for RemoteServerConfig {
             ),
             tls: TlsConfig::Disabled,
             allow_insecure_http: false,
-            allow_port_fallback: true,
+            allow_port_fallback: false,
             exposed_connections: Vec::new(),
             default_max_rows: 10_000,
             default_timeout_ms: 30_000,
@@ -70,6 +114,7 @@ impl Default for RemoteServerConfig {
 }
 
 /// Live handle for a running `qdx` remote HTTP/HTTPS API server.
+#[derive(Debug)]
 pub struct RemoteApiDaemonHandle {
     bound_addr: SocketAddr,
     tls: bool,
@@ -126,10 +171,225 @@ struct ServerState {
     config: Arc<RemoteServerConfig>,
     active_requests: Arc<AtomicUsize>,
     activity: Option<Arc<ActivityLogStore>>,
+    /// Failed-authentication throttle keyed by client address.
+    auth_failures: Arc<AuthFailureLimiter>,
+    /// In-flight request budget keyed by API key ID.
+    key_in_flight: Arc<KeyConcurrencyLimiter>,
+    /// Cached dynamic key manifest; `None` when only static keys are configured.
+    dynamic_keys: Option<Arc<DynamicKeyCache>>,
 }
 
 #[derive(Clone)]
 struct AuthenticatedKey(ApiKeyRecord);
+
+/// In-flight request budget per API key ID.
+///
+/// Every key gets its own semaphore of [`MAX_IN_FLIGHT_PER_KEY`] permits; the table is pruned
+/// of idle keys once it reaches [`MAX_TRACKED_KEY_IDS`], so key churn in the manifest cannot
+/// grow it without limit.
+#[derive(Debug, Default)]
+struct KeyConcurrencyLimiter {
+    semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl KeyConcurrencyLimiter {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Semaphore>>> {
+        self.semaphores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes one of `key_id`'s in-flight slots, or `None` while they are all taken.
+    fn try_acquire(&self, key_id: &str) -> Option<OwnedSemaphorePermit> {
+        let mut semaphores = self.lock();
+        if !semaphores.contains_key(key_id) && semaphores.len() >= MAX_TRACKED_KEY_IDS {
+            // The table holds one handle per key; a key with a request in flight holds more.
+            semaphores.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+        }
+        semaphores
+            .entry(key_id.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_KEY)))
+            .clone()
+            .try_acquire_owned()
+            .ok()
+    }
+}
+
+/// Counts a request in `active_requests` until dropped, so a request that is cancelled (timeout,
+/// client disconnect) never leaves the count behind.
+struct ActiveRequest(Arc<AtomicUsize>);
+
+impl ActiveRequest {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Sliding window of failed API-key authentications per client address.
+#[derive(Debug, Default)]
+struct AuthFailureLimiter {
+    failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl AuthFailureLimiter {
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, VecDeque<Instant>>> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns `true` while `peer` has at least [`MAX_AUTH_FAILURES`] failures inside the window.
+    fn is_throttled(&self, peer: IpAddr, now: Instant) -> bool {
+        self.lock()
+            .get(&peer)
+            .is_some_and(|window| active_failures(window, now) >= MAX_AUTH_FAILURES)
+    }
+
+    /// Records a failed authentication for `peer` and returns `true` once it is throttled.
+    fn record_failure(&self, peer: IpAddr, now: Instant) -> bool {
+        let mut failures = self.lock();
+        failures.retain(|_, window| prune(window, now) > 0);
+        if !failures.contains_key(&peer) && failures.len() >= MAX_TRACKED_AUTH_PEERS {
+            return false;
+        }
+        let window = failures.entry(peer).or_default();
+        window.push_back(now);
+        prune(window, now) >= MAX_AUTH_FAILURES
+    }
+
+    /// Forgets the failures of `peer` after a successful authentication.
+    fn clear(&self, peer: IpAddr) {
+        self.lock().remove(&peer);
+    }
+}
+
+fn active_failures(window: &VecDeque<Instant>, now: Instant) -> usize {
+    window
+        .iter()
+        .filter(|at| now.duration_since(**at) < AUTH_FAILURE_WINDOW)
+        .count()
+}
+
+/// Drops the failures that left the window and returns how many remain.
+fn prune(window: &mut VecDeque<Instant>, now: Instant) -> usize {
+    while window
+        .front()
+        .is_some_and(|at| now.duration_since(*at) >= AUTH_FAILURE_WINDOW)
+    {
+        window.pop_front();
+    }
+    window.len()
+}
+
+/// Identity of the on-disk API key manifest, used to decide whether the cached copy is stale.
+///
+/// The manifest is always replaced by a fresh file (`write_private_file` renames a temp file
+/// over it), so every write changes the inode on Unix, the mtime and (for `revoke`) the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManifestFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn manifest_fingerprint(path: &Path) -> Option<ManifestFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    Some(ManifestFingerprint {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        inode: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+    })
+}
+
+/// In-memory view of the dynamic API key manifest (`api_keys.yaml`).
+///
+/// The file is only re-read and parsed when its [`ManifestFingerprint`] changes, so a request
+/// costs one `stat` instead of a synchronous read + YAML parse, while a `revoke` (which always
+/// replaces the file) is honored on the very next request instead of being served from a stale
+/// copy.
+///
+/// A manifest that cannot be read or parsed is never cached: the last loaded keys stay in use
+/// under their own fingerprint, so the next request reads the file again. Only a cache that
+/// never loaded a manifest fails closed.
+#[derive(Debug)]
+struct DynamicKeyCache {
+    store: Arc<ApiKeyStore>,
+    manifest: Mutex<Option<(Option<ManifestFingerprint>, Vec<ApiKeyRecord>)>>,
+    /// Instant of the last scheduled `touch_last_used` write, per key ID.
+    last_touch: Mutex<HashMap<String, Instant>>,
+}
+
+impl DynamicKeyCache {
+    fn new(store: Arc<ApiKeyStore>) -> Self {
+        Self {
+            store,
+            manifest: Mutex::new(None),
+            last_touch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Verifies a raw key against the current manifest, reloading it only when the file changed.
+    ///
+    /// Fails closed only while no manifest was ever loaded: once one was, a failed read (for
+    /// example descriptor exhaustion) or parse keeps the last known good keys instead of
+    /// caching an empty list that would refuse every key until the file changes.
+    fn authenticate(&self, raw_key: &str, now: DateTime<Utc>) -> Option<ApiKeyRecord> {
+        let fingerprint = manifest_fingerprint(self.store.path());
+        let mut cached = self.manifest.lock().unwrap_or_else(PoisonError::into_inner);
+        if cached.as_ref().is_none_or(|(known, _)| *known != fingerprint) {
+            match self.store.list() {
+                Ok(records) => *cached = Some((fingerprint, records)),
+                Err(err) => {
+                    // Neither the keys nor the fingerprint change, so the next request retries.
+                    if claim_warn_slot(&MANIFEST_LOAD_FAILED_AT, epoch_secs()) {
+                        tracing::warn!(
+                            error = %err,
+                            "qdx remote API: failed to read the API key manifest, keeping the loaded keys"
+                        );
+                    }
+                }
+            }
+        }
+        let Some((_, records)) = cached.as_ref() else {
+            return None;
+        };
+        records
+            .iter()
+            .find(|rec| rec.is_active_at(now) && rec.matches_raw_key(raw_key))
+            .cloned()
+    }
+
+    /// Schedules the `last_used_at` rewrite of key `id` on the blocking pool, at most once per
+    /// [`TOUCH_LAST_USED_INTERVAL`], so no request ever performs the fsync on a runtime worker.
+    fn touch_last_used(&self, id: &str) {
+        let now = Instant::now();
+        let mut last_touch = self.last_touch.lock().unwrap_or_else(PoisonError::into_inner);
+        if last_touch
+            .get(id)
+            .is_some_and(|previous| now.duration_since(*previous) < TOUCH_LAST_USED_INTERVAL)
+        {
+            return;
+        }
+        last_touch.insert(id.to_string(), now);
+        drop(last_touch);
+
+        let store = Arc::clone(&self.store);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _ = store.touch_last_used(&id);
+        });
+    }
+}
 
 fn extract_api_key(request: &Request) -> Option<String> {
     if let Some(bearer) = request
@@ -164,6 +424,13 @@ async fn api_key_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> std::result::Result<Response, (StatusCode, Json<ApiErrorResponse>)> {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+
+    // The key is authenticated before the per-address throttle is consulted, so clients that
+    // share an address (loopback, NAT) with a peer sending bad keys are never locked out.
     let Some(raw_key) = extract_api_key(&request) else {
         let (status, body) = ApiErrorResponse::from_qdx_error(&QdxError::Unauthorized(
             "missing API key (send Authorization: Bearer <key> or X-QDX-API-Key)".into(),
@@ -171,37 +438,97 @@ async fn api_key_auth_middleware(
         return Err((status, Json(body)));
     };
 
-    let now = Utc::now();
+    let key_now = Utc::now();
     let mut matched_dynamic = false;
     let found = state
         .config
         .static_api_keys
         .iter()
-        .find(|rec| rec.is_active_at(now) && rec.matches_raw_key(&raw_key))
+        .find(|rec| rec.is_active_at(key_now) && rec.matches_raw_key(&raw_key))
         .cloned()
         .or_else(|| {
-            let dyn_store = state.config.dynamic_key_store.as_ref()?;
-            let rec = dyn_store.authenticate(&raw_key).ok().flatten()?;
+            let cache = state.dynamic_keys.as_ref()?;
+            let rec = cache.authenticate(&raw_key, key_now)?;
             matched_dynamic = true;
             Some(rec)
         });
 
     let Some(key_record) = found else {
+        // Only failed authentications are throttled, and only for the address that failed.
+        if let Some(peer) = peer {
+            let now = Instant::now();
+            if state.auth_failures.is_throttled(peer, now) {
+                tracing::debug!(
+                    %peer,
+                    "qdx remote API: refusing a throttled client with repeated failed API key authentication"
+                );
+                return Err(auth_throttle_response());
+            }
+            if state.auth_failures.record_failure(peer, now) {
+                tracing::warn!(
+                    %peer,
+                    failures = MAX_AUTH_FAILURES,
+                    "qdx remote API: throttling a client after repeated failed API key authentication"
+                );
+            }
+        }
         let (status, body) = ApiErrorResponse::from_qdx_error(&QdxError::Unauthorized(
             "invalid, disabled, or expired API key".into(),
         ));
         return Err((status, Json(body)));
     };
 
-    if matched_dynamic && let Some(ref dyn_store) = state.config.dynamic_key_store {
-        let _ = dyn_store.touch_last_used(&key_record.id);
+    if let Some(peer) = peer {
+        state.auth_failures.clear(peer);
+    }
+
+    // The permit is held until the request completes and released even when it is cancelled,
+    // so one key can never occupy more than its share of a shared profile's pool.
+    let Some(permit) = state.key_in_flight.try_acquire(&key_record.id) else {
+        tracing::debug!(
+            key = %key_record.id,
+            limit = MAX_IN_FLIGHT_PER_KEY,
+            "qdx remote API: refusing a request because the key has too many requests in flight"
+        );
+        return Err(too_many_concurrent_requests());
+    };
+
+    if matched_dynamic && let Some(ref cache) = state.dynamic_keys {
+        cache.touch_last_used(&key_record.id);
     }
 
     request.extensions_mut().insert(AuthenticatedKey(key_record));
-    state.active_requests.fetch_add(1, Ordering::Relaxed);
+    let _active = ActiveRequest::new(&state.active_requests);
     let response = next.run(request).await;
-    state.active_requests.fetch_sub(1, Ordering::Relaxed);
+    drop(permit);
     Ok(response)
+}
+
+/// `429` answered to an address that kept failing authentication inside the window.
+fn auth_throttle_response() -> (StatusCode, Json<ApiErrorResponse>) {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ApiErrorResponse {
+            code: "rate_limited".into(),
+            message: format!(
+                "too many failed authentication attempts from this address; retry in {} s",
+                AUTH_FAILURE_WINDOW.as_secs()
+            ),
+        }),
+    )
+}
+
+/// `429` answered to a key that already has [`MAX_IN_FLIGHT_PER_KEY`] requests in flight.
+fn too_many_concurrent_requests() -> (StatusCode, Json<ApiErrorResponse>) {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ApiErrorResponse {
+            code: "too_many_requests".into(),
+            message: format!(
+                "too many concurrent requests for this API key (at most {MAX_IN_FLIGHT_PER_KEY}); retry later"
+            ),
+        }),
+    )
 }
 
 fn server_allows_connection(config: &RemoteServerConfig, conn_name: &str) -> bool {
@@ -212,29 +539,98 @@ fn server_allows_connection(config: &RemoteServerConfig, conn_name: &str) -> boo
             .any(|c| c == "*" || c.eq_ignore_ascii_case("all") || c == conn_name)
 }
 
+/// Resolves the profile behind `connection_name` for `key` and enforces the database boundary
+/// (`database` must be the profile's own database unless `show_all_databases` is set).
+///
+/// A missing connection and one this key may not use are deliberately indistinguishable: both
+/// answer with the same 404 so connection names cannot be enumerated (404 vs 403).
 fn resolve_authorized_profile(
     state: &ServerState,
     key: &ApiKeyRecord,
     connection_name: &str,
+    database: Option<&str>,
 ) -> std::result::Result<ConnectionProfile, ApiError> {
-    let profile = state.store.get_profile(connection_name)?;
-    if profile.is_remote() {
-        return Err(ApiError(QdxError::Forbidden(format!(
-            "connection '{connection_name}' is itself a remote proxy and cannot be re-exported"
-        ))));
+    let not_found =
+        || ApiError(QdxError::ProfileNotFound(format!("connection '{connection_name}' not found")));
+    let profile = match state.store.get_profile(connection_name) {
+        Ok(profile) => profile,
+        Err(QdxError::ProfileNotFound(_)) => return Err(not_found()),
+        Err(err) => return Err(ApiError(err)),
+    };
+    if profile.is_remote()
+        || !server_allows_connection(&state.config, connection_name)
+        || !key.allows_connection(connection_name)
+    {
+        tracing::warn!(
+            key = %key.id,
+            connection = %connection_name,
+            "qdx remote API: refused access to a connection that is not available to this key"
+        );
+        return Err(not_found());
     }
-    if !server_allows_connection(&state.config, connection_name) {
-        return Err(ApiError(QdxError::Forbidden(format!(
-            "connection '{connection_name}' is not exposed by this server"
-        ))));
-    }
-    if !key.allows_connection(connection_name) {
-        return Err(ApiError(QdxError::Forbidden(format!(
-            "API key '{}' does not permit access to connection '{connection_name}'",
-            key.id
-        ))));
-    }
+    ensure_database_allowed(key, &profile, database)?;
     Ok(profile)
+}
+
+fn database_boundary_violation(
+    key: &ApiKeyRecord,
+    profile: &ConnectionProfile,
+    requested: &str,
+) -> ApiError {
+    // Debug formatting escapes control characters, so a requester cannot forge or split log lines.
+    tracing::warn!(
+        key = %key.id,
+        connection = %profile.name,
+        database = ?requested,
+        "qdx remote API: refused a request targeting a database outside the connection profile"
+    );
+    ApiError(QdxError::Forbidden(format!(
+        "connection '{}' does not allow selecting database '{requested}'",
+        profile.name
+    )))
+}
+
+/// Rejects a requested database that differs from the profile's own database unless the
+/// profile explicitly allows browsing other databases on the same server.
+fn ensure_database_allowed(
+    key: &ApiKeyRecord,
+    profile: &ConnectionProfile,
+    database: Option<&str>,
+) -> std::result::Result<(), ApiError> {
+    if profile.show_all_databases {
+        return Ok(());
+    }
+    // Blank values mean "the profile default", exactly as in `get_or_connect_for_database`.
+    let Some(requested) = database.map(str::trim).filter(|db| !db.is_empty()) else {
+        return Ok(());
+    };
+    if profile.database.as_deref() == Some(requested) {
+        return Ok(());
+    }
+    Err(database_boundary_violation(key, profile, requested))
+}
+
+/// For MongoDB profiles `namespace` is the database, confined to the profile's database exactly
+/// like an explicit `database` override. The driver opens the whole string as the database (it
+/// never splits at a dot), so a dotted namespace (`<db>.<collection>`) names a different
+/// database and is refused unless `show_all_databases` is set; a profile whose URI names no
+/// database is confined to the driver default, `test`. SQL namespaces are schemas inside the
+/// profile database and are never restricted.
+fn ensure_namespace_allowed(
+    key: &ApiKeyRecord,
+    profile: &ConnectionProfile,
+    namespace: &str,
+) -> std::result::Result<(), ApiError> {
+    if profile.driver != DriverKind::Mongo || profile.show_all_databases {
+        return Ok(());
+    }
+    let namespace = namespace.trim();
+    let is_profile_database =
+        namespace.is_empty() || namespace == profile.database.as_deref().unwrap_or("test");
+    if namespace.contains('.') || !is_profile_database {
+        return Err(database_boundary_violation(key, profile, namespace));
+    }
+    Ok(())
 }
 
 fn intersect_policy(
@@ -359,7 +755,7 @@ async fn handle_health(
     Json(req): Json<DatabaseTargetRequest>,
 ) -> std::result::Result<Json<ConnectionHealth>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let _ = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -380,7 +776,14 @@ async fn handle_databases(
     Json(req): Json<DatabaseTargetRequest>,
 ) -> std::result::Result<Json<Vec<String>>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    // Without `show_all_databases` the driver is not even asked for the list: its answer would
+    // name sibling databases on the server that neither the profile nor the key grants.
+    if !profile.show_all_databases {
+        let databases: Vec<String> = profile.database.into_iter().collect();
+        log_activity(&state, &key, "databases", &name, true, started);
+        return Ok(Json(databases));
+    }
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -401,7 +804,7 @@ async fn handle_schema(
     Json(req): Json<DatabaseTargetRequest>,
 ) -> std::result::Result<Json<SchemaTree>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let _ = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -422,7 +825,8 @@ async fn handle_describe(
     Json(req): Json<DescribeObjectRequest>,
 ) -> std::result::Result<Json<ObjectSchema>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    ensure_namespace_allowed(&key, &profile, &req.namespace)?;
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -443,7 +847,8 @@ async fn handle_stats(
     Json(req): Json<DescribeObjectRequest>,
 ) -> std::result::Result<Json<ObjectStats>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    ensure_namespace_allowed(&key, &profile, &req.namespace)?;
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -464,7 +869,8 @@ async fn handle_count(
     Json(req): Json<CountRowsRequest>,
 ) -> std::result::Result<Json<CountRowsResponse>, ApiError> {
     let started = Instant::now();
-    let profile = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    ensure_namespace_allowed(&key, &profile, &req.namespace)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     let driver = state
         .manager
@@ -486,7 +892,10 @@ async fn handle_joins(
     Json(req): Json<SuggestJoinsRequest>,
 ) -> std::result::Result<Json<Vec<JoinSuggestion>>, ApiError> {
     let started = Instant::now();
-    let _ = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    if let Some(namespace) = req.namespace.as_deref() {
+        ensure_namespace_allowed(&key, &profile, namespace)?;
+    }
     let driver = state
         .manager
         .get_or_connect_for_database(&name, req.database.as_deref())
@@ -507,7 +916,7 @@ async fn handle_query(
     Json(req): Json<ExecuteQueryRequest>,
 ) -> std::result::Result<Json<Vec<QueryResult>>, ApiError> {
     let started = Instant::now();
-    let profile = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     let driver = state
         .manager
@@ -529,7 +938,8 @@ async fn handle_browse(
     Json(req): Json<BrowseApiRequest>,
 ) -> std::result::Result<Json<QueryResult>, ApiError> {
     let started = Instant::now();
-    let profile = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    ensure_namespace_allowed(&key, &profile, &req.request.namespace)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     let mut browse_req = req.request;
     browse_req.limit = browse_req.limit.max(1).min(policy.max_rows);
@@ -553,7 +963,7 @@ async fn handle_explain(
     Json(req): Json<ExplainQueryRequest>,
 ) -> std::result::Result<Json<ExplainPlan>, ApiError> {
     let started = Instant::now();
-    let profile = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     if req.analyze && policy.readonly {
         match profile.driver {
@@ -585,7 +995,10 @@ async fn handle_staged_edits(
     Json(req): Json<ApplyStagedEditsRequest>,
 ) -> std::result::Result<Json<MutationResult>, ApiError> {
     let started = Instant::now();
-    let profile = resolve_authorized_profile(&state, &key, &name)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, req.database.as_deref())?;
+    for edit in &req.edits {
+        ensure_namespace_allowed(&key, &profile, &edit.namespace)?;
+    }
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     if policy.readonly {
         let reason = if profile.readonly {
@@ -642,7 +1055,26 @@ fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .merge(api)
+        .layer(middleware::from_fn(request_timeout_middleware))
         .with_state(state)
+}
+
+/// Cancels a request whose handler did not finish within [`REQUEST_TIMEOUT`], so a stuck
+/// handler cannot hold its connection and its key's permits indefinitely.
+async fn request_timeout_middleware(request: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            let timeout_ms = u64::try_from(REQUEST_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(
+                timeout_ms,
+                "qdx remote API: cancelled a request that exceeded the request timeout"
+            );
+            let (status, body) =
+                ApiErrorResponse::from_qdx_error(&QdxError::Timeout(timeout_ms));
+            (status, Json(body)).into_response()
+        }
+    }
 }
 
 async fn bind_with_fallback(preferred: SocketAddr, allow_fallback: bool) -> Result<TcpListener> {
@@ -663,6 +1095,14 @@ async fn bind_with_fallback(preferred: SocketAddr, allow_fallback: bool) -> Resu
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && offset < max_offset => {
                 continue;
             }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let hint = if allow_fallback {
+                    format!("remote API ports {base_port}-{port} are already in use")
+                } else {
+                    format!("remote API port {port} is already in use (port fallback is disabled)")
+                };
+                return Err(QdxError::Connection(hint));
+            }
             Err(err) => return Err(QdxError::Io(err)),
         }
     }
@@ -670,6 +1110,195 @@ async fn bind_with_fallback(preferred: SocketAddr, allow_fallback: bool) -> Resu
     Err(QdxError::Connection(format!(
         "failed to bind remote API port starting at {preferred}"
     )))
+}
+
+/// Serves `router` on `listener` until `shutdown_rx` fires. Every request is annotated with
+/// its peer address, which drives the per-client authentication throttle, and at most
+/// [`MAX_ACTIVE_CONNECTIONS`] connections are served at the same time, each for as long as it
+/// stays active: one that is silent for [`IDLE_CONNECTION_TIMEOUT`] is closed.
+///
+/// `SocketAddr` is only `Connected` to streams of `TcpListener` and of
+/// [`ListenerExt::tap_io`]-wrapped listeners, so every listener goes through that wrapper:
+/// it is what makes the peer address reach the requests of the custom TLS listener too.
+/// Without it the throttle would never see a peer address under TLS and the per-client
+/// lockout would silently never engage.
+async fn serve_router<L>(listener: L, router: Router, shutdown_rx: oneshot::Receiver<()>)
+where
+    L: Listener<Addr = SocketAddr> + Send + 'static,
+{
+    serve_router_capped(
+        listener,
+        router,
+        MAX_ACTIVE_CONNECTIONS,
+        IDLE_CONNECTION_TIMEOUT,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// [`serve_router`] with an explicit number of simultaneously served connections and idle
+/// timeout.
+async fn serve_router_capped<L>(
+    listener: L,
+    router: Router,
+    max_active_connections: usize,
+    idle_timeout: Duration,
+    shutdown_rx: oneshot::Receiver<()>,
+) where
+    L: Listener<Addr = SocketAddr> + Send + 'static,
+{
+    let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let listener = ConnectionLimitedListener::new(listener, max_active_connections, idle_timeout);
+    let served = axum::serve(listener.tap_io(no_tap), make_service)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    if let Err(err) = served {
+        tracing::error!(error = %err, "qdx remote API server stopped with an error");
+    }
+}
+
+/// No-op IO tap used with [`ListenerExt::tap_io`]; see [`serve_router`].
+fn no_tap<I>(_: &mut I) {}
+
+/// [`Listener`] wrapper capping the connections served at the same time at
+/// `max_active_connections`: every accepted stream carries one permit of a global semaphore
+/// until the connection closes, and a connection that arrives while they are all taken is
+/// closed as soon as it is accepted instead of being served.
+struct ConnectionLimitedListener<L> {
+    inner: L,
+    budget: Arc<Semaphore>,
+    max_active_connections: usize,
+    idle_timeout: Duration,
+}
+
+impl<L: Listener> ConnectionLimitedListener<L> {
+    fn new(inner: L, max_active_connections: usize, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            budget: Arc::new(Semaphore::new(max_active_connections)),
+            max_active_connections,
+            idle_timeout,
+        }
+    }
+}
+
+impl<L: Listener<Addr = SocketAddr> + Send> Listener for ConnectionLimitedListener<L> {
+    type Io = PermittedStream<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (io, addr) = self.inner.accept().await;
+            let Ok(permit) = self.budget.clone().try_acquire_owned() else {
+                // An unauthenticated peer reaches this on every connection attempt, so the
+                // warning is rate limited and each refusal is only traced.
+                if claim_warn_slot(&CONNECTION_LIMIT_WARNED_AT, epoch_secs()) {
+                    tracing::warn!(
+                        %addr,
+                        max = self.max_active_connections,
+                        "qdx remote API: too many active connections, closing a new one"
+                    );
+                } else {
+                    tracing::debug!(
+                        %addr,
+                        max = self.max_active_connections,
+                        "qdx remote API: too many active connections, closing a new one"
+                    );
+                }
+                // `io` is dropped here, which closes the connection at once.
+                continue;
+            };
+            return (
+                PermittedStream::new(io, permit, self.idle_timeout),
+                addr,
+            );
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Accepted stream holding its [`MAX_ACTIVE_CONNECTIONS`] permit for as long as the connection
+/// lives, and failing with [`io::ErrorKind::TimedOut`] once no byte was read or written for
+/// its idle timeout. The server then drops the stream, which closes the connection and
+/// releases the permit, so a peer that never sends a request cannot hold it.
+struct PermittedStream<Io> {
+    inner: Io,
+    _permit: OwnedSemaphorePermit,
+    /// Fires when the connection stayed silent for `idle_timeout`; re-armed on every byte.
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
+    idle_timeout: Duration,
+}
+
+impl<Io: Unpin> PermittedStream<Io> {
+    fn new(inner: Io, permit: OwnedSemaphorePermit, idle_timeout: Duration) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            idle_sleep: Box::pin(tokio::time::sleep(idle_timeout)),
+            idle_timeout,
+        }
+    }
+
+    /// Restarts the idle deadline after a read or a write carried bytes.
+    fn restart_idle_deadline(&mut self) {
+        let timeout = self.idle_timeout;
+        self.idle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + timeout);
+    }
+}
+
+impl<Io: AsyncRead + Unpin> AsyncRead for PermittedStream<Io> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        // `Self` is `Unpin` (`Io: Unpin`), so the pinned stream is reached in place.
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.restart_idle_deadline();
+        }
+        // The deadline is only checked while the peer is silent: a read that carried bytes
+        // has just re-armed it, and one that returned EOF or an error ends the connection.
+        if read.is_pending() && this.idle_sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection idle timeout",
+            )));
+        }
+        read
+    }
+}
+
+impl<Io: AsyncWrite + Unpin> AsyncWrite for PermittedStream<Io> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+            this.restart_idle_deadline();
+        }
+        written
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 /// Starts the remote API server in the background and returns a live [`RemoteApiDaemonHandle`].
@@ -701,6 +1330,12 @@ pub async fn start_remote_api_daemon(
         config: Arc::new(config.clone()),
         active_requests: active_requests.clone(),
         activity,
+        auth_failures: Arc::new(AuthFailureLimiter::default()),
+        key_in_flight: Arc::new(KeyConcurrencyLimiter::default()),
+        dynamic_keys: config
+            .dynamic_key_store
+            .clone()
+            .map(|store| Arc::new(DynamicKeyCache::new(store))),
     };
     let router = build_router(state);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -709,13 +1344,7 @@ pub async fn start_remote_api_daemon(
     match &config.tls {
         TlsConfig::Disabled => {
             tracing::info!("qdx remote API listening on http://{bound_addr}");
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
-            });
+            tokio::spawn(serve_router(listener, router, shutdown_rx));
         }
         TlsConfig::AutoSelfSigned { extra_sans } => {
             let dir = config
@@ -726,13 +1355,7 @@ pub async fn start_remote_api_daemon(
             let acceptor = build_tls_acceptor(&cert_path, &key_path)?;
             let tls_listener = TlsListener::bind_existing(listener, acceptor)?;
             tracing::info!("qdx remote API (TLS) listening on https://{bound_addr}");
-            tokio::spawn(async move {
-                let _ = axum::serve(tls_listener, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
-            });
+            tokio::spawn(serve_router(tls_listener, router, shutdown_rx));
         }
         TlsConfig::CustomFiles {
             cert_path,
@@ -741,13 +1364,7 @@ pub async fn start_remote_api_daemon(
             let acceptor = build_tls_acceptor(cert_path, key_path)?;
             let tls_listener = TlsListener::bind_existing(listener, acceptor)?;
             tracing::info!("qdx remote API (TLS) listening on https://{bound_addr}");
-            tokio::spawn(async move {
-                let _ = axum::serve(tls_listener, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
-            });
+            tokio::spawn(serve_router(tls_listener, router, shutdown_rx));
         }
     }
 
@@ -791,5 +1408,1234 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await.map_err(QdxError::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use qdx_core::{
+        AddProfileRequest, BrowseRequest, CreateApiKeyRequest, DataValue, DatabaseDriver,
+        DriverCapabilities, DriverFactory, DriverRegistry, MemorySecretStore, SecretString,
+        StagedEdit, UpdateApiKeyRequest, hash_api_key,
+    };
+    use serde::Serialize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    const POLICY: ExecutionPolicy = ExecutionPolicy {
+        readonly: true,
+        max_rows: 10,
+        timeout_ms: 1_000,
+    };
+
+    fn profile_request(
+        name: &str,
+        driver: DriverKind,
+        uri: &str,
+        show_all_databases: bool,
+    ) -> AddProfileRequest {
+        AddProfileRequest {
+            name: name.into(),
+            driver,
+            uri: SecretString::new(uri),
+            env: qdx_core::EnvironmentTag::Local,
+            readonly: Some(false),
+            show_all_databases,
+            tls_mode: None,
+            replace: false,
+        }
+    }
+
+    fn app_profiles() -> Vec<AddProfileRequest> {
+        vec![
+            profile_request(
+                "app-pg",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app",
+                false,
+            ),
+            profile_request(
+                "wide-pg",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app",
+                true,
+            ),
+            profile_request(
+                "shop-mongo",
+                DriverKind::Mongo,
+                "mongodb://dev:pw@localhost:27017/shop",
+                false,
+            ),
+        ]
+    }
+
+    fn test_key(id: &str, connections: &[&str], raw: &str) -> ApiKeyRecord {
+        ApiKeyRecord {
+            id: id.into(),
+            label: id.into(),
+            key_prefix: "qdx_ak_test".into(),
+            key_sha256: hash_api_key(raw),
+            connections: connections.iter().map(ToString::to_string).collect(),
+            allow_write: true,
+            max_rows: None,
+            timeout_ms: None,
+            enabled: true,
+            created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
+        }
+    }
+
+    fn staged_edit(namespace: &str) -> StagedEdit {
+        StagedEdit {
+            id: uuid::Uuid::new_v4(),
+            namespace: namespace.into(),
+            container: "orders".into(),
+            primary_key: vec![("id".into(), DataValue::Int(1))],
+            column: "email".into(),
+            old_value: DataValue::String("a".into()),
+            new_value: DataValue::String("b".into()),
+        }
+    }
+
+    fn test_runtime(
+        requests: Vec<AddProfileRequest>,
+    ) -> (Arc<ProfileStore>, Arc<ConnectionManager>) {
+        let store = Arc::new(ProfileStore::in_memory(Arc::new(MemorySecretStore::new())));
+        for req in requests {
+            store.add_profile(req).unwrap();
+        }
+        let manager = Arc::new(ConnectionManager::new(
+            Arc::clone(&store),
+            Arc::new(DriverRegistry::new()),
+        ));
+        (store, manager)
+    }
+
+    fn test_state(config: RemoteServerConfig, requests: Vec<AddProfileRequest>) -> ServerState {
+        let (store, manager) = test_runtime(requests);
+        ServerState {
+            store,
+            manager,
+            config: Arc::new(config),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+            activity: None,
+            auth_failures: Arc::new(AuthFailureLimiter::default()),
+            key_in_flight: Arc::new(KeyConcurrencyLimiter::default()),
+            dynamic_keys: None,
+        }
+    }
+
+    fn http_config(keys: Vec<ApiKeyRecord>, exposed: Vec<&str>) -> RemoteServerConfig {
+        RemoteServerConfig {
+            bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            exposed_connections: exposed.iter().map(ToString::to_string).collect(),
+            static_api_keys: keys,
+            ..RemoteServerConfig::default()
+        }
+    }
+
+    /// Renders an [`ApiError`] exactly as the HTTP layer does.
+    fn http_error(err: &ApiError) -> (StatusCode, serde_json::Value) {
+        let (status, body) = ApiErrorResponse::from_qdx_error(&err.0);
+        (status, serde_json::to_value(&body).unwrap())
+    }
+
+    async fn start_test_server(
+        config: RemoteServerConfig,
+        requests: Vec<AddProfileRequest>,
+    ) -> RemoteApiDaemonHandle {
+        let (store, manager) = test_runtime(requests);
+        start_remote_api_daemon(config, store, manager)
+            .await
+            .unwrap()
+    }
+
+    async fn post_json<T: Serialize + ?Sized>(
+        client: &reqwest::Client,
+        base: &str,
+        raw_key: &str,
+        action: &str,
+        body: &T,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = client
+            .post(format!("{base}/api/v1/connections/{action}"))
+            .bearer_auth(raw_key)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.json().await.unwrap())
+    }
+
+    #[test]
+    fn missing_and_forbidden_profiles_answer_with_the_same_404() {
+        let state = test_state(http_config(Vec::new(), Vec::new()), app_profiles());
+        let scoped = test_key("scoped", &["app-pg"], "secret");
+
+        let missing = resolve_authorized_profile(&state, &scoped, "nope", None).unwrap_err();
+        let out_of_scope =
+            resolve_authorized_profile(&state, &scoped, "shop-mongo", None).unwrap_err();
+        assert!(matches!(missing.0, QdxError::ProfileNotFound(_)));
+        assert_eq!(
+            http_error(&missing),
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "code": "profile_not_found",
+                    "message": "connection 'nope' not found"
+                })
+            )
+        );
+        assert_eq!(
+            http_error(&out_of_scope),
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "code": "profile_not_found",
+                    "message": "connection 'shop-mongo' not found"
+                })
+            )
+        );
+
+        // Hidden by the server-wide allowlist rather than by the key: still the same 404.
+        let hidden_state = test_state(http_config(Vec::new(), vec!["app-pg"]), app_profiles());
+        let all = test_key("all", &["*"], "secret");
+        let hidden =
+            resolve_authorized_profile(&hidden_state, &all, "wide-pg", None).unwrap_err();
+        assert_eq!(
+            http_error(&hidden).0,
+            StatusCode::NOT_FOUND,
+            "must not be a 403"
+        );
+        assert!(resolve_authorized_profile(&hidden_state, &all, "app-pg", None).is_ok());
+    }
+
+    #[test]
+    fn database_override_is_confined_to_the_profile_database() {
+        let state = test_state(RemoteServerConfig::default(), app_profiles());
+        let key = test_key("all", &["*"], "secret");
+
+        // The profile database and blank overrides are fine.
+        assert!(resolve_authorized_profile(&state, &key, "app-pg", None).is_ok());
+        assert!(resolve_authorized_profile(&state, &key, "app-pg", Some("app")).is_ok());
+        assert!(resolve_authorized_profile(&state, &key, "app-pg", Some("  ")).is_ok());
+
+        let err = resolve_authorized_profile(&state, &key, "app-pg", Some("analytics")).unwrap_err();
+        assert!(matches!(err.0, QdxError::Forbidden(_)));
+        assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN);
+
+        // `show_all_databases` is the explicit opt-in to other databases on the same server.
+        assert!(resolve_authorized_profile(&state, &key, "wide-pg", Some("analytics")).is_ok());
+    }
+
+    #[test]
+    fn mongodb_namespace_cannot_select_another_database() {
+        let state = test_state(RemoteServerConfig::default(), app_profiles());
+        let key = test_key("all", &["*"], "secret");
+        let mongo = state.store.get_profile("shop-mongo").unwrap();
+        let postgres = state.store.get_profile("app-pg").unwrap();
+
+        // Only the profile database itself and the driver default pass: the driver opens the
+        // whole namespace as the database, so a dotted one (`<db>.<collection>`) is refused.
+        assert!(ensure_namespace_allowed(&key, &mongo, "shop").is_ok());
+        assert!(ensure_namespace_allowed(&key, &mongo, " shop ").is_ok());
+        assert!(ensure_namespace_allowed(&key, &mongo, "").is_ok());
+
+        for namespace in [
+            "other",
+            "shop.orders",
+            "shop.",
+            ".shop",
+            " other.orders ",
+        ] {
+            let err = ensure_namespace_allowed(&key, &mongo, namespace).unwrap_err();
+            assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN, "{namespace}");
+        }
+
+        // A profile whose URI names no database is confined to the driver default, `test`.
+        let mut default_only = mongo.clone();
+        default_only.database = None;
+        assert!(ensure_namespace_allowed(&key, &default_only, "test").is_ok());
+        assert!(ensure_namespace_allowed(&key, &default_only, "shop").is_err());
+
+        // `show_all_databases` is the explicit opt-out of the boundary.
+        let mut wide_mongo = mongo.clone();
+        wide_mongo.show_all_databases = true;
+        assert!(ensure_namespace_allowed(&key, &wide_mongo, "shop.archive").is_ok());
+        assert!(ensure_namespace_allowed(&key, &wide_mongo, "other").is_ok());
+
+        // SQL namespaces are schemas inside the profile database and are never restricted.
+        assert!(ensure_namespace_allowed(&key, &postgres, "anything").is_ok());
+        assert!(ensure_namespace_allowed(&key, &postgres, "public.users").is_ok());
+    }
+
+    #[test]
+    fn failed_authentications_are_throttled_per_client_address() {
+        let limiter = AuthFailureLimiter::default();
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let start = Instant::now();
+
+        for _ in 0..MAX_AUTH_FAILURES - 1 {
+            assert!(!limiter.record_failure(peer, start));
+        }
+        assert!(!limiter.is_throttled(peer, start));
+        assert!(limiter.record_failure(peer, start));
+        assert!(limiter.is_throttled(peer, start));
+        assert!(!limiter.is_throttled(other, start));
+
+        // The window slides: failures older than it no longer count.
+        assert!(!limiter.is_throttled(peer, start + AUTH_FAILURE_WINDOW));
+
+        // A successful authentication resets the counter.
+        limiter.clear(peer);
+        assert!(!limiter.is_throttled(peer, start));
+    }
+
+    #[test]
+    fn failure_tracker_is_bounded() {
+        let limiter = AuthFailureLimiter::default();
+        let start = Instant::now();
+        for i in 0..MAX_TRACKED_AUTH_PEERS {
+            let peer = IpAddr::V4(Ipv4Addr::from(u32::try_from(i).unwrap()));
+            limiter.record_failure(peer, start);
+        }
+        let latecomer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // Full table: an unknown address is not tracked instead of growing the table.
+        assert!(!limiter.record_failure(latecomer, start));
+        assert_eq!(limiter.lock().len(), MAX_TRACKED_AUTH_PEERS);
+
+        // Expired entries are pruned, so the table recovers.
+        assert!(!limiter.record_failure(latecomer, start + AUTH_FAILURE_WINDOW));
+        assert_eq!(limiter.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dynamic_key_cache_never_serves_a_revoked_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(ApiKeyStore::with_dir(dir.path()));
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        let create = |id: &str| {
+            store
+                .create(CreateApiKeyRequest {
+                    id: Some(id.into()),
+                    label: "CI".into(),
+                    connections: vec!["*".into()],
+                    allow_write: false,
+                    max_rows: None,
+                    timeout_ms: None,
+                    expires_at: None,
+                })
+                .unwrap()
+        };
+
+        let revoked = create("revoked");
+        let raw = revoked.raw_key.expose().to_string();
+        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+
+        // A successful authentication schedules at most one rewrite per minute, off the
+        // request path.
+        cache.touch_last_used("revoked");
+        cache.touch_last_used("revoked");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.get("revoked").unwrap().last_used_at.is_none() {
+            assert!(Instant::now() < deadline, "last_used_at was never persisted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let persisted = store.get("revoked").unwrap().last_used_at;
+        cache.touch_last_used("revoked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.get("revoked").unwrap().last_used_at, persisted);
+
+        // Revocation is honored on the very next request: the manifest is replaced, so the
+        // cached copy is never served.
+        store.revoke("revoked").unwrap();
+        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+
+        // So is disabling a key.
+        let disabled = create("disabled");
+        let raw = disabled.raw_key.expose().to_string();
+        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        store
+            .update(
+                "disabled",
+                UpdateApiKeyRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+
+        // An unchanged manifest (same inode, mtime and size) is served from the cache.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cached = create("cached");
+            let raw = cached.raw_key.expose().to_string();
+            assert!(cache.authenticate(&raw, Utc::now()).is_some());
+            std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_key_cache_keeps_the_loaded_keys_while_the_manifest_cannot_be_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(ApiKeyStore::with_dir(dir.path()));
+        let create = |id: &str| {
+            store
+                .create(CreateApiKeyRequest {
+                    id: Some(id.into()),
+                    label: "CI".into(),
+                    connections: vec!["*".into()],
+                    allow_write: false,
+                    max_rows: None,
+                    timeout_ms: None,
+                    expires_at: None,
+                })
+                .unwrap()
+        };
+        let key = create("key");
+        let raw = key.raw_key.expose().to_string();
+        let manifest = std::fs::read_to_string(store.path()).unwrap();
+        // The manifest path holds a directory: `stat` succeeds (so the cache sees a new
+        // fingerprint and reads) while reading it fails, like an exhausted descriptor table.
+        let make_unreadable = || {
+            std::fs::remove_file(store.path()).unwrap();
+            std::fs::create_dir(store.path()).unwrap();
+        };
+
+        // Nothing was ever loaded: a manifest that cannot be read grants nothing...
+        let fresh = DynamicKeyCache::new(Arc::clone(&store));
+        make_unreadable();
+        assert!(fresh.authenticate(&raw, Utc::now()).is_none());
+        // ...and the next request reads again instead of remembering the failure.
+        std::fs::remove_dir(store.path()).unwrap();
+        std::fs::write(store.path(), &manifest).unwrap();
+        assert!(fresh.authenticate(&raw, Utc::now()).is_some());
+
+        // A failed read keeps the keys that were loaded before it...
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        let loaded = cache.manifest.lock().unwrap().as_ref().unwrap().0;
+        make_unreadable();
+        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        // ...and leaves the fingerprint alone, so the read is retried on every request rather
+        // than pinned until the file changes.
+        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().0, loaded);
+
+        // An unparseable manifest is never served either, and is not cached as "no keys".
+        std::fs::remove_dir(store.path()).unwrap();
+        std::fs::write(store.path(), "{{{ not a manifest").unwrap();
+        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().0, loaded);
+
+        // Once the manifest is readable again it is re-read, so a revocation is honored on the
+        // very next request instead of being hidden behind the kept keys.
+        std::fs::remove_file(store.path()).unwrap();
+        std::fs::write(store.path(), &manifest).unwrap();
+        store.revoke("key").unwrap();
+        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn busy_port_is_an_error_unless_fallback_is_allowed() {
+        assert!(!RemoteServerConfig::default().allow_port_fallback);
+
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = busy.local_addr().unwrap();
+
+        let err = bind_with_fallback(addr, false).await.unwrap_err();
+        assert!(matches!(err, QdxError::Connection(_)));
+        assert!(err.to_string().contains(&addr.port().to_string()), "{err}");
+
+        let (store, manager) = test_runtime(Vec::new());
+        let err = start_remote_api_daemon(
+            RemoteServerConfig {
+                bind: addr,
+                ..RemoteServerConfig::default()
+            },
+            store,
+            manager,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, QdxError::Connection(_)));
+
+        // The opt-in still walks up to the next free port.
+        let fallback = bind_with_fallback(addr, true).await.unwrap();
+        assert!(fallback.local_addr().unwrap().port() > addr.port());
+    }
+
+    #[tokio::test]
+    async fn http_missing_and_hidden_connections_are_indistinguishable() {
+        let raw = "qdx_ak_scoped_secret";
+        let handle = start_test_server(
+            http_config(vec![test_key("scoped", &["app-pg"], raw)], Vec::new()),
+            app_profiles(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        // Unknown, outside the key's scope and hidden by the server: identical 404 bodies.
+        for name in ["nope", "shop-mongo", "wide-pg"] {
+            let (status, body) = post_json(
+                &client,
+                &handle.endpoint_url(),
+                raw,
+                &format!("{name}/health"),
+                &DatabaseTargetRequest { database: None },
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "code": "profile_not_found",
+                    "message": format!("connection '{name}' not found")
+                })
+            );
+        }
+
+        // A permitted connection proceeds past authorization (and fails later only because
+        // this test server has no database driver registered).
+        let (status, body) = post_json(
+            &client,
+            &handle.endpoint_url(),
+            raw,
+            "app-pg/health",
+            &DatabaseTargetRequest { database: None },
+        )
+        .await;
+        assert_ne!(status, StatusCode::NOT_FOUND, "{body}");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http_rejects_databases_and_namespaces_outside_the_profile() {
+        let raw = "qdx_ak_all_secret";
+        let handle =
+            start_test_server(http_config(vec![test_key("all", &["*"], raw)], Vec::new()), app_profiles())
+                .await;
+        let base = handle.endpoint_url();
+        let client = reqwest::Client::new();
+        let other = || DatabaseTargetRequest {
+            database: Some("other".into()),
+        };
+
+        // Every handler refuses a `database` other than the profile's own.
+        let database_cases = [
+            ("app-pg/health", serde_json::to_value(other()).unwrap()),
+            ("app-pg/databases", serde_json::to_value(other()).unwrap()),
+            ("app-pg/schema", serde_json::to_value(other()).unwrap()),
+            (
+                "app-pg/query",
+                serde_json::to_value(ExecuteQueryRequest {
+                    query: "SELECT 1".into(),
+                    policy: POLICY,
+                    database: Some("other".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "app-pg/explain",
+                serde_json::to_value(ExplainQueryRequest {
+                    query: "SELECT 1".into(),
+                    analyze: false,
+                    policy: POLICY,
+                    database: Some("other".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "app-pg/joins",
+                serde_json::to_value(SuggestJoinsRequest {
+                    namespace: None,
+                    object: None,
+                    database: Some("other".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "app-pg/staged-edits",
+                serde_json::to_value(ApplyStagedEditsRequest {
+                    edits: vec![staged_edit("public")],
+                    policy: POLICY,
+                    database: Some("other".into()),
+                })
+                .unwrap(),
+            ),
+        ];
+        for (action, body) in &database_cases {
+            let (status, resp) = post_json(&client, &base, raw, action, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {resp}");
+            assert_eq!(resp["code"], "forbidden", "{action}");
+        }
+
+        // `show_all_databases` is the explicit opt-in: the request proceeds past the boundary.
+        let (status, resp) = post_json(&client, &base, raw, "wide-pg/health", &other()).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{resp}");
+
+        // MongoDB namespaces are databases: every handler that takes one refuses another.
+        let browse_in = |namespace: &str| BrowseApiRequest {
+            request: qdx_core::BrowseRequest {
+                namespace: namespace.into(),
+                container: "orders".into(),
+                filter: None,
+                order_by: None,
+                limit: 10,
+                offset: 0,
+            },
+            policy: POLICY,
+            database: None,
+        };
+        let namespace_cases = [
+            (
+                "shop-mongo/count",
+                serde_json::to_value(CountRowsRequest {
+                    namespace: "other".into(),
+                    name: "orders".into(),
+                    filter: None,
+                    policy: POLICY,
+                    database: None,
+                })
+                .unwrap(),
+            ),
+            ("shop-mongo/browse", serde_json::to_value(browse_in("other")).unwrap()),
+            // The driver opens the whole namespace as the database: a dotted one that merely
+            // starts with the profile database is still another database.
+            ("shop-mongo/browse", serde_json::to_value(browse_in("shop.orders")).unwrap()),
+            (
+                "shop-mongo/describe",
+                serde_json::to_value(DescribeObjectRequest {
+                    namespace: "other".into(),
+                    name: "orders".into(),
+                    database: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "shop-mongo/stats",
+                serde_json::to_value(DescribeObjectRequest {
+                    namespace: "other".into(),
+                    name: "orders".into(),
+                    database: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "shop-mongo/joins",
+                serde_json::to_value(SuggestJoinsRequest {
+                    namespace: Some("other".into()),
+                    object: None,
+                    database: None,
+                })
+                .unwrap(),
+            ),
+            (
+                "shop-mongo/staged-edits",
+                serde_json::to_value(ApplyStagedEditsRequest {
+                    edits: vec![staged_edit("other")],
+                    policy: ExecutionPolicy {
+                        readonly: false,
+                        ..POLICY
+                    },
+                    database: None,
+                })
+                .unwrap(),
+            ),
+        ];
+        for (action, body) in &namespace_cases {
+            let (status, resp) = post_json(&client, &base, raw, action, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action}: {resp}");
+            assert_eq!(resp["code"], "forbidden", "{action}");
+        }
+
+        // The profile's own database passes the boundary.
+        let (status, resp) = post_json(&client, &base, raw, "shop-mongo/browse", &browse_in("shop")).await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{resp}");
+
+        handle.shutdown();
+    }
+
+    /// Locks the test client's address out for bad keys with [`MAX_AUTH_FAILURES`] failures.
+    async fn lock_out_bad_keys(client: &reqwest::Client, base: &str) {
+        for attempt in 1..=MAX_AUTH_FAILURES {
+            let (status, body) = post_json(
+                client,
+                base,
+                "qdx_ak_wrong",
+                "nope/health",
+                &DatabaseTargetRequest { database: None },
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_repeated_failed_authentication_is_throttled() {
+        let handle = start_test_server(http_config(Vec::new(), Vec::new()), Vec::new()).await;
+        let client = reqwest::Client::new();
+        let base = handle.endpoint_url();
+        lock_out_bad_keys(&client, &base).await;
+
+        // The next bad key from this address is refused without being checked.
+        let (status, body) = post_json(
+            &client,
+            &base,
+            "qdx_ak_wrong",
+            "nope/health",
+            &DatabaseTargetRequest { database: None },
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["code"], "rate_limited");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http_valid_key_is_not_locked_out_by_failures_from_the_same_address() {
+        const GOOD: &str = "qdx_ak_good_secret";
+        let handle = start_test_server(
+            http_config(vec![test_key("all", &["*"], GOOD)], Vec::new()),
+            app_profiles(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let base = handle.endpoint_url();
+
+        // Ten bad keys from this address throttle bad keys only.
+        lock_out_bad_keys(&client, &base).await;
+        let (status, body) = post_json(
+            &client,
+            &base,
+            "qdx_ak_wrong",
+            "nope/health",
+            &DatabaseTargetRequest { database: None },
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+        // The very same address with a valid key is served as usual (it fails later only
+        // because this test server has no database driver registered).
+        let (status, body) = post_json(
+            &client,
+            &base,
+            GOOD,
+            "app-pg/health",
+            &DatabaseTargetRequest { database: None },
+        )
+        .await;
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_ne!(status, StatusCode::NOT_FOUND, "{body}");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn key_in_flight_budget_is_per_key_and_freed_when_requests_complete() {
+        let limiter = KeyConcurrencyLimiter::default();
+        let mut parked: Vec<_> = (0..MAX_IN_FLIGHT_PER_KEY)
+            .map(|_| limiter.try_acquire("busy").expect("within the budget"))
+            .collect();
+        assert!(
+            limiter.try_acquire("busy").is_none(),
+            "the budget of the key is exhausted"
+        );
+
+        // Another key has a budget of its own.
+        assert!(limiter.try_acquire("other").is_some());
+
+        // Completing a request frees its slot.
+        drop(parked.pop());
+        let reacquired = limiter.try_acquire("busy").expect("the freed slot is reusable");
+        assert!(limiter.try_acquire("busy").is_none());
+
+        // A full table forgets idle keys but never one with a request in flight.
+        for i in 0..MAX_TRACKED_KEY_IDS {
+            drop(limiter.try_acquire(&format!("idle-{i}")));
+        }
+        let table = limiter.lock();
+        assert!(table.len() <= MAX_TRACKED_KEY_IDS);
+        assert!(table.contains_key("busy"));
+        assert!(!table.contains_key("other"));
+        drop(table);
+        assert!(limiter.try_acquire("busy").is_none());
+        drop(reacquired);
+    }
+
+    #[test]
+    fn active_request_count_is_released_even_when_a_request_is_cancelled() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let guard = ActiveRequest::new(&counter);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(guard);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// Driver whose `health_check` parks until the test adds permits to `gate`.
+    struct ParkingDriver {
+        gate: Arc<Semaphore>,
+        entered: Arc<AtomicUsize>,
+    }
+
+    fn not_exercised() -> QdxError {
+        QdxError::UnsupportedCapability("not exercised by this test".into())
+    }
+
+    #[async_trait]
+    impl DatabaseDriver for ParkingDriver {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::SQL
+        }
+
+        async fn health_check(&self) -> Result<ConnectionHealth> {
+            self.entered.fetch_add(1, Ordering::Relaxed);
+            let _permit = self.gate.acquire().await;
+            Ok(ConnectionHealth {
+                driver_version: "parking".into(),
+                latency_ms: 0,
+            })
+        }
+
+        async fn introspect_schema(&self) -> Result<SchemaTree> {
+            Err(not_exercised())
+        }
+
+        async fn describe_object(&self, _: &str, _: &str) -> Result<ObjectSchema> {
+            Err(not_exercised())
+        }
+
+        async fn object_stats(&self, _: &str, _: &str) -> Result<ObjectStats> {
+            Err(not_exercised())
+        }
+
+        async fn count_rows(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &ExecutionPolicy,
+        ) -> Result<u64> {
+            Err(not_exercised())
+        }
+
+        async fn suggest_joins(
+            &self,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<Vec<JoinSuggestion>> {
+            Err(not_exercised())
+        }
+
+        async fn execute_query(&self, _: &str, _: &ExecutionPolicy) -> Result<Vec<QueryResult>> {
+            Err(not_exercised())
+        }
+
+        async fn browse_object(
+            &self,
+            _: &BrowseRequest,
+            _: &ExecutionPolicy,
+        ) -> Result<QueryResult> {
+            Err(not_exercised())
+        }
+
+        async fn explain_query(
+            &self,
+            _: &str,
+            _: bool,
+            _: &ExecutionPolicy,
+        ) -> Result<ExplainPlan> {
+            Err(not_exercised())
+        }
+
+        async fn apply_staged_edits(
+            &self,
+            _: &[StagedEdit],
+            _: &ExecutionPolicy,
+        ) -> Result<MutationResult> {
+            Err(not_exercised())
+        }
+    }
+
+    struct ParkingFactory {
+        gate: Arc<Semaphore>,
+        entered: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DriverFactory for ParkingFactory {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Postgres
+        }
+
+        async fn connect(
+            &self,
+            _profile: &ConnectionProfile,
+            _secret_uri: &SecretString,
+        ) -> Result<Arc<dyn DatabaseDriver>> {
+            Ok(Arc::new(ParkingDriver {
+                gate: Arc::clone(&self.gate),
+                entered: Arc::clone(&self.entered),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn http_requests_in_flight_are_capped_per_key() {
+        const BUSY: &str = "qdx_ak_busy_secret";
+        const OTHER: &str = "qdx_ak_other_secret";
+        let gate = Arc::new(Semaphore::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (store, _) = test_runtime(app_profiles());
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(ParkingFactory {
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+        }));
+        let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+        let handle = start_remote_api_daemon(
+            http_config(
+                vec![test_key("busy", &["*"], BUSY), test_key("other", &["*"], OTHER)],
+                Vec::new(),
+            ),
+            store,
+            manager,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let base = handle.endpoint_url();
+        let health = |raw_key: &'static str| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                post_json(
+                    &client,
+                    &base,
+                    raw_key,
+                    "app-pg/health",
+                    &DatabaseTargetRequest { database: None },
+                )
+                .await
+            }
+        };
+        let wait_until_entered = |count: usize| {
+            let entered = &entered;
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while entered.load(Ordering::Relaxed) < count {
+                    assert!(Instant::now() < deadline, "requests never reached the driver");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+
+        // The key's whole budget is parked inside the driver.
+        let mut parked = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_PER_KEY {
+            parked.push(tokio::spawn(health(BUSY)));
+        }
+        wait_until_entered(MAX_IN_FLIGHT_PER_KEY).await;
+
+        // One more request of the same key is refused without reaching the driver.
+        let (status, body) = health(BUSY).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["code"], "too_many_requests");
+        assert_eq!(entered.load(Ordering::Relaxed), MAX_IN_FLIGHT_PER_KEY);
+
+        // Another key has a budget of its own.
+        let other = tokio::spawn(health(OTHER));
+        wait_until_entered(MAX_IN_FLIGHT_PER_KEY + 1).await;
+
+        // Releasing the driver completes every parked request and frees the budgets.
+        gate.add_permits(MAX_IN_FLIGHT_PER_KEY + 1);
+        for task in parked {
+            let (status, body) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(other.await.unwrap().0, StatusCode::OK);
+        assert_eq!(handle.active_clients(), 0);
+        gate.add_permits(1);
+        let (status, body) = health(BUSY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn http_databases_discloses_only_the_profile_database_without_show_all() {
+        const RAW: &str = "qdx_ak_all_secret";
+        let mut profiles = app_profiles();
+        profiles.push(profile_request(
+            "nodb-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432",
+            false,
+        ));
+        let handle = start_test_server(
+            http_config(vec![test_key("all", &["*"], RAW)], Vec::new()),
+            profiles,
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let base = handle.endpoint_url();
+        let target = |database: Option<&str>| DatabaseTargetRequest {
+            database: database.map(ToString::to_string),
+        };
+
+        // Only the profile's own database is disclosed: the driver is never asked for the
+        // full list (this test server registers none), with or without an explicit target.
+        for database in [None, Some("app")] {
+            let (status, body) =
+                post_json(&client, &base, RAW, "app-pg/databases", &target(database)).await;
+            assert_eq!(status, StatusCode::OK, "{database:?}: {body}");
+            assert_eq!(body, serde_json::json!(["app"]), "{database:?}");
+        }
+        // Another database is refused exactly like by the other handlers.
+        let (status, body) =
+            post_json(&client, &base, RAW, "app-pg/databases", &target(Some("analytics"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // A profile without a database has nothing to disclose.
+        let (status, body) =
+            post_json(&client, &base, RAW, "nodb-pg/databases", &target(None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!([]));
+
+        // `show_all_databases` keeps asking the driver for the full list.
+        let (status, body) =
+            post_json(&client, &base, RAW, "wide-pg/databases", &target(None)).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+
+        handle.shutdown();
+    }
+
+    /// Sends a one-off `/healthz` request on `conn` and returns the raw response (empty when
+    /// the server closed the connection without answering).
+    async fn healthz_raw(conn: &mut TcpStream) -> Vec<u8> {
+        let _ = conn
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut response = Vec::new();
+        let _ = conn.read_to_end(&mut response).await;
+        response
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_cap_are_closed_until_one_frees_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_router_capped(
+            listener,
+            Router::new().route("/healthz", get(handle_healthz)),
+            2,
+            IDLE_CONNECTION_TIMEOUT,
+            shutdown_rx,
+        ));
+
+        // Two idle connections hold both permits.
+        let mut idle = Vec::new();
+        for _ in 0..2 {
+            idle.push(TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // A third one is closed without ever being answered.
+        let mut over_cap = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), over_cap.read(&mut byte))
+            .await
+            .expect("a connection over the cap must be closed right away")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // The connections that hold a permit are served as usual.
+        let mut kept = idle.pop().unwrap();
+        let response = healthz_raw(&mut kept).await;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        drop(kept);
+        drop(over_cap);
+        drop(idle.pop().unwrap());
+
+        // Freed permits admit new connections again.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let response = healthz_raw(&mut conn).await;
+            if response.starts_with(b"HTTP/1.1 200") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a freed permit must admit new connections"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must stop once shutdown is requested")
+            .unwrap();
+    }
+
+    /// `PermittedStream` over one end of a `duplex` pair, built as the listener builds it, and
+    /// the peer's end.
+    fn permitted_duplex(
+        idle_timeout: Duration,
+    ) -> (PermittedStream<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (server, peer) = tokio::io::duplex(64);
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = budget.clone().try_acquire_owned().unwrap();
+        (PermittedStream::new(server, permit, idle_timeout), peer)
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_fails_with_the_idle_timeout_and_frees_its_permit() {
+        const IDLE: Duration = Duration::from_millis(100);
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = budget.clone().try_acquire_owned().unwrap();
+        let (server, _peer) = tokio::io::duplex(64);
+        let mut stream = PermittedStream::new(server, permit, IDLE);
+        assert!(
+            budget.try_acquire().is_err(),
+            "the permit is held while the connection lives"
+        );
+
+        // The peer never sends anything: once the idle deadline passed, the read fails...
+        let mut byte = [0u8; 1];
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("a silent connection must be closed by the idle timeout")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "connection idle timeout");
+        assert!(started.elapsed() >= IDLE / 2, "closed before the deadline");
+
+        // ...and dropping the failed connection, as the server does, releases the permit.
+        drop(stream);
+        assert!(budget.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn traffic_on_the_connection_restarts_the_idle_deadline() {
+        const IDLE: Duration = Duration::from_millis(200);
+        let mut byte = [0u8; 1];
+        let mut buf = [0u8; 4];
+
+        // Bytes read half-way through the window restart the deadline from that read...
+        let (mut stream, mut peer) = permitted_duplex(IDLE);
+        tokio::time::sleep(IDLE / 2).await;
+        peer.write_all(b"ping").await.unwrap();
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        // ...so the connection outlives its original deadline...
+        tokio::time::sleep(IDLE / 2 + Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), stream.read(&mut byte))
+                .await
+                .is_err(),
+            "the connection was closed by the deadline the read had restarted"
+        );
+        // ...until the restarted one passes.
+        let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("the connection must be closed once the restarted deadline passed")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Bytes written restart it too, so a peer that slowly reads a response is not cut off.
+        let (mut stream, mut peer) = permitted_duplex(IDLE);
+        tokio::time::sleep(IDLE / 2).await;
+        stream.write_all(b"pong").await.unwrap();
+        peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        tokio::time::sleep(IDLE / 2 + Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), stream.read(&mut byte))
+                .await
+                .is_err(),
+            "the connection was closed by the deadline the write had restarted"
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("the connection must be closed once the restarted deadline passed")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn silent_connections_release_their_permit_after_the_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_router_capped(
+            listener,
+            Router::new().route("/healthz", get(handle_healthz)),
+            1,
+            Duration::from_millis(500),
+            shutdown_rx,
+        ));
+
+        // One silent connection holds the only permit, so a second one is closed at once...
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut over_cap = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), over_cap.read(&mut byte))
+            .await
+            .expect("a connection over the cap must be closed right away")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // ...until the idle timeout closes the silent one, which frees its permit...
+        let read = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut byte))
+            .await
+            .expect("a silent connection must be closed by the idle timeout")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // ...and new connections are served again although no peer closed a socket by hand.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let response = healthz_raw(&mut conn).await;
+            if response.starts_with(b"HTTP/1.1 200") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the permit of the closed connection must admit new connections"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server must stop once shutdown is requested")
+            .unwrap();
     }
 }

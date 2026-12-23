@@ -15,6 +15,8 @@ use qdx_core::{
     redact_secrets,
 };
 
+use crate::client::{METADATA_TIMEOUT, METADATA_TIMEOUT_MS, bounded};
+
 /// MongoDB [`DriverFactory`] implementation backed by the official `mongodb` driver.
 #[derive(Debug, Default)]
 pub struct MongoDriverFactory;
@@ -80,15 +82,23 @@ impl DatabaseDriver for MongoDriver {
     async fn health_check(&self) -> Result<ConnectionHealth> {
         let start = Instant::now();
         let db = self.client.database(&self.default_db);
-        db.run_command(doc! { "ping": 1 })
-            .await
-            .map_err(|err| self.scrub_conn(err))?;
+        // Bounded client-side: a server that accepts the socket but never answers must
+        // still report unhealthy at the metadata deadline.
+        bounded(METADATA_TIMEOUT, METADATA_TIMEOUT_MS, async {
+            db.run_command(doc! { "ping": 1 })
+                .await
+                .map_err(|err| self.scrub_conn(err))
+        })
+        .await?;
 
-        let version = match self
-            .client
-            .database("admin")
-            .run_command(doc! { "buildInfo": 1 })
-            .await
+        let version = match bounded(METADATA_TIMEOUT, METADATA_TIMEOUT_MS, async {
+            self.client
+                .database("admin")
+                .run_command(doc! { "buildInfo": 1 })
+                .await
+                .map_err(|err| self.scrub_conn(err))
+        })
+        .await
         {
             Ok(info) => info
                 .get_str("version")

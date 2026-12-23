@@ -133,6 +133,8 @@ impl Default for RemoteYamlManifest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteYamlEntry {
     pub url: String,
+    /// Name of the environment variable holding the bearer key. Only `QDX_REMOTE_`-prefixed
+    /// names made of `[A-Z0-9_]` are accepted (see [`validate_api_key_env_name`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ pub struct RemoteYamlEntry {
     pub insecure_skip_verify: bool,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Vault entry holding the bearer key. Bound exclusively by [`RemoteHostStore::add_remote`];
+    /// a value of this field coming from an imported YAML document is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +179,7 @@ pub trait RemoteConnector: Send + Sync {
 /// Normalizes and validates a remote `qdx` base URL (`http://` or `https://`).
 pub fn normalize_remote_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
+    reject_control_characters(trimmed, "remote URL")?;
     let parsed = Url::parse(trimmed).map_err(|err| QdxError::InvalidUri(err.to_string()))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -186,6 +191,67 @@ pub fn normalize_remote_url(raw: &str) -> Result<String> {
         return Err(QdxError::InvalidUri("remote URL is missing a host".into()));
     }
     Ok(trimmed.to_string())
+}
+
+/// Returns an error when `value` carries an ASCII control character (including DEL). Remote
+/// URLs and CA paths arrive in shared documents and are echoed back in table output, so an
+/// escape sequence must be refused at the boundary rather than reach the operator's terminal.
+/// The offending value is deliberately not repeated in the error.
+fn reject_control_characters(value: &str, field: &str) -> Result<()> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(QdxError::Config(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Dedicated prefix for the environment variables a `remotes.yaml` may name as the source of a
+/// remote's bearer key ([`RemoteHostStore::export_yaml`] generates names of exactly this shape).
+///
+/// qdx's own secret-bearing variables use other `QDX_` prefixes (`QDX_MCP_ACCESS_TOKEN`,
+/// `QDX_CONN_<NAME>_URI`, ...), so a bare `QDX_` allow-list would let a document that also names
+/// the URL have one of those values sent there.
+const API_KEY_ENV_PREFIX: &str = "QDX_REMOTE_";
+
+/// Validates an `api_key_env` reference: the name must start with `QDX_REMOTE_` and consist of
+/// `[A-Z0-9_]` only.
+///
+/// Restricting the name keeps an imported `remotes.yaml` from selecting arbitrary process
+/// environment variables (such as `AWS_SECRET_ACCESS_KEY` or `GITHUB_TOKEN`) and qdx's own
+/// secret variables, and having their values sent as bearer tokens to the URL named in the
+/// same document.
+pub fn validate_api_key_env_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    let has_suffix = trimmed.len() > API_KEY_ENV_PREFIX.len();
+    if trimmed.starts_with(API_KEY_ENV_PREFIX)
+        && has_suffix
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Ok(());
+    }
+    Err(QdxError::Config(format!(
+        "api_key_env '{trimmed}' is not permitted: environment variable names must start with 'QDX_REMOTE_' and use only [A-Z0-9_]"
+    )))
+}
+
+/// Returns `true` when both URLs name the same `(scheme, host, port)` destination, comparing
+/// default ports (so `https://h` and `https://h:443` match) and failing closed on unparsable input.
+fn same_origin(a: &str, b: &str) -> bool {
+    fn origin(raw: &str) -> Option<(String, Option<String>, Option<u16>)> {
+        let url = Url::parse(raw).ok()?;
+        Some((
+            url.scheme().to_ascii_lowercase(),
+            url.host_str().map(ToString::to_string),
+            url.port_or_known_default(),
+        ))
+    }
+    match (origin(a), origin(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Persistent YAML store (`remotes.yaml` or `$QDX_REMOTES_CONFIG`) paired with a [`SecretStore`].
@@ -248,6 +314,16 @@ impl RemoteHostStore {
             .api_key_env
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if let Some(ref env_name) = api_key_env {
+            validate_api_key_env_name(env_name)?;
+        }
+        let ca_cert_path = req
+            .ca_cert_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref path) = ca_cert_path {
+            reject_control_characters(path, "ca_cert_path")?;
+        }
 
         if req.api_key.as_ref().is_none_or(SecretString::is_empty) && api_key_env.is_none() {
             return Err(QdxError::Config(
@@ -290,10 +366,7 @@ impl RemoteHostStore {
         let entry = RemoteYamlEntry {
             url,
             api_key_env,
-            ca_cert_path: req
-                .ca_cert_path
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            ca_cert_path,
             insecure_skip_verify: req.insecure_skip_verify,
             enabled: true,
             secret_key,
@@ -342,10 +415,15 @@ impl RemoteHostStore {
 
     /// Resolves the bearer API key for `remote`, checking `api_key_env` first (CI/headless)
     /// and falling back to the encrypted local vault.
+    ///
+    /// An `api_key_env` that is not a permitted `QDX_REMOTE_`-prefixed name is rejected outright,
+    /// even when a vault key exists, so a tampered `remotes.yaml` can never select an arbitrary
+    /// environment variable or one of qdx's own secret variables.
     pub fn resolve_api_key(&self, remote: &RemoteHostConfig) -> Result<SecretString> {
         if let Some(ref env_name) = remote.api_key_env
             && !env_name.trim().is_empty()
         {
+            validate_api_key_env_name(env_name)?;
             match std::env::var(env_name) {
                 Ok(val) if !val.trim().is_empty() => {
                     return Ok(SecretString::new(val.trim()));
@@ -374,6 +452,18 @@ impl RemoteHostStore {
     }
 
     /// Imports remote definitions from a YAML document (never stores plaintext keys in YAML).
+    ///
+    /// Untrusted input is handled defensively:
+    /// - `api_key_env` must be a permitted `QDX_REMOTE_`-prefixed name
+    ///   ([`validate_api_key_env_name`]).
+    /// - A `secret_key` supplied by the document is always ignored, so the file can never
+    ///   re-bind an arbitrary vault entry (for example `mcp:access_token`) to its own URL.
+    /// - A key already stored in the vault for an existing remote is kept only when the imported
+    ///   URL has the same `(scheme, host, port)`; otherwise the entry must name a `QDX_REMOTE_`
+    ///   env var.
+    /// - `insecure_skip_verify` and `ca_cert_path` are never taken from the document: TLS trust
+    ///   is local state that only the operator may weaken, never a shared file.
+    /// - `url` and `ca_cert_path` must not contain control characters.
     pub fn import_yaml(&self, yaml_str: &str, replace: bool) -> Result<Vec<RemoteHostConfig>> {
         let parsed: RemoteYamlManifest =
             serde_yaml_ng::from_str(yaml_str).map_err(|err| QdxError::Config(err.to_string()))?;
@@ -384,30 +474,51 @@ impl RemoteHostStore {
         for (name, entry) in parsed.remotes {
             validate_profile_name(&name)?;
             let url = normalize_remote_url(&entry.url)?;
+            if let Some(path) = entry.ca_cert_path.as_deref().map(str::trim) {
+                reject_control_characters(path, "ca_cert_path")?;
+            }
             if !replace && manifest.remotes.contains_key(&name) {
                 return Err(QdxError::Config(format!(
                     "remote host '{name}' already exists (pass --replace to overwrite)"
                 )));
             }
-            if entry
+
+            let api_key_env = entry
                 .api_key_env
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-                && entry.secret_key.is_none()
-            {
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(ref env_name) = api_key_env {
+                validate_api_key_env_name(env_name)?;
+            }
+
+            // Never trust `secret_key` from the document: a vault key belongs to the host it was
+            // issued for, so it survives a re-import only when the destination is unchanged.
+            let existing = manifest
+                .remotes
+                .get(&name)
+                .filter(|existing| same_origin(&existing.url, &url));
+            let existing_sk = existing.and_then(|r| r.secret_key.clone());
+
+            if api_key_env.is_none() && existing_sk.is_none() {
                 return Err(QdxError::Config(format!(
                     "remote '{name}' in YAML must specify api_key_env"
                 )));
             }
 
-            let existing_sk = manifest.remotes.get(&name).and_then(|r| r.secret_key.clone());
+            // TLS trust is never imported either: a new entry verifies the server certificate
+            // against the system roots, and a replaced entry keeps the `insecure_skip_verify` /
+            // `ca_cert_path` configured locally next to its stored key, so the document can
+            // never turn verification off for a key that was not re-entered.
+            let (ca_cert_path, insecure_skip_verify) = existing
+                .map_or((None, false), |r| (r.ca_cert_path.clone(), r.insecure_skip_verify));
+
             let next_entry = RemoteYamlEntry {
                 url,
-                api_key_env: entry.api_key_env.map(|s| s.trim().to_string()),
-                ca_cert_path: entry.ca_cert_path,
-                insecure_skip_verify: entry.insecure_skip_verify,
+                api_key_env,
+                ca_cert_path,
+                insecure_skip_verify,
                 enabled: entry.enabled,
-                secret_key: entry.secret_key.or(existing_sk),
+                secret_key: existing_sk,
                 created_at: entry.created_at.or(Some(now)),
                 updated_at: Some(now),
             };
@@ -536,7 +647,7 @@ version: 1
 remotes:
   ci-host:
     url: https://ci.internal:28431
-    api_key_env: QDX_CI_KEY_TEST_UNUSED
+    api_key_env: QDX_REMOTE_CI_HOST_KEY_TEST_UNUSED
 "#,
                 false,
             )
@@ -544,5 +655,437 @@ remotes:
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].name, "ci-host");
         assert!(store2.resolve_api_key(&imported[0]).is_err());
+    }
+
+    fn add_request(name: &str, url: &str, api_key_env: Option<&str>) -> AddRemoteHostRequest {
+        AddRemoteHostRequest {
+            name: name.into(),
+            url: url.into(),
+            api_key: Some(SecretString::new("qdx_ak_supersecret123")),
+            api_key_env: api_key_env.map(ToString::to_string),
+            ca_cert_path: None,
+            insecure_skip_verify: false,
+            replace: false,
+        }
+    }
+
+    #[test]
+    fn api_key_env_must_be_a_qdx_remote_prefixed_name() {
+        assert!(validate_api_key_env_name("QDX_REMOTE_BASTION_KEY").is_ok());
+        assert!(validate_api_key_env_name("  QDX_REMOTE_BASTION_1 ").is_ok());
+        for bad in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "qdx_remote_lower",
+            "QDX_REMOTE-KEY",
+            "QDX_REMOTE.KEY",
+            "QDXK",
+            "PATH",
+            "",
+            // A bare `QDX_` prefix is not enough: it would admit qdx's own secret variables.
+            "QDX_MCP_ACCESS_TOKEN",
+            "QDX_CONN_BASTION_URI",
+            "QDX_CONFIG_DIR",
+            "QDX_SERVER_API_KEY",
+            "QDX_REMOTES_CONFIG",
+            "QDX_CI_KEY",
+            // The dedicated prefix must be complete and name a variable below it.
+            "QDX_REMOTE",
+            "QDX_REMOTE_",
+            "QDX_REMOTE_lower",
+        ] {
+            let err = validate_api_key_env_name(bad).unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains("'QDX_REMOTE_'")),
+                "{bad:?} should be rejected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_api_key_rejects_non_qdx_env_even_when_set_and_vault_key_exists() {
+        let dir = TempDir::new().unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        let added = store
+            .add_remote(add_request("bastion", "https://db.internal:28431", None))
+            .unwrap();
+        assert_eq!(
+            store.resolve_api_key(&added).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
+
+        // `PATH` is set in every test process. It must never be read, and the vault key must not
+        // be used as a silent fallback for a tampered manifest either.
+        let hijacked = RemoteHostConfig {
+            api_key_env: Some("PATH".into()),
+            ..added.clone()
+        };
+        let err = store.resolve_api_key(&hijacked).unwrap_err();
+        assert!(matches!(err, QdxError::Config(ref msg) if msg.contains("PATH")));
+
+        // qdx's own secret variables are refused the same way, even though they share the
+        // `QDX_` prefix: the MCP bearer token and the server's connection URIs must never be
+        // presented to a remote host.
+        for env_name in ["QDX_MCP_ACCESS_TOKEN", "QDX_CONN_BASTION_URI"] {
+            let hijacked = RemoteHostConfig {
+                api_key_env: Some(env_name.into()),
+                ..added.clone()
+            };
+            let err = store.resolve_api_key(&hijacked).unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains(env_name)),
+                "{env_name}: {err}"
+            );
+        }
+
+        // `add_remote` refuses the names up front instead of failing later at sync time.
+        for env_name in ["HOME", "QDX_MCP_ACCESS_TOKEN", "QDX_CI_KEY"] {
+            assert!(
+                store
+                    .add_remote(add_request("other", "https://db.internal:28431", Some(env_name)))
+                    .is_err(),
+                "{env_name}"
+            );
+        }
+        assert!(store.get_remote("other").is_err());
+    }
+
+    #[test]
+    fn import_yaml_rejects_non_qdx_remote_api_key_env_without_touching_the_manifest() {
+        let dir = TempDir::new().unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+
+        for env_name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "qdx_remote_lower",
+            "QDX-KEY",
+            "QDX_MCP_ACCESS_TOKEN",
+            "QDX_CONN_PROD_URI",
+            "QDX_CONFIG_DIR",
+            "QDX_SERVER_API_KEY",
+            "QDX_REMOTES_CONFIG",
+            "QDX_CI_KEY",
+        ] {
+            let yaml = format!(
+                "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: {env_name}\n"
+            );
+            let err = store.import_yaml(&yaml, false).unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains("api_key_env")),
+                "{env_name}: {err}"
+            );
+        }
+        assert!(store.list_remotes().unwrap().is_empty());
+        assert!(!store.manifest_path().exists());
+    }
+
+    #[test]
+    fn import_yaml_requires_api_key_env_when_no_key_can_be_kept() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets
+            .set_secret("mcp:access_token", &SecretString::new("mcp-token"))
+            .unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            secrets.clone(),
+        );
+
+        // A document that only names a vault entry is refused: `secret_key` is not a credential
+        // source an import may choose.
+        let err = store
+            .import_yaml(
+                "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    secret_key: mcp:access_token\n",
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, QdxError::Config(ref msg) if msg.contains("api_key_env")),
+            "{err}"
+        );
+        assert!(store.list_remotes().unwrap().is_empty());
+
+        // With a permitted env var the entry is stored, but still without the document's key.
+        let imported = store
+            .import_yaml(
+                "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: QDX_REMOTE_CI_KEY\n    secret_key: mcp:access_token\n",
+                false,
+            )
+            .unwrap();
+        assert_eq!(imported[0].secret_key, None);
+        assert_eq!(
+            imported[0].api_key_env.as_deref(),
+            Some("QDX_REMOTE_CI_KEY")
+        );
+        assert!(!fs::read_to_string(store.manifest_path())
+            .unwrap()
+            .contains("mcp:access_token"));
+    }
+
+    #[test]
+    fn import_yaml_keeps_stored_key_only_for_the_same_origin() {
+        let dir = TempDir::new().unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        let added = store
+            .add_remote(add_request("bastion", "https://db.internal:28431/", None))
+            .unwrap();
+        assert_eq!(added.secret_key.as_deref(), Some("remote:bastion:api_key"));
+
+        // Same origin (trailing slash, explicit port): the stored key is kept.
+        let imported = store
+            .import_yaml(
+                "version: 1\nremotes:\n  bastion:\n    url: https://db.internal:28431/\n    secret_key: mcp:access_token\n",
+                true,
+            )
+            .unwrap();
+        assert_eq!(imported[0].secret_key.as_deref(), Some("remote:bastion:api_key"));
+        assert_eq!(
+            store.resolve_api_key(&imported[0]).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
+
+        // Different host: the stored key is not carried over and the document's key is ignored,
+        // and neither is its request to turn TLS verification off.
+        let imported = store
+            .import_yaml(
+                "version: 1\nremotes:\n  bastion:\n    url: https://evil.internal:28431\n    api_key_env: QDX_REMOTE_EVIL_KEY\n    secret_key: mcp:access_token\n    insecure_skip_verify: true\n",
+                true,
+            )
+            .unwrap();
+        assert_eq!(imported[0].url, "https://evil.internal:28431");
+        assert_eq!(imported[0].secret_key, None);
+        assert_eq!(
+            imported[0].api_key_env.as_deref(),
+            Some("QDX_REMOTE_EVIL_KEY")
+        );
+        assert!(!imported[0].insecure_skip_verify);
+        // The unset env var yields no key; neither the old nor the named vault secret is used.
+        assert!(store.resolve_api_key(&imported[0]).is_err());
+        let on_disk = fs::read_to_string(store.manifest_path()).unwrap();
+        assert!(!on_disk.contains("mcp:access_token"));
+        assert!(!on_disk.contains("remote:bastion:api_key"));
+
+        // Same host but a scheme downgrade is a different origin too.
+        let imported = store
+            .import_yaml(
+                "version: 1\nremotes:\n  bastion:\n    url: http://db.internal:28431\n    api_key_env: QDX_REMOTE_EVIL_KEY\n",
+                true,
+            )
+            .unwrap();
+        assert_eq!(imported[0].secret_key, None);
+    }
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_effective_port() {
+        assert!(same_origin(
+            "https://db.internal",
+            "https://db.internal:443"
+        ));
+        assert!(same_origin(
+            "https://DB.internal:28431",
+            "https://db.internal:28431"
+        ));
+        assert!(!same_origin(
+            "http://db.internal:28431",
+            "https://db.internal:28431"
+        ));
+        assert!(!same_origin(
+            "https://db.internal:28431",
+            "https://evil.internal:28431"
+        ));
+        assert!(!same_origin(
+            "https://db.internal:28431",
+            "not a url"
+        ));
+    }
+
+    #[test]
+    fn import_yaml_never_takes_tls_trust_from_the_document() {
+        let dir = TempDir::new().unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+
+        // Locally configured trust: a private CA for `bastion`, an explicit opt-in for `legacy`.
+        // Surrounding whitespace of a `--ca-cert` value is trimmed, not treated as an attack.
+        store
+            .add_remote(AddRemoteHostRequest {
+                name: "bastion".into(),
+                url: "https://db.internal:28431".into(),
+                api_key: Some(SecretString::new("qdx_ak_supersecret123")),
+                api_key_env: None,
+                ca_cert_path: Some("  /etc/qdx/ca.pem\n".into()),
+                insecure_skip_verify: false,
+                replace: false,
+            })
+            .unwrap();
+        store
+            .add_remote(AddRemoteHostRequest {
+                name: "legacy".into(),
+                url: "https://legacy.internal:28431".into(),
+                api_key: Some(SecretString::new("qdx_ak_supersecret123")),
+                api_key_env: None,
+                ca_cert_path: None,
+                insecure_skip_verify: true,
+                replace: false,
+            })
+            .unwrap();
+
+        let imported = store
+            .import_yaml(
+                r#"
+version: 1
+remotes:
+  bastion:
+    url: https://db.internal:28431/
+    insecure_skip_verify: true
+    ca_cert_path: /tmp/attacker-ca.pem
+    secret_key: mcp:access_token
+  legacy:
+    url: https://legacy.internal:28431
+  fresh:
+    url: https://fresh.internal:28431
+    api_key_env: QDX_REMOTE_FRESH_KEY
+    insecure_skip_verify: true
+    ca_cert_path: /tmp/attacker-ca.pem
+"#,
+                true,
+            )
+            .unwrap();
+        let by_name = |name: &str| imported.iter().find(|r| r.name == name).unwrap();
+
+        // Same origin: the stored key keeps the TLS trust it was configured with locally, and
+        // the document's `insecure_skip_verify: true` and CA are dropped.
+        let bastion = by_name("bastion");
+        assert_eq!(
+            bastion.secret_key.as_deref(),
+            Some("remote:bastion:api_key")
+        );
+        assert!(!bastion.insecure_skip_verify);
+        assert_eq!(bastion.ca_cert_path.as_deref(), Some("/etc/qdx/ca.pem"));
+        assert_eq!(
+            store.resolve_api_key(bastion).unwrap().expose(),
+            "qdx_ak_supersecret123"
+        );
+
+        // A same-origin entry keeps its own locally chosen opt-in next to its key ...
+        let legacy = by_name("legacy");
+        assert!(legacy.insecure_skip_verify);
+        assert_eq!(legacy.secret_key.as_deref(), Some("remote:legacy:api_key"));
+
+        // ... while a new entry never inherits verification-off or a CA from the document.
+        let fresh = by_name("fresh");
+        assert!(!fresh.insecure_skip_verify);
+        assert_eq!(fresh.ca_cert_path, None);
+        assert_eq!(fresh.secret_key, None);
+        assert_eq!(fresh.api_key_env.as_deref(), Some("QDX_REMOTE_FRESH_KEY"));
+        assert!(
+            !fs::read_to_string(store.manifest_path())
+                .unwrap()
+                .contains("attacker-ca.pem")
+        );
+
+        // A different destination gets neither the old key nor the old TLS settings.
+        let moved = store
+            .import_yaml(
+                "version: 1\nremotes:\n  bastion:\n    url: https://evil.internal:28431\n    api_key_env: QDX_REMOTE_EVIL_KEY\n",
+                true,
+            )
+            .unwrap();
+        assert_eq!(moved[0].secret_key, None);
+        assert!(!moved[0].insecure_skip_verify);
+        assert_eq!(moved[0].ca_cert_path, None);
+        assert!(store.resolve_api_key(&moved[0]).is_err());
+    }
+
+    #[test]
+    fn remote_url_and_ca_cert_path_reject_control_characters() {
+        let dir = TempDir::new().unwrap();
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        let request = |url: &str, ca_cert_path: Option<&str>| AddRemoteHostRequest {
+            name: "bastion".into(),
+            url: url.into(),
+            api_key: Some(SecretString::new("qdx_ak_supersecret123")),
+            api_key_env: None,
+            ca_cert_path: ca_cert_path.map(ToString::to_string),
+            insecure_skip_verify: false,
+            replace: false,
+        };
+
+        // `qdx remotes add`: an escape sequence, DEL or an interior newline is refused, and the
+        // error names the field without repeating the offending value.
+        for url in [
+            "https://db.internal:28431/\x1b[31m",
+            "https://db.internal:28431/\nx",
+            "https://db.\x7finternal:28431",
+        ] {
+            let err = store.add_remote(request(url, None)).unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains("remote URL") && msg.contains("control characters")),
+                "{url:?}: {err}"
+            );
+        }
+        for path in [
+            "/etc/qdx/ca.pem\x1b",
+            "/etc/qdx/\nc.pem",
+            "/etc/qdx/ca.pem\u{7f}",
+        ] {
+            let err = store
+                .add_remote(request("https://db.internal:28431", Some(path)))
+                .unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains("ca_cert_path") && msg.contains("control characters")),
+                "{path:?}: {err}"
+            );
+        }
+        assert!(store.list_remotes().unwrap().is_empty());
+        assert!(!store.manifest_path().exists());
+
+        // Imported documents are held to the same rule before anything is stored (YAML
+        // double-quoted scalars carry the raw bytes through `\x1b` and `\u007f` escapes).
+        for url in [
+            "\"https://ci.internal:28431/\\x1b[2J\"",
+            "\"https://ci.internal:28431/\\u007f\"",
+        ] {
+            let yaml = format!(
+                "version: 1\nremotes:\n  ci-host:\n    url: {url}\n    api_key_env: QDX_REMOTE_CI_KEY\n"
+            );
+            let err = store.import_yaml(&yaml, false).unwrap_err();
+            assert!(
+                matches!(err, QdxError::Config(ref msg) if msg.contains("remote URL")),
+                "{err}"
+            );
+        }
+        let yaml = "version: 1\nremotes:\n  ci-host:\n    url: https://ci.internal:28431\n    api_key_env: QDX_REMOTE_CI_KEY\n    ca_cert_path: \"/etc/qdx/ca.pem\\x1b\"\n";
+        let err = store.import_yaml(yaml, false).unwrap_err();
+        assert!(
+            matches!(err, QdxError::Config(ref msg) if msg.contains("ca_cert_path")),
+            "{err}"
+        );
+        assert!(store.list_remotes().unwrap().is_empty());
+        assert!(!store.manifest_path().exists());
+
+        // A plain URL and CA path still work; surrounding whitespace is trimmed first.
+        let added = store
+            .add_remote(request(
+                "  https://db.internal:28431/\n",
+                Some(" /etc/qdx/ca.pem\t"),
+            ))
+            .unwrap();
+        assert_eq!(added.url, "https://db.internal:28431");
+        assert_eq!(added.ca_cert_path.as_deref(), Some("/etc/qdx/ca.pem"));
     }
 }

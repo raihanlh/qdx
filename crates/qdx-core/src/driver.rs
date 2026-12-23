@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
+use ring::digest::{Context as DigestContext, SHA256};
 use tokio::sync::RwLock;
 
 use crate::error::{QdxError, Result};
@@ -13,7 +14,9 @@ use crate::policy::ExecutionPolicy;
 use crate::profile::{
     ConnectionProfile, DriverKind, ProfileStore, split_federated_name, with_uri_database,
 };
-use crate::remote::{RemoteConnectionInfo, RemoteConnector, RemoteHostStore, RemoteSyncResult};
+use crate::remote::{
+    RemoteConnectionInfo, RemoteConnector, RemoteHostConfig, RemoteHostStore, RemoteSyncResult,
+};
 use crate::secret::SecretString;
 use crate::staged_edit::StagedEdit;
 
@@ -104,7 +107,91 @@ impl DriverRegistry {
 }
 
 type PoolKey = (String, Option<String>);
-type DriverPoolMap = HashMap<PoolKey, Arc<dyn DatabaseDriver>>;
+
+/// Maximum number of live driver pools cached in memory; the oldest entry is evicted once a new
+/// pool would exceed this size.
+pub const MAX_CACHED_POOLS: usize = 64;
+
+/// Opaque digest of the exact inputs a cached pool was built from (profile revision, TLS mode and
+/// resolved credential). Deliberately neither `Debug` nor serializable: a credential digest must
+/// never reach logs or disk.
+#[derive(Clone, PartialEq, Eq)]
+struct PoolFingerprint([u8; 32]);
+
+impl PoolFingerprint {
+    fn for_profile(profile: &ConnectionProfile, secret: &SecretString) -> Self {
+        let mut ctx = DigestContext::new(&SHA256);
+        ctx.update(b"profile\0");
+        ctx.update(profile.updated_at.to_rfc3339().as_bytes());
+        ctx.update(profile.tls_mode.as_str().as_bytes());
+        ctx.update(secret.expose().as_bytes());
+        Self(finish_digest(ctx))
+    }
+
+    fn for_remote(remote: &RemoteHostConfig) -> Self {
+        let mut ctx = DigestContext::new(&SHA256);
+        ctx.update(b"remote\0");
+        ctx.update(remote.updated_at.to_rfc3339().as_bytes());
+        ctx.update(remote.url.as_bytes());
+        Self(finish_digest(ctx))
+    }
+}
+
+fn finish_digest(ctx: DigestContext) -> [u8; 32] {
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// A cached driver together with the fingerprint of the connection inputs it was built from.
+struct PooledDriver {
+    driver: Arc<dyn DatabaseDriver>,
+    fingerprint: PoolFingerprint,
+    /// Insertion order; the smallest sequence is evicted when [`MAX_CACHED_POOLS`] is reached.
+    inserted_seq: u64,
+}
+
+type DriverPoolMap = HashMap<PoolKey, PooledDriver>;
+
+/// Inserts a freshly connected driver, evicting the oldest pool once the cache is full. When
+/// another task connected with the same inputs in the meantime, its pool is reused instead.
+fn insert_pooled(
+    guard: &mut DriverPoolMap,
+    key: PoolKey,
+    driver: Arc<dyn DatabaseDriver>,
+    fingerprint: PoolFingerprint,
+) -> Arc<dyn DatabaseDriver> {
+    if let Some(existing) = guard.get(&key)
+        && existing.fingerprint == fingerprint
+    {
+        return existing.driver.clone();
+    }
+    if guard.len() >= MAX_CACHED_POOLS && !guard.contains_key(&key) {
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.inserted_seq)
+            .map(|(k, _)| k.clone());
+        if let Some(oldest) = oldest {
+            guard.remove(&oldest);
+        }
+    }
+    let inserted_seq = guard
+        .values()
+        .map(|entry| entry.inserted_seq)
+        .max()
+        .unwrap_or(0)
+        .wrapping_add(1);
+    guard.insert(
+        key,
+        PooledDriver {
+            driver: driver.clone(),
+            fingerprint,
+            inserted_seq,
+        },
+    );
+    driver
+}
 
 /// Caches live driver pools per `(profile_name, database_override)` and resolves credentials
 /// strictly on demand from [`ProfileStore`] / OS keychain, plus optional federated remote hosts.
@@ -302,16 +389,14 @@ impl ConnectionManager {
         results
     }
 
-    pub async fn list_all_profiles(&self, sync_if_empty: bool) -> Result<Vec<ConnectionProfile>> {
+    /// Lists local profiles plus the federated profiles that have already been discovered.
+    ///
+    /// Deliberately never contacts a remote host: a passive listing must not send stored
+    /// credentials over the network, so discovery has to be requested explicitly through
+    /// [`Self::sync_remotes`] or [`Self::sync_remote`]. `_sync_if_empty` is only kept so
+    /// existing callers keep compiling; it has no effect.
+    pub async fn list_all_profiles(&self, _sync_if_empty: bool) -> Result<Vec<ConnectionProfile>> {
         let mut profiles = self.store.list_profiles()?;
-        if sync_if_empty
-            && let Some(remote_store) = &self.remote_store
-            && let Ok(remotes) = remote_store.list_remotes()
-            && remotes.iter().any(|r| r.enabled)
-            && self.cached_remote_profiles().is_empty()
-        {
-            let _ = self.sync_remotes().await;
-        }
         profiles.extend(self.cached_remote_profiles());
         Ok(profiles)
     }
@@ -357,10 +442,9 @@ impl ConnectionManager {
             .map(ToString::to_string);
         let key = (profile_name.to_string(), normalized_db.clone());
 
-        if let Some(existing) = self.pools.read().await.get(&key).cloned() {
-            return Ok(existing);
-        }
-
+        // Resolve the current credential up front: a cached pool is reused only when it was
+        // built from the very same profile revision, TLS mode and secret, so rotated credentials
+        // or tightened profile settings take effect without restarting the process.
         let secret = self.store.resolve_secret(profile_name)?;
         let (effective_profile, effective_secret) = if let Some(ref db) = normalized_db {
             let mut p = profile.clone();
@@ -368,8 +452,13 @@ impl ConnectionManager {
             let s = with_uri_database(profile.driver, secret.expose(), db)?;
             (p, s)
         } else {
-            (profile, secret)
+            (profile.clone(), secret)
         };
+        let fingerprint = PoolFingerprint::for_profile(&profile, &effective_secret);
+
+        if let Some(existing) = self.cached_pool(&key, &fingerprint).await {
+            return Ok(existing);
+        }
 
         let factory = self.registry.get(effective_profile.driver)?;
         let driver = factory
@@ -377,8 +466,36 @@ impl ConnectionManager {
             .await?;
 
         let mut guard = self.pools.write().await;
-        let entry = guard.entry(key).or_insert_with(|| driver.clone());
-        Ok(entry.clone())
+        Ok(insert_pooled(&mut guard, key, driver, fingerprint))
+    }
+
+    /// Returns the cached driver for `key` when it was built from the same connection inputs as
+    /// `fingerprint`. An entry built from older inputs is evicted so the caller reconnects.
+    async fn cached_pool(
+        &self,
+        key: &PoolKey,
+        fingerprint: &PoolFingerprint,
+    ) -> Option<Arc<dyn DatabaseDriver>> {
+        let stale = {
+            let guard = self.pools.read().await;
+            match guard.get(key) {
+                Some(entry) if &entry.fingerprint == fingerprint => {
+                    return Some(entry.driver.clone());
+                }
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if stale {
+            let mut guard = self.pools.write().await;
+            if guard
+                .get(key)
+                .is_some_and(|entry| entry.fingerprint != *fingerprint)
+            {
+                guard.remove(key);
+            }
+        }
+        None
     }
 
     async fn get_or_connect_remote(
@@ -418,24 +535,26 @@ impl ConnectionManager {
             .map(ToString::to_string);
         let key = (federated_name.to_string(), normalized_db.clone());
 
-        if let Some(existing) = self.pools.read().await.get(&key).cloned() {
-            return Ok(existing);
-        }
-
         let remote = remote_store.get_remote(remote_name)?;
         if !remote.enabled {
             return Err(QdxError::Connection(format!(
                 "remote host '{remote_name}' is disabled"
             )));
         }
+        // Revalidate against the current remote configuration so a rotated API key or changed
+        // URL reconnects instead of reusing a pool authenticated with the previous settings.
+        let fingerprint = PoolFingerprint::for_remote(&remote);
+        if let Some(existing) = self.cached_pool(&key, &fingerprint).await {
+            return Ok(existing);
+        }
+
         let api_key = remote_store.resolve_api_key(&remote)?;
         let driver = connector
             .connect(&remote, &api_key, &info, normalized_db.as_deref())
             .await?;
 
         let mut guard = self.pools.write().await;
-        let entry = guard.entry(key).or_insert_with(|| driver.clone());
-        Ok(entry.clone())
+        Ok(insert_pooled(&mut guard, key, driver, fingerprint))
     }
 
     pub async fn disconnect(&self, profile_name: &str) {
@@ -470,6 +589,7 @@ impl ConnectionManager {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::model::{
@@ -647,7 +767,12 @@ mod tests {
         let calls = factory.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].0.as_deref(), Some("analytics"));
-        assert_eq!(calls[1].1, "postgres://dev:pw@localhost:5432/analytics");
+        // Profiles saved without an explicit TLS choice default to `require`, which is carried
+        // in the rewritten URI.
+        assert_eq!(
+            calls[1].1,
+            "postgres://dev:pw@localhost:5432/analytics?sslmode=require"
+        );
 
         manager.disconnect("local-pg").await;
         let _ = manager.get_or_connect("local-pg").await.unwrap();
@@ -656,6 +781,20 @@ mod tests {
 
     struct MockRemoteConnector {
         connects: Mutex<Vec<(String, Option<String>)>>,
+        discovers: AtomicUsize,
+    }
+
+    impl MockRemoteConnector {
+        fn new() -> Self {
+            Self {
+                connects: Mutex::new(Vec::new()),
+                discovers: AtomicUsize::new(0),
+            }
+        }
+
+        fn discover_count(&self) -> usize {
+            self.discovers.load(Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
@@ -665,6 +804,7 @@ mod tests {
             _remote: &crate::remote::RemoteHostConfig,
             _api_key: &SecretString,
         ) -> Result<(Vec<RemoteConnectionInfo>, u64)> {
+            self.discovers.fetch_add(1, Ordering::SeqCst);
             Ok((
                 vec![RemoteConnectionInfo {
                     name: "orders-pg".into(),
@@ -700,8 +840,47 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn federated_remote_discovery_cold_lookup_and_pool_caching() {
+    fn add_profile_request(uri: &str, replace: bool) -> AddProfileRequest {
+        AddProfileRequest {
+            name: "local-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new(uri),
+            env: EnvironmentTag::Local,
+            readonly: Some(false),
+            show_all_databases: true,
+            tls_mode: None,
+            replace,
+        }
+    }
+
+    /// Local profile store with one profile (`local-pg`, `show_all_databases`) and a manager
+    /// whose connections are counted by a [`RecordingFactory`].
+    fn local_fixture() -> (
+        TempDir,
+        Arc<ProfileStore>,
+        ConnectionManager,
+        Arc<RecordingFactory>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        ));
+        store
+            .add_profile(add_profile_request(
+                "postgres://dev:pw@localhost:5432/main_db",
+                false,
+            ))
+            .unwrap();
+        let factory = Arc::new(RecordingFactory::default());
+        let mut registry = DriverRegistry::new();
+        registry.register(factory.clone());
+        let manager = ConnectionManager::new(store.clone(), Arc::new(registry));
+        (dir, store, manager, factory)
+    }
+
+    /// Manager without local profiles, wired to one enabled remote host served by a mock connector.
+    fn remote_fixture() -> (TempDir, ConnectionManager, Arc<MockRemoteConnector>) {
         let dir = TempDir::new().unwrap();
         let secrets = Arc::new(MemorySecretStore::new());
         let profile_store = Arc::new(ProfileStore::with_path_and_secrets(
@@ -723,12 +902,109 @@ mod tests {
                 replace: false,
             })
             .unwrap();
-
-        let connector = Arc::new(MockRemoteConnector {
-            connects: Mutex::new(Vec::new()),
-        });
+        let connector = Arc::new(MockRemoteConnector::new());
         let manager = ConnectionManager::new(profile_store, Arc::new(DriverRegistry::new()))
             .with_remotes(remote_store, connector.clone());
+        (dir, manager, connector)
+    }
+
+    #[tokio::test]
+    async fn stale_pool_is_evicted_when_profile_or_credential_changes() {
+        let (_dir, store, manager, factory) = local_fixture();
+
+        let first = manager.get_or_connect("local-pg").await.unwrap();
+        let again = manager.get_or_connect("local-pg").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        // Rotating the credential in place (same profile name and secret key) must not keep
+        // serving the pool that was authenticated with the previous secret.
+        store
+            .add_profile(add_profile_request(
+                "postgres://dev:rotated@localhost:5432/main_db",
+                true,
+            ))
+            .unwrap();
+        let rotated = manager.get_or_connect("local-pg").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &rotated));
+        let calls = factory.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].1,
+            "postgres://dev:rotated@localhost:5432/main_db?sslmode=require"
+        );
+
+        // Tightening the profile to read-only is picked up the same way.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.set_readonly("local-pg", true).unwrap();
+        let readonly = manager.get_or_connect("local-pg").await.unwrap();
+        assert!(!Arc::ptr_eq(&rotated, &readonly));
+        assert_eq!(factory.calls.lock().unwrap().len(), 3);
+
+        // Without any change the pool keeps being reused and the stale one is gone.
+        let same = manager.get_or_connect("local-pg").await.unwrap();
+        assert!(Arc::ptr_eq(&readonly, &same));
+        assert_eq!(manager.pools.read().await.len(), 1);
+        assert_eq!(factory.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn pool_cache_is_capped_and_evicts_the_oldest_entry() {
+        let (_dir, _store, manager, factory) = local_fixture();
+
+        for i in 0..=MAX_CACHED_POOLS {
+            manager
+                .get_or_connect_for_database("local-pg", Some(&format!("db{i}")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(manager.pools.read().await.len(), MAX_CACHED_POOLS);
+        assert_eq!(factory.calls.lock().unwrap().len(), MAX_CACHED_POOLS + 1);
+
+        // The newest pool is still cached, while the oldest one had to reconnect.
+        let newest = format!("db{MAX_CACHED_POOLS}");
+        let _ = manager
+            .get_or_connect_for_database("local-pg", Some(&newest))
+            .await
+            .unwrap();
+        assert_eq!(factory.calls.lock().unwrap().len(), MAX_CACHED_POOLS + 1);
+        let _ = manager
+            .get_or_connect_for_database("local-pg", Some("db0"))
+            .await
+            .unwrap();
+        assert_eq!(factory.calls.lock().unwrap().len(), MAX_CACHED_POOLS + 2);
+        assert_eq!(manager.pools.read().await.len(), MAX_CACHED_POOLS);
+    }
+
+    #[tokio::test]
+    async fn list_all_profiles_never_syncs_remotes_implicitly() {
+        let (_dir, manager, connector) = remote_fixture();
+        assert!(manager.remote_store().is_some());
+
+        // A passive listing never resolves a key nor contacts the remote host ...
+        let listed = manager.list_all_profiles(true).await.unwrap();
+        assert!(listed.iter().all(|p| !p.is_remote()));
+        assert_eq!(connector.discover_count(), 0);
+
+        // ... not even when callers still pass the legacy "sync if empty" flag.
+        let listed = manager.list_all_profiles(true).await.unwrap();
+        assert!(listed.is_empty());
+        assert_eq!(connector.discover_count(), 0);
+
+        // Discovery only happens on an explicit sync, after which listings include the profiles.
+        let results = manager.sync_remotes().await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok);
+        assert_eq!(connector.discover_count(), 1);
+        let listed = manager.list_all_profiles(true).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "bastion/orders-pg");
+        assert_eq!(connector.discover_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn federated_remote_discovery_cold_lookup_and_pool_caching() {
+        let (_dir, manager, connector) = remote_fixture();
 
         // Cold federated lookup auto-syncs and discovers remote profile
         let prof = manager.get_profile("bastion/orders-pg").await.unwrap();
@@ -756,6 +1032,19 @@ mod tests {
             .get_or_connect_for_database("bastion/orders-pg", Some("analytics"))
             .await
             .unwrap();
+        assert_eq!(connector.connects.lock().unwrap().len(), 2);
+
+        // A disabled remote host never serves from the cache, even for an already pooled driver.
+        manager
+            .remote_store()
+            .unwrap()
+            .set_enabled("bastion", false)
+            .unwrap();
+        let err = match manager.get_or_connect("bastion/orders-pg").await {
+            Ok(_) => panic!("a disabled remote host must not serve from the pool cache"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, QdxError::Connection(_)));
         assert_eq!(connector.connects.lock().unwrap().len(), 2);
     }
 }

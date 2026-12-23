@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use qdx_core::{
     AddProfileRequest, ConnectionHealth, ConnectionManager, ConnectionProfile, EnvironmentTag,
-    ProfileStore, SecretString, TlsMode, build_uri_from_fields, driver_catalog,
-    parse_connection_uri, update_uri_preserving_password,
+    ParsedUriMetadata, ProfileStore, SecretString, TlsMode, build_uri_from_fields,
+    driver_catalog, parse_connection_uri, update_uri_preserving_password,
 };
 
 use crate::model::AsyncState;
@@ -74,6 +74,41 @@ pub struct ConnectionFormView {
 }
 
 impl EventEmitter<ConnectionFormEvent> for ConnectionFormView {}
+
+/// TLS mode sent with the save request.
+///
+/// In URI mode the pasted URI's `sslmode`/`tls` parameter decides (`None` lets the store apply
+/// its fail-closed environment default); the TLS radio is not rendered in that mode, so its
+/// value must never override what the operator wrote. In Fields mode the visible radio is
+/// authoritative and is written into the built URI. A blank URI in edit mode keeps the stored
+/// secret, whose parameter already mirrors the profile's saved mode (held in `radio_tls_mode`),
+/// so it is re-sent explicitly instead of being re-derived from the URI.
+fn request_tls_mode(
+    input_mode: InputMode,
+    radio_tls_mode: TlsMode,
+    parsed: &ParsedUriMetadata,
+    kept_saved_uri: bool,
+) -> Option<TlsMode> {
+    match input_mode {
+        InputMode::Uri if kept_saved_uri => Some(radio_tls_mode),
+        InputMode::Uri => parsed.tls_mode,
+        InputMode::Fields => Some(radio_tls_mode),
+    }
+}
+
+/// Effective TLS mode the store persists for a request (`ProfileStore::add_profile` /
+/// `update_profile`): explicit request flag > URI parameter > fail-closed environment default.
+/// The "Test connection" preview uses the same value, so it always exercises the mode that is
+/// saved.
+fn effective_tls_mode(
+    env: EnvironmentTag,
+    requested: Option<TlsMode>,
+    parsed: &ParsedUriMetadata,
+) -> TlsMode {
+    requested
+        .or(parsed.tls_mode)
+        .unwrap_or_else(|| TlsMode::default_for_env(env))
+}
 
 impl ConnectionFormView {
     pub fn new(
@@ -133,7 +168,8 @@ impl ConnectionFormView {
             env: EnvironmentTag::Local,
             readonly: false,
             show_all_databases: false,
-            tls_mode: TlsMode::Prefer,
+            // Fail-closed default for the Fields-mode radio, matching `TlsMode::default()`.
+            tls_mode: TlsMode::default(),
             test_state: AsyncState::Idle,
             save_error: None,
             is_saving: false,
@@ -247,19 +283,19 @@ impl ConnectionFormView {
         let name = self.name_input.read(cx).value().trim().to_string();
         qdx_core::validate_profile_name(&name)?;
 
-        let secret_uri = match self.input_mode {
+        let (secret_uri, kept_saved_uri) = match self.input_mode {
             InputMode::Uri => {
                 let raw = self.uri_input.read(cx).value().trim().to_string();
                 if raw.is_empty() {
                     if let Some(ref orig_name) = self.editing_profile_name {
-                        self.store.resolve_secret(orig_name)?
+                        (self.store.resolve_secret(orig_name)?, true)
                     } else {
                         return Err(qdx_core::QdxError::InvalidUri(
                             "Connection URI is required".into(),
                         ));
                     }
                 } else {
-                    SecretString::new(raw)
+                    (SecretString::new(raw), false)
                 }
             }
             InputMode::Fields => {
@@ -275,7 +311,7 @@ impl ConnectionFormView {
                 let database = self.database_input.read(cx).value().to_string();
                 let username = self.username_input.read(cx).value().to_string();
                 let password = self.password_input.read(cx).value().to_string();
-                if let Some(ref orig_name) = self.editing_profile_name {
+                let uri = if let Some(ref orig_name) = self.editing_profile_name {
                     let existing = self.store.resolve_secret(orig_name)?;
                     update_uri_preserving_password(
                         driver,
@@ -297,11 +333,16 @@ impl ConnectionFormView {
                         Some(&password),
                         self.tls_mode,
                     )?
-                }
+                };
+                (uri, false)
             }
         };
 
         let parsed = parse_connection_uri(driver, secret_uri.expose())?;
+        let requested_tls_mode =
+            request_tls_mode(self.input_mode, self.tls_mode, &parsed, kept_saved_uri);
+        // Computed before the struct literal moves the `parsed` fields out of it.
+        let tls_mode = effective_tls_mode(self.env, requested_tls_mode, &parsed);
         let now = chrono::Utc::now();
         let preview_profile = ConnectionProfile {
             name: name.clone(),
@@ -313,7 +354,7 @@ impl ConnectionFormView {
             port: parsed.port,
             database: parsed.database,
             username: parsed.username,
-            tls_mode: parsed.tls_mode.unwrap_or(self.tls_mode),
+            tls_mode,
             secret_key: String::new(),
             remote: None,
             created_at: now,
@@ -327,7 +368,7 @@ impl ConnectionFormView {
             env: self.env,
             readonly: Some(self.readonly),
             show_all_databases: self.show_all_databases,
-            tls_mode: Some(self.tls_mode),
+            tls_mode: requested_tls_mode,
             replace: false,
         };
 
@@ -797,5 +838,120 @@ impl Render for ConnectionFormView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(tls_mode: Option<TlsMode>) -> ParsedUriMetadata {
+        ParsedUriMetadata {
+            host: "db.internal".into(),
+            port: Some(5432),
+            database: Some("app".into()),
+            username: Some("dev".into()),
+            tls_mode,
+        }
+    }
+
+    #[test]
+    fn uri_mode_lets_the_pasted_uri_decide_tls_never_the_hidden_radio() {
+        // The form defaults to URI mode with the radio parked on its own value: an explicit
+        // `sslmode` in the pasted URI must reach the store untouched.
+        let explicit = parsed(Some(TlsMode::VerifyFull));
+        let requested = request_tls_mode(InputMode::Uri, TlsMode::Prefer, &explicit, false);
+        assert_eq!(requested, Some(TlsMode::VerifyFull));
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Local, requested, &explicit),
+            TlsMode::VerifyFull
+        );
+
+        // A weaker explicit choice is the operator's, not something the hidden radio upgrades.
+        let disabled = parsed(Some(TlsMode::Disable));
+        assert_eq!(
+            request_tls_mode(InputMode::Uri, TlsMode::Require, &disabled, false),
+            Some(TlsMode::Disable)
+        );
+
+        // No TLS parameter: nothing is sent and the store applies the fail-closed default
+        // (`Require`, or `VerifyFull` for production) instead of the unshown radio value.
+        let omitted = parsed(None);
+        assert_eq!(
+            request_tls_mode(InputMode::Uri, TlsMode::Prefer, &omitted, false),
+            None
+        );
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Local, None, &omitted),
+            TlsMode::Require
+        );
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Prod, None, &omitted),
+            TlsMode::VerifyFull
+        );
+    }
+
+    #[test]
+    fn parsed_uri_tls_modes_flow_through_to_the_effective_mode() {
+        for (uri, expected) in [
+            (
+                "postgres://dev:pw@db.internal:5432/app?sslmode=verify-full",
+                TlsMode::VerifyFull,
+            ),
+            (
+                "postgres://dev:pw@db.internal:5432/app?sslmode=require",
+                TlsMode::Require,
+            ),
+            ("mongodb://db.internal:27017/app?tls=true", TlsMode::Require),
+        ] {
+            let driver = if uri.starts_with("mongodb") {
+                qdx_core::DriverKind::Mongo
+            } else {
+                qdx_core::DriverKind::Postgres
+            };
+            let parsed = parse_connection_uri(driver, uri).unwrap();
+            let requested = request_tls_mode(InputMode::Uri, TlsMode::Prefer, &parsed, false);
+            assert_eq!(requested, Some(expected), "{uri}");
+            assert_eq!(
+                effective_tls_mode(EnvironmentTag::Local, requested, &parsed),
+                expected,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn fields_mode_and_kept_saved_uri_preserve_the_profile_mode() {
+        // Fields mode: the visible radio is authoritative.
+        let parsed_uri = parsed(None);
+        assert_eq!(
+            request_tls_mode(InputMode::Fields, TlsMode::Prefer, &parsed_uri, false),
+            Some(TlsMode::Prefer)
+        );
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Prod, Some(TlsMode::Prefer), &parsed_uri),
+            TlsMode::Prefer
+        );
+        assert_eq!(
+            effective_tls_mode(
+                EnvironmentTag::Local,
+                Some(TlsMode::VerifyFull),
+                &parsed_uri
+            ),
+            TlsMode::VerifyFull
+        );
+
+        // Edit mode with a blank URI keeps the stored secret. Its parameter mirrors the saved
+        // profile mode, which is re-sent as-is so an unrelated edit (e.g. a rename) never
+        // changes it — notably for MongoDB `Prefer`, which has no canonical URI parameter.
+        let saved = parsed(None);
+        assert_eq!(
+            request_tls_mode(InputMode::Uri, TlsMode::Prefer, &saved, true),
+            Some(TlsMode::Prefer)
+        );
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Prod, Some(TlsMode::Prefer), &saved),
+            TlsMode::Prefer
+        );
     }
 }

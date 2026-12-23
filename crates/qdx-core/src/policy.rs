@@ -1,6 +1,17 @@
+use std::cell::Cell;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlparser::ast::{AlterTableOperation, Cte, LockType, Query, SetExpr, Statement};
+use sqlparser::ast::{
+    AccessExpr, AlterTableOperation, ArrayElemTypeDef, ConnectByKind, Cte, DataType, Distinct,
+    EnumMember, Expr, ExprWithAlias, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    FunctionArgumentClause, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
+    JsonPath, JsonPathElem, LimitClause, NamedWindowExpr, ObjectName, ObjectNamePart,
+    OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SqlOption, Statement, StructField, Subscript,
+    TableFactor, TableSample, TableSampleKind, TableVersion, TableWithJoins, TopQuantity,
+    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, XmlTableColumnOption,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
@@ -17,6 +28,258 @@ pub const MCP_SAMPLE_HARD_MAX_ROWS: usize = 50;
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 /// Default row cap for interactive CLI / GUI queries.
 pub const DEFAULT_MAX_ROWS: usize = 1_000;
+/// Hard ceiling on statements per query under a readonly policy. `timeout_ms` bounds each
+/// statement individually, so an unbounded batch would outlive the policy timeout.
+pub const MAX_READONLY_STATEMENTS: usize = 10;
+/// Hard ceiling on the size of SQL text handed to the recursive descent parser. Bounds the
+/// parsing work (and the AST drop) before any policy check runs.
+pub const MAX_SQL_INPUT_BYTES: usize = 128 * 1024;
+/// Hard ceiling on `(`/`[` nesting accepted before parsing, counted outside string literals
+/// and comments. The readonly walker's own depth limit only applies after the parse.
+pub const MAX_SQL_PAREN_DEPTH: usize = 64;
+/// Hard ceiling on operator tokens outside string literals and comments: the symbol operators
+/// `+ - * / % ^ || = <> != < > <= >= ::` and the keyword operators `AND OR NOT LIKE ILIKE IN IS
+/// BETWEEN SIMILAR`. A flat chain (`1+1+1+...`) opens no bracket, yet the parser builds a
+/// left-leaning expression tree one level per operator, so the chain is bounded before parsing.
+pub const MAX_SQL_OPERATOR_TOKENS: usize = 128;
+
+/// Hard ceiling on nesting depth accepted by the readonly SQL walker. Every descent into a
+/// subquery, set operation, table factor, or expression increments the depth, so adversarially
+/// nested SQL is rejected outright instead of overflowing the stack. Read-write policies
+/// enforce the same bound (without the readonly rules) before rendering a parsed statement.
+const MAX_READONLY_WALK_DEPTH: u32 = 64;
+
+/// The only functions a readonly statement may call. Matched against the final, lowercased,
+/// unquoted name segment, so `pg_catalog.pg_sleep` and `"PG_Sleep"` resolve to `pg_sleep`.
+///
+/// Every other function is refused: builtins that mutate server/session state, cancel or signal
+/// backends, promote a standby, reset statistics, write server files, or make outbound requests
+/// (`pg_promote`, `pg_checkpoint`, `pg_signal_backend`, `pg_stat_reset*`, `*_to_xmlschema`,
+/// `pg_advisory_*`, `lo_*`, ...), every extension function (`http_get`, `pg_prewarm`, ...),
+/// and every user-defined function. The READ ONLY transaction that wraps execution blocks
+/// table writes, not the non-transactional side effects of a call, so an allow-list is the only
+/// safe default. Kept strictly sorted and free of duplicates so the table stays reviewable.
+///
+/// The SQL-standard niladic keywords (`current_date`, `current_time`, `current_timestamp`,
+/// `localtime`, `localtimestamp`) are listed because the parser models them as zero-argument
+/// functions, exactly like `current_user` or `session_user`.
+const ALLOWED_READONLY_FUNCTIONS: &[&str] = &[
+    "abs",
+    "age",
+    "array_agg",
+    "array_length",
+    "array_position",
+    "array_remove",
+    "array_to_string",
+    "ascii",
+    "avg",
+    "bit_and",
+    "bit_length",
+    "bit_or",
+    "bool_and",
+    "bool_or",
+    "btrim",
+    "cardinality",
+    "ceil",
+    "ceiling",
+    "char_length",
+    "character_length",
+    "chr",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "corr",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "current_catalog",
+    "current_database",
+    "current_date",
+    "current_schema",
+    "current_schemas",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "date_bin",
+    "date_part",
+    "date_trunc",
+    "decode",
+    "dense_rank",
+    "div",
+    "encode",
+    "every",
+    "exp",
+    "extract",
+    "first_value",
+    "floor",
+    "format",
+    "generate_series",
+    "generate_subscripts",
+    "greatest",
+    "initcap",
+    "isfinite",
+    "json_agg",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_array_length",
+    "json_build_array",
+    "json_build_object",
+    "json_each",
+    "json_each_text",
+    "json_extract_path",
+    "json_extract_path_text",
+    "json_object_agg",
+    "json_object_keys",
+    "json_typeof",
+    "jsonb_agg",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_array_length",
+    "jsonb_build_array",
+    "jsonb_build_object",
+    "jsonb_each",
+    "jsonb_each_text",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "jsonb_object_agg",
+    "jsonb_object_keys",
+    "jsonb_path_exists",
+    "jsonb_path_match",
+    "jsonb_path_query",
+    "jsonb_path_query_array",
+    "jsonb_path_query_first",
+    "jsonb_pretty",
+    "jsonb_strip_nulls",
+    "jsonb_typeof",
+    "lag",
+    "last_value",
+    "lead",
+    "least",
+    "left",
+    "length",
+    "ln",
+    "localtime",
+    "localtimestamp",
+    "log",
+    "log10",
+    "lower",
+    "lpad",
+    "ltrim",
+    "make_date",
+    "make_interval",
+    "make_time",
+    "make_timestamp",
+    "make_timestamptz",
+    "max",
+    "md5",
+    "min",
+    "mod",
+    "now",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "num_nonnulls",
+    "num_nulls",
+    "octet_length",
+    "overlay",
+    "percent_rank",
+    "percentile_cont",
+    "percentile_disc",
+    "pg_column_size",
+    "pg_database_size",
+    "pg_encoding_to_char",
+    "pg_get_constraintdef",
+    "pg_get_expr",
+    "pg_get_indexdef",
+    "pg_get_viewdef",
+    "pg_indexes_size",
+    "pg_is_in_recovery",
+    "pg_relation_size",
+    "pg_size_pretty",
+    "pg_table_is_visible",
+    "pg_table_size",
+    "pg_total_relation_size",
+    "pg_typeof",
+    "pi",
+    "position",
+    "power",
+    "quote_ident",
+    "quote_literal",
+    "quote_nullable",
+    "radians",
+    "rank",
+    "regexp_count",
+    "regexp_instr",
+    "regexp_like",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "regexp_split_to_array",
+    "regexp_split_to_table",
+    "regexp_substr",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "row_number",
+    "row_to_json",
+    "rpad",
+    "rtrim",
+    "session_user",
+    "sha256",
+    "sign",
+    "split_part",
+    "sqrt",
+    "starts_with",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "string_agg",
+    "string_to_array",
+    "string_to_table",
+    "strpos",
+    "substr",
+    "substring",
+    "sum",
+    "timezone",
+    "to_char",
+    "to_date",
+    "to_hex",
+    "to_json",
+    "to_jsonb",
+    "to_number",
+    "to_timestamp",
+    "translate",
+    "trim",
+    "trunc",
+    "unnest",
+    "upper",
+    "user",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "version",
+    "width_bucket",
+];
+
+/// MongoDB query/aggregation operators that execute server-side JavaScript.
+const MONGO_JS_OPERATORS: &[&str] = &["$where", "$function", "$accumulator"];
+
+/// Aggregation stages refused under every policy: `$changeStream` yields a tailable cursor that
+/// never ends (the per-command `maxTimeMS` cannot stop the `getMore` loop, so the request and
+/// its pooled connection hang), while `$currentOp` / `$listLocalSessions` expose server-wide
+/// administrative state.
+const MONGO_FORBIDDEN_STAGES: &[&str] = &["$changeStream", "$currentOp", "$listLocalSessions"];
+
+/// `find` options that turn the cursor into a never-ending tailable one.
+const MONGO_FIND_FORBIDDEN_OPTIONS: &[&str] = &["tailable", "awaitData"];
+
+/// Key that selects the JavaScript engine for `$function` / `$accumulator` style payloads.
+const MONGO_JS_LANG_KEY: &str = "lang";
+
+/// Hard ceiling on nesting depth accepted while scanning a MongoDB document for JavaScript.
+const MAX_MONGO_WALK_DEPTH: u32 = 64;
 
 /// Guardrails enforced around every query execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +368,9 @@ pub struct QueryClassification {
 
 /// Classifies a SQL or MongoDB query into `SafeRead`, `Mutating`, or `Destructive`
 /// and lists any detected hazards.
+///
+/// Fails closed: SQL that does not parse, or whose `SELECT` calls a function outside
+/// [`ALLOWED_READONLY_FUNCTIONS`], is never `SafeRead`, so history redacts it and MCP excludes it.
 #[must_use]
 pub fn classify_query(driver: DriverKind, query: &str, env: EnvironmentTag) -> QueryClassification {
     let mut hazards = Vec::new();
@@ -166,7 +432,10 @@ fn classify_sql(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel,
     }
 
     let dialect = PostgreSqlDialect {};
-    match Parser::parse_sql(&dialect, trimmed) {
+    let parsed = check_sql_input_limits(trimmed).and_then(|()| {
+        Parser::parse_sql(&dialect, trimmed).map_err(|err| QdxError::Query(err.to_string()))
+    });
+    match parsed {
         Ok(stmts) if !stmts.is_empty() => {
             let mut max_risk = QueryRiskLevel::SafeRead;
             let mut primary_verb = "SELECT".to_string();
@@ -190,10 +459,25 @@ fn classify_sql_stmt(stmt: &Statement, hazards: &mut Vec<QueryHazard>) -> (Query
                 push_hazard(
                     hazards,
                     "mutating_query_clause",
-                    "Query contains data-modifying CTE, SELECT ... INTO, or FOR UPDATE lock",
+                    "Query contains data-modifying CTE, SELECT ... INTO, or a row-locking clause (FOR UPDATE / FOR SHARE)",
                     QueryRiskLevel::Mutating,
                 );
                 (QueryRiskLevel::Mutating, "QUERY (WRITE)".into())
+            } else if let Err(err) = ensure_query_functions_safe(q) {
+                // The walker's own message names the refused function or the nesting limit.
+                let detail = match &err {
+                    QdxError::ReadOnlyViolation(message) | QdxError::Query(message) => {
+                        format!(": {message}")
+                    }
+                    _ => String::new(),
+                };
+                push_hazard(
+                    hazards,
+                    "unverified_read",
+                    format!("Query cannot be verified as a safe read{detail}"),
+                    QueryRiskLevel::Mutating,
+                );
+                (QueryRiskLevel::Mutating, "SELECT (UNVERIFIED)".into())
             } else {
                 (QueryRiskLevel::SafeRead, "SELECT".into())
             }
@@ -359,6 +643,9 @@ fn classify_sql_stmt(stmt: &Statement, hazards: &mut Vec<QueryHazard>) -> (Query
     }
 }
 
+/// Keyword-level classification for text the parser rejected or never saw (oversized, too
+/// deeply nested, or no statement at all). Anything without keyword evidence of a specific
+/// write is `Mutating`, never `SafeRead`.
 fn classify_sql_fallback(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel, String) {
     let upper = query.to_ascii_uppercase();
     for kw in ["DROP ", "TRUNCATE ", "COPY ", "GRANT ", "REVOKE "] {
@@ -405,7 +692,14 @@ fn classify_sql_fallback(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryR
             return (QueryRiskLevel::Mutating, verb);
         }
     }
-    (QueryRiskLevel::SafeRead, "SQL".into())
+    // Unparsable, oversized, or empty text can never be verified as a read: fail closed.
+    push_hazard(
+        hazards,
+        "unparsable_sql",
+        "Statement is not valid SQL (or is empty), so it cannot be verified as a safe read",
+        QueryRiskLevel::Mutating,
+    );
+    (QueryRiskLevel::Mutating, "SQL".into())
 }
 
 fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel, String) {
@@ -430,11 +724,11 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
         return (QueryRiskLevel::SafeRead, "mongo".into());
     };
 
-    if has_mongo_js_operator(&val) {
+    if has_mongo_js_map(obj) {
         push_hazard(
             hazards,
             "mongo_js_execution",
-            "Contains server-side JavaScript operator ($where / $function)",
+            "Contains server-side JavaScript operator ($where / $function / $accumulator)",
             QueryRiskLevel::Destructive,
         );
         return (QueryRiskLevel::Destructive, "JS/$where".into());
@@ -533,7 +827,7 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
         push_hazard(
             hazards,
             "mongo_pipeline_write",
-            "Aggregation pipeline contains $out, $merge, $where, or $function",
+            "Aggregation pipeline contains $out, $merge, $where, $function, or $accumulator",
             QueryRiskLevel::Destructive,
         );
         return (QueryRiskLevel::Destructive, "aggregate".into());
@@ -625,6 +919,7 @@ fn starts_with_full_query_keyword(s: &str) -> bool {
 }
 
 fn parse_single_readonly_query(sql: &str) -> Result<Query> {
+    check_sql_input_limits(sql)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, sql)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -659,14 +954,29 @@ pub fn normalize_sql_where_clause(filter: &str) -> &str {
     s.trim()
 }
 
+/// Rejects oversized, deeply nested, or comment-bearing `filter` / `order_by` text. Comments
+/// are refused because the browse builder appends `LIMIT` / `OFFSET` as raw text: a trailing
+/// `--` or `/*` would otherwise comment the appended clause out and run the query unbounded.
+fn ensure_clause_safe(label: &str, clause: &str) -> Result<()> {
+    check_sql_input_limits(clause)?;
+    if let Some(token) = find_sql_comment(clause) {
+        return Err(QdxError::ReadOnlyViolation(format!(
+            "SQL comments are not permitted in the {label} clause (found '{token}')"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a SQL WHERE predicate (with or without a leading `WHERE` keyword)
 /// so `count_rows` cannot execute stacked statements or data-modifying expressions.
 pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
+    ensure_clause_safe("filter", filter)?;
     let trimmed = normalize_sql_where_clause(filter);
     if trimmed.is_empty() {
         return Ok(());
     }
     let synthetic = format!("SELECT 1 FROM _qdx_filter_probe WHERE {trimmed}");
+    check_sql_input_limits(&synthetic)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, &synthetic)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -690,6 +1000,12 @@ pub fn build_sql_browse_query(
     limit: usize,
     offset: usize,
 ) -> Result<BuiltSqlBrowseQuery> {
+    for (label, clause) in [("filter", filter), ("order-by", order_by)] {
+        if let Some(clause) = clause {
+            ensure_clause_safe(label, clause)?;
+        }
+    }
+
     let fetch_limit = limit.saturating_add(1);
     let cleaned = filter.map(strip_trailing_semicolons).unwrap_or("");
     let cleaned_order = order_by
@@ -998,19 +1314,246 @@ pub fn parse_mongo_browse_filter(
         }
     };
 
-    if readonly && has_mongo_js_map(&map) {
-        return Err(QdxError::ReadOnlyViolation(
-            "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-        ));
+    if readonly {
+        ensure_mongo_js_free_map(&map)?;
     }
 
     Ok(map)
+}
+
+/// One lexical item reported by [`scan_sql_code`] for text outside string literals.
+#[derive(Debug, Clone, Copy)]
+enum SqlCodeItem {
+    /// A single byte of statement text.
+    Byte(u8),
+    /// A comment introducer: `--`, `/*`, or a stray `*/`.
+    Comment(&'static str),
+}
+
+/// Byte that may continue an unquoted identifier (letters, digits, `_`, `$`, and non-ASCII).
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || !byte.is_ascii()
+}
+
+/// First occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Walks `sql` and reports every byte outside string literals and comments as
+/// [`SqlCodeItem::Byte`], and every comment introducer as [`SqlCodeItem::Comment`].
+///
+/// Skipped as non-code: single- and double-quoted text (`''` / `""` escape a quote),
+/// dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), line comments (`-- ... EOL`), and
+/// block comments (`/* ... */`). `backslash_escapes` makes a backslash escape the closing
+/// quote as well; see [`sql_paren_depth`] for why both settings are scanned.
+fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCodeItem)) {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match byte {
+            b'\'' | b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' if backslash_escapes => i += 2,
+                        b'\'' | b'"' if bytes.get(i + 1) == Some(&bytes[i]) => i += 2,
+                        current if current == byte => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            // A `$` that opens a token starts `$$...$$` / `$tag$...$tag$`; one that continues
+            // an identifier (`a$b`) is an ordinary byte. Nothing inside a dollar-quoted string
+            // is escaped.
+            b'$'
+                if !bytes
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|previous| is_identifier_byte(*previous)) =>
+            {
+                let tag_end = bytes[i + 1..]
+                    .iter()
+                    .position(|candidate| {
+                        !candidate.is_ascii_alphanumeric() && *candidate != b'_'
+                    })
+                    .map_or(bytes.len(), |offset| i + 1 + offset);
+                if bytes.get(tag_end) == Some(&b'$') {
+                    let delimiter_len = tag_end - i + 1;
+                    i = find_bytes(&bytes[tag_end + 1..], &bytes[i..=tag_end])
+                        .map_or(bytes.len(), |offset| tag_end + 1 + offset + delimiter_len);
+                } else {
+                    visit(SqlCodeItem::Byte(byte));
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                visit(SqlCodeItem::Comment("--"));
+                i = bytes[i + 2..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |offset| i + 2 + offset + 1);
+            }
+            // Block comments end at the first `*/`: nesting them is not relied upon, so a
+            // parser that ends the comment earlier can only ever surface more code, never less.
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                visit(SqlCodeItem::Comment("/*"));
+                i = find_bytes(&bytes[i + 2..], b"*/")
+                    .map_or(bytes.len(), |offset| i + 2 + offset + 2);
+            }
+            b'*' if bytes.get(i + 1) == Some(&b'/') => {
+                visit(SqlCodeItem::Comment("*/"));
+                i += 2;
+            }
+            _ => {
+                visit(SqlCodeItem::Byte(byte));
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Deepest `(`/`[` nesting in `sql`, ignoring brackets inside strings and comments.
+///
+/// sqlparser applies backslash escapes to quoted text in a dialect-specific way, and guessing
+/// wrong would let a crafted literal hide nesting from the scan. Both readings are therefore
+/// scanned and the deeper result wins: whichever way the parser lexes, the matching scan is
+/// exact and the other one can only count more nesting, never less.
+fn sql_paren_depth(sql: &str) -> usize {
+    let mut deepest = 0;
+    for backslash_escapes in [true, false] {
+        let mut depth = 0usize;
+        scan_sql_code(sql, backslash_escapes, |item| match item {
+            SqlCodeItem::Byte(b'(' | b'[') => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            SqlCodeItem::Byte(b')' | b']') => depth = depth.saturating_sub(1),
+            _ => {}
+        });
+    }
+    deepest
+}
+
+/// Keyword operators counted by [`count_sql_operator_tokens`]: matched ASCII-case-insensitively
+/// as whole words, so `android`, `is_active`, and the quoted column `"and"` are not operators.
+const SQL_KEYWORD_OPERATORS: &[&str] = &[
+    "AND", "OR", "NOT", "LIKE", "ILIKE", "IN", "IS", "BETWEEN", "SIMILAR",
+];
+
+/// Operator tokens in `sql` outside string literals and comments, scanned under both backslash
+/// readings like [`sql_paren_depth`]; the higher count wins, so the limit holds whichever way
+/// the parser lexes.
+fn count_sql_operator_tokens(sql: &str) -> usize {
+    let mut most = 0;
+    for backslash_escapes in [true, false] {
+        let mut code = Vec::with_capacity(sql.len());
+        scan_sql_code(sql, backslash_escapes, |item| {
+            if let SqlCodeItem::Byte(byte) = item {
+                code.push(byte);
+            }
+        });
+        most = most.max(count_operator_tokens(&code));
+    }
+    most
+}
+
+/// The two-character operator (`||`, `<>`, `!=`, `<=`, `>=`, `::`) that starts `code`, if any.
+fn two_character_operator(code: &[u8]) -> Option<&'static [u8]> {
+    const OPERATORS: [&[u8]; 6] = [b"||", b"<>", b"!=", b"<=", b">=", b"::"];
+    OPERATORS
+        .iter()
+        .copied()
+        .find(|operator| code.starts_with(*operator))
+}
+
+/// Operator tokens among the code bytes [`scan_sql_code`] reports: symbol operators matched
+/// longest-first (`<>` is one token, `||` is one token) and keyword operators matched as whole
+/// identifier-like words.
+fn count_operator_tokens(code: &[u8]) -> usize {
+    const ONE_CHARACTER: &[u8] = b"+-*/%^=<>";
+
+    let mut count = 0;
+    let mut i = 0;
+    while i < code.len() {
+        let rest = &code[i..];
+        if let Some(operator) = two_character_operator(rest) {
+            count += 1;
+            i += operator.len();
+        } else if ONE_CHARACTER.contains(&rest[0]) {
+            count += 1;
+            i += 1;
+        } else if is_identifier_byte(rest[0]) {
+            let word_end = rest
+                .iter()
+                .position(|byte| !is_identifier_byte(*byte))
+                .unwrap_or(rest.len());
+            if SQL_KEYWORD_OPERATORS
+                .iter()
+                .any(|keyword| rest[..word_end].eq_ignore_ascii_case(keyword.as_bytes()))
+            {
+                count += 1;
+            }
+            i += word_end;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// First comment introducer (`--`, `/*`, or a stray `*/`) in `sql` outside string literals,
+/// scanned under both backslash readings like [`sql_paren_depth`] so a comment can never hide
+/// behind a lexing difference.
+fn find_sql_comment(sql: &str) -> Option<&'static str> {
+    let mut comment = None;
+    for backslash_escapes in [true, false] {
+        scan_sql_code(sql, backslash_escapes, |item| {
+            if let SqlCodeItem::Comment(token) = item {
+                comment = comment.or(Some(token));
+            }
+        });
+    }
+    comment
+}
+
+/// Rejects SQL text that is too large, too deeply nested, or too dense with operators for the
+/// recursive descent parser and for dropping the AST it builds. Runs before every
+/// `Parser::parse_sql` call: the readonly walker's depth limit only applies once the parse has
+/// already happened.
+pub fn check_sql_input_limits(sql: &str) -> Result<()> {
+    if sql.len() > MAX_SQL_INPUT_BYTES {
+        return Err(QdxError::Query(format!(
+            "SQL query exceeds the input limit of {MAX_SQL_INPUT_BYTES} bytes (found {})",
+            sql.len()
+        )));
+    }
+    let depth = sql_paren_depth(sql);
+    if depth > MAX_SQL_PAREN_DEPTH {
+        return Err(QdxError::Query(format!(
+            "SQL query nesting exceeds the limit of {MAX_SQL_PAREN_DEPTH} levels (found {depth})"
+        )));
+    }
+    let operators = count_sql_operator_tokens(sql);
+    if operators > MAX_SQL_OPERATOR_TOKENS {
+        return Err(QdxError::Query(format!(
+            "SQL query exceeds the operator limit of {MAX_SQL_OPERATOR_TOKENS} tokens (found \
+             {operators})"
+        )));
+    }
+    Ok(())
 }
 
 /// Parses SQL into statements and enforces [`ExecutionPolicy::readonly`].
 ///
 /// Returns individual SQL statement strings ready for execution.
 pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Vec<String>> {
+    // Checked on the raw input: whitespace is trimmed only afterwards, so padding cannot keep an
+    // oversized query under the byte cap.
+    check_sql_input_limits(sql)?;
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err(QdxError::Query("SQL query must not be empty".into()));
@@ -1025,17 +1568,42 @@ pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Ve
     }
 
     if policy.readonly {
+        if statements.len() > MAX_READONLY_STATEMENTS {
+            return Err(QdxError::ReadOnlyViolation(format!(
+                "readonly mode permits at most {MAX_READONLY_STATEMENTS} statements per query (found {})",
+                statements.len()
+            )));
+        }
         for stmt in &statements {
             ensure_sql_statement_readonly(stmt)?;
+        }
+    } else {
+        // No readonly rules apply, but the AST must still be depth-bounded before each
+        // statement is re-rendered with `Display` below: that is a recursive walk too.
+        for stmt in &statements {
+            ensure_statement_depth_bounded(stmt)?;
         }
     }
 
     Ok(statements.into_iter().map(|s| s.to_string()).collect())
 }
 
+/// Depth bound for a statement under a read-write policy: the statement's own query, or the
+/// query an `EXPLAIN` wraps.
+fn ensure_statement_depth_bounded(stmt: &Statement) -> Result<()> {
+    match stmt {
+        Statement::Query(query) => ensure_query_depth_bounded(query),
+        Statement::Explain { statement, .. } => ensure_statement_depth_bounded(statement),
+        _ => Ok(()),
+    }
+}
+
 fn ensure_sql_statement_readonly(stmt: &Statement) -> Result<()> {
     match stmt {
-        Statement::Query(query) => ensure_query_readonly(query),
+        Statement::Query(query) => {
+            ensure_query_readonly(query)?;
+            ensure_query_functions_safe(query)
+        }
         Statement::Explain { statement, .. } => {
             ensure_sql_statement_readonly(statement)?;
             Ok(())
@@ -1073,13 +1641,7 @@ fn statement_label(stmt: &Statement) -> &'static str {
 }
 
 fn ensure_query_readonly(query: &Query) -> Result<()> {
-    for lock in &query.locks {
-        if matches!(lock.lock_type, LockType::Update) {
-            return Err(QdxError::ReadOnlyViolation(
-                "SELECT ... FOR UPDATE is not permitted in readonly mode".into(),
-            ));
-        }
-    }
+    ensure_no_locks(query)?;
 
     if let Some(with) = &query.with {
         for Cte { query: cte_q, .. } in &with.cte_tables {
@@ -1088,6 +1650,18 @@ fn ensure_query_readonly(query: &Query) -> Result<()> {
     }
 
     ensure_set_expr_readonly(&query.body)
+}
+
+/// Rejects every row-locking clause (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`,
+/// `FOR KEY SHARE`, ...): a readonly statement must not hold row locks, and PostgreSQL grants
+/// them inside a READ ONLY transaction, so the database-side backstop does not apply.
+fn ensure_no_locks(query: &Query) -> Result<()> {
+    if !query.locks.is_empty() {
+        return Err(QdxError::ReadOnlyViolation(
+            "row-locking clauses (FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE) are not permitted in readonly mode".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_set_expr_readonly(expr: &SetExpr) -> Result<()> {
@@ -1111,6 +1685,1151 @@ fn ensure_set_expr_readonly(expr: &SetExpr) -> Result<()> {
                 "data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE) are not permitted in readonly mode"
                     .into(),
             ))
+        }
+    }
+}
+
+/// Final segment of a (possibly schema-qualified) function name. The tokenizer already
+/// strips quoting, so `pg_catalog."PG_Sleep"` resolves to the ident `PG_Sleep`.
+fn function_leaf_ident(name: &ObjectName) -> Option<&Ident> {
+    match name.0.last()? {
+        ObjectNamePart::Identifier(ident) => Some(ident),
+        ObjectNamePart::Function(part) => Some(&part.name),
+    }
+}
+
+/// True when `leaf` (compared ASCII-case-insensitively) names a function on
+/// [`ALLOWED_READONLY_FUNCTIONS`].
+fn is_allowed_function_leaf(leaf: &str) -> bool {
+    ALLOWED_READONLY_FUNCTIONS
+        .iter()
+        .any(|allowed| leaf.eq_ignore_ascii_case(allowed))
+}
+
+fn denied_function_error(name: impl std::fmt::Display) -> QdxError {
+    QdxError::ReadOnlyViolation(format!(
+        "function '{name}' is not on the readonly allow-list and is not permitted in readonly mode"
+    ))
+}
+
+/// Fails closed: a function is permitted only when its leaf name is explicitly allow-listed.
+/// Skipped entirely by depth-only walks (see [`WalkRules`]).
+fn ensure_function_allowed(name: &ObjectName) -> Result<()> {
+    if !walk_enforces_readonly_rules() {
+        return Ok(());
+    }
+    match function_leaf_ident(name) {
+        Some(leaf) if is_allowed_function_leaf(&leaf.value) => Ok(()),
+        Some(_) => Err(denied_function_error(name)),
+        None => Err(denied_function_error("<unnamed function>")),
+    }
+}
+
+/// What a walk of a parsed query refuses besides excess depth.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkRules {
+    /// Functions outside [`ALLOWED_READONLY_FUNCTIONS`] and row-locking clauses.
+    ReadOnly,
+    /// Nothing but excess depth. Read-write policies may call any function and take row locks,
+    /// yet their statements are still re-rendered with `Display`, a recursive traversal that
+    /// needs the same bound the walker enforces for itself.
+    Unrestricted,
+}
+
+thread_local! {
+    static WALK_RULES: Cell<WalkRules> = const { Cell::new(WalkRules::ReadOnly) };
+}
+
+/// The rules are fixed for a whole walk and consulted deep inside it, so they are carried
+/// thread-locally for the walk's duration instead of widening every walker signature.
+fn walk_enforces_readonly_rules() -> bool {
+    WALK_RULES.with(|rules| rules.get() == WalkRules::ReadOnly)
+}
+
+/// Restores the previous `WALK_RULES` when dropped, so a depth-only walk cannot leave the
+/// thread permissive for the readonly walk that follows it.
+struct WalkRulesGuard(WalkRules);
+
+impl WalkRulesGuard {
+    fn enter(rules: WalkRules) -> Self {
+        Self(WALK_RULES.with(|cell| cell.replace(rules)))
+    }
+}
+
+impl Drop for WalkRulesGuard {
+    fn drop(&mut self) {
+        WALK_RULES.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Advances the walk depth, refusing trees nested deeper than [`MAX_READONLY_WALK_DEPTH`].
+fn enter_walk_depth(depth: u32) -> Result<u32> {
+    let next = depth + 1;
+    if next > MAX_READONLY_WALK_DEPTH {
+        return Err(QdxError::ReadOnlyViolation(format!(
+            "query nesting exceeds the readonly limit of {MAX_READONLY_WALK_DEPTH} levels"
+        )));
+    }
+    Ok(next)
+}
+
+/// Recursively enforces the readonly rules everywhere a query can nest: CTEs, set operations,
+/// projection items, FROM table factors (table function calls, JOIN/LATERAL subqueries),
+/// WHERE, GROUP BY, HAVING, QUALIFY, ORDER BY, LIMIT/OFFSET, CASE, casts, nested expressions,
+/// subqueries (`Expr::Subquery`, `Expr::Exists`, `IN (SELECT ...)`, function arguments),
+/// window specifications, and pipe operators.
+///
+/// It rejects two things at every depth: dangerous or unknown PostgreSQL functions, and
+/// row-locking clauses (`FOR UPDATE`, `FOR SHARE`, ...). `ensure_query_readonly` only sees the
+/// query it is handed, its CTEs, and set operations; this walk is what reaches nested
+/// subqueries, so a lock clause can never hide below the top level.
+fn ensure_query_functions_safe(query: &Query) -> Result<()> {
+    walk_query_functions(query, 0)
+}
+
+/// Bounds the nesting of `query` to [`MAX_READONLY_WALK_DEPTH`] without applying the readonly
+/// rules. The depth error is reported as a `Query` error because no readonly policy is in play.
+fn ensure_query_depth_bounded(query: &Query) -> Result<()> {
+    let _previous = WalkRulesGuard::enter(WalkRules::Unrestricted);
+    walk_query_functions(query, 0).map_err(|_| {
+        QdxError::Query(format!(
+            "SQL query nesting exceeds the limit of {MAX_READONLY_WALK_DEPTH} levels"
+        ))
+    })
+}
+
+fn walk_query_functions(query: &Query, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    if walk_enforces_readonly_rules() {
+        ensure_no_locks(query)?;
+    }
+    if let Some(with) = &query.with {
+        for Cte { query: cte_query, .. } in &with.cte_tables {
+            walk_query_functions(cte_query, depth)?;
+        }
+    }
+    walk_set_expr_functions(&query.body, depth)?;
+    if let Some(order_by) = &query.order_by {
+        walk_order_by_functions(order_by, depth)?;
+    }
+    if let Some(limit) = &query.limit_clause {
+        walk_limit_clause_functions(limit, depth)?;
+    }
+    if let Some(quantity) = query.fetch.as_ref().and_then(|fetch| fetch.quantity.as_ref()) {
+        walk_expr_functions(quantity, depth)?;
+    }
+    for setting in query.settings.iter().flatten() {
+        walk_expr_functions(&setting.value, depth)?;
+    }
+    for pipe in &query.pipe_operators {
+        walk_pipe_operator_functions(pipe, depth)?;
+    }
+    Ok(())
+}
+
+fn walk_order_by_functions(order_by: &OrderBy, depth: u32) -> Result<()> {
+    if let OrderByKind::Expressions(exprs) = &order_by.kind {
+        for expr in exprs {
+            walk_order_by_expr_functions(expr, depth)?;
+        }
+    }
+    if let Some(interpolate) = &order_by.interpolate
+        && let Some(exprs) = &interpolate.exprs
+    {
+        for item in exprs {
+            if let Some(expr) = &item.expr {
+                walk_expr_functions(expr, depth)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_order_by_expr_functions(order_by: &OrderByExpr, depth: u32) -> Result<()> {
+    walk_expr_functions(&order_by.expr, depth)?;
+    if let Some(fill) = &order_by.with_fill {
+        for expr in [&fill.from, &fill.to, &fill.step].into_iter().flatten() {
+            walk_expr_functions(expr, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_limit_clause_functions(limit: &LimitClause, depth: u32) -> Result<()> {
+    match limit {
+        LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        } => {
+            if let Some(expr) = limit {
+                walk_expr_functions(expr, depth)?;
+            }
+            if let Some(offset) = offset {
+                walk_expr_functions(&offset.value, depth)?;
+            }
+            for expr in limit_by {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        LimitClause::OffsetCommaLimit { offset, limit } => {
+            walk_expr_functions(offset, depth)?;
+            walk_expr_functions(limit, depth)
+        }
+    }
+}
+
+/// Pipe operators are not PostgreSQL syntax, but the walker stays exhaustive so no AST node
+/// holding an expression is ever skipped.
+fn walk_pipe_operator_functions(pipe: &PipeOperator, depth: u32) -> Result<()> {
+    match pipe {
+        PipeOperator::Limit { expr, offset } => {
+            walk_expr_functions(expr, depth)?;
+            if let Some(offset) = offset {
+                walk_expr_functions(offset, depth)?;
+            }
+        }
+        PipeOperator::Where { expr } => walk_expr_functions(expr, depth)?,
+        PipeOperator::OrderBy { exprs } => {
+            for expr in exprs {
+                walk_order_by_expr_functions(expr, depth)?;
+            }
+        }
+        PipeOperator::Select { exprs } | PipeOperator::Extend { exprs } => {
+            for item in exprs {
+                walk_select_item_functions(item, depth)?;
+            }
+        }
+        PipeOperator::Set { assignments } => {
+            for assignment in assignments {
+                walk_expr_functions(&assignment.value, depth)?;
+            }
+        }
+        PipeOperator::Aggregate {
+            full_table_exprs,
+            group_by_expr,
+        } => {
+            for item in full_table_exprs.iter().chain(group_by_expr) {
+                walk_expr_with_alias_functions(&item.expr, depth)?;
+            }
+        }
+        PipeOperator::TableSample { sample } => walk_table_sample_functions(sample, depth)?,
+        PipeOperator::Union { queries, .. }
+        | PipeOperator::Intersect { queries, .. }
+        | PipeOperator::Except { queries, .. } => {
+            for query in queries {
+                walk_query_functions(query, depth)?;
+            }
+        }
+        PipeOperator::Call { function, .. } => walk_function_functions(function, depth)?,
+        PipeOperator::Pivot {
+            aggregate_functions,
+            value_source,
+            ..
+        } => {
+            for item in aggregate_functions {
+                walk_expr_with_alias_functions(item, depth)?;
+            }
+            walk_pivot_value_source_functions(value_source, depth)?;
+        }
+        PipeOperator::Join(join) => walk_join_functions(join, depth)?,
+        PipeOperator::Drop { .. }
+        | PipeOperator::As { .. }
+        | PipeOperator::Rename { .. }
+        | PipeOperator::Unpivot { .. } => {}
+    }
+    Ok(())
+}
+
+fn walk_set_expr_functions(set_expr: &SetExpr, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    match set_expr {
+        SetExpr::Select(select) => walk_select_functions(select, depth),
+        SetExpr::Query(inner) => walk_query_functions(inner, depth),
+        SetExpr::SetOperation { left, right, .. } => {
+            walk_set_expr_functions(left, depth)?;
+            walk_set_expr_functions(right, depth)
+        }
+        SetExpr::Values(values) => {
+            for row in &values.rows {
+                for expr in &row.content {
+                    walk_expr_functions(expr, depth)?;
+                }
+            }
+            Ok(())
+        }
+        // `TABLE name` carries no callable expressions; data-modifying CTEs are rejected
+        // outright by `ensure_query_readonly` before this walk runs.
+        SetExpr::Table(_)
+        | SetExpr::Insert(_)
+        | SetExpr::Update(_)
+        | SetExpr::Delete(_)
+        | SetExpr::Merge(_) => Ok(()),
+    }
+}
+
+fn walk_select_functions(select: &Select, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    if let Some(Distinct::On(exprs)) = &select.distinct {
+        for expr in exprs {
+            walk_expr_functions(expr, depth)?;
+        }
+    }
+    if let Some(TopQuantity::Expr(expr)) = select.top.as_ref().and_then(|top| top.quantity.as_ref())
+    {
+        walk_expr_functions(expr, depth)?;
+    }
+    for item in &select.projection {
+        walk_select_item_functions(item, depth)?;
+    }
+    for table in &select.from {
+        walk_table_with_joins_functions(table, depth)?;
+    }
+    for view in &select.lateral_views {
+        walk_expr_functions(&view.lateral_view, depth)?;
+    }
+    for expr in [&select.prewhere, &select.selection, &select.having, &select.qualify]
+        .into_iter()
+        .flatten()
+    {
+        walk_expr_functions(expr, depth)?;
+    }
+    for connect_by in &select.connect_by {
+        match connect_by {
+            ConnectByKind::ConnectBy { relationships, .. } => {
+                for expr in relationships {
+                    walk_expr_functions(expr, depth)?;
+                }
+            }
+            ConnectByKind::StartWith { condition, .. } => {
+                walk_expr_functions(condition, depth)?;
+            }
+        }
+    }
+    match &select.group_by {
+        GroupByExpr::All(_) => {}
+        GroupByExpr::Expressions(exprs, _) => {
+            for expr in exprs {
+                walk_expr_functions(expr, depth)?;
+            }
+        }
+    }
+    for expr in &select.cluster_by {
+        walk_expr_functions(expr, depth)?;
+    }
+    for expr in &select.distribute_by {
+        walk_expr_functions(expr, depth)?;
+    }
+    for order_by in &select.sort_by {
+        walk_order_by_expr_functions(order_by, depth)?;
+    }
+    for definition in &select.named_window {
+        if let NamedWindowExpr::WindowSpec(spec) = &definition.1 {
+            walk_window_spec_functions(spec, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_select_item_functions(item: &SelectItem, depth: u32) -> Result<()> {
+    match item {
+        SelectItem::UnnamedExpr(expr)
+        | SelectItem::ExprWithAlias { expr, .. }
+        | SelectItem::ExprWithAliases { expr, .. } => walk_expr_functions(expr, depth),
+        SelectItem::QualifiedWildcard(kind, options) => {
+            if let SelectItemQualifiedWildcardKind::Expr(expr) = kind {
+                walk_expr_functions(expr, depth)?;
+            }
+            walk_wildcard_options_functions(options, depth)
+        }
+        SelectItem::Wildcard(options) => walk_wildcard_options_functions(options, depth),
+    }
+}
+
+fn walk_wildcard_options_functions(options: &WildcardAdditionalOptions, depth: u32) -> Result<()> {
+    if let Some(replace) = &options.opt_replace {
+        for item in &replace.items {
+            walk_expr_functions(&item.expr, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_table_with_joins_functions(table: &TableWithJoins, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    walk_table_factor_functions(&table.relation, depth)?;
+    for join in &table.joins {
+        walk_join_functions(join, depth)?;
+    }
+    Ok(())
+}
+
+fn walk_join_functions(join: &Join, depth: u32) -> Result<()> {
+    walk_table_factor_functions(&join.relation, depth)?;
+    let constraint = match &join.join_operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::CrossJoin(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint) => constraint,
+        JoinOperator::AsOf {
+            match_condition,
+            constraint,
+            ..
+        } => {
+            walk_expr_functions(match_condition, depth)?;
+            constraint
+        }
+        JoinOperator::CrossApply
+        | JoinOperator::OuterApply
+        | JoinOperator::ArrayJoin
+        | JoinOperator::LeftArrayJoin
+        | JoinOperator::InnerArrayJoin => return Ok(()),
+    };
+    walk_join_constraint_functions(constraint, depth)
+}
+
+fn walk_join_constraint_functions(constraint: &JoinConstraint, depth: u32) -> Result<()> {
+    match constraint {
+        JoinConstraint::On(expr) => walk_expr_functions(expr, depth),
+        JoinConstraint::Using(_)
+        | JoinConstraint::UsingAlias(_, _)
+        | JoinConstraint::Natural
+        | JoinConstraint::None => Ok(()),
+    }
+}
+
+fn walk_table_factor_functions(table: &TableFactor, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    match table {
+        TableFactor::Table {
+            name,
+            args,
+            with_hints,
+            version,
+            json_path,
+            sample,
+            ..
+        } => {
+            // `FROM pg_ls_dir('.')` parses as a table name followed by call arguments.
+            if args.is_some() {
+                ensure_function_allowed(name)?;
+            }
+            if let Some(args) = args {
+                walk_function_args_functions(&args.args, depth)?;
+                for setting in args.settings.iter().flatten() {
+                    walk_expr_functions(&setting.value, depth)?;
+                }
+            }
+            for hint in with_hints {
+                walk_expr_functions(hint, depth)?;
+            }
+            if let Some(version) = version {
+                walk_table_version_functions(version, depth)?;
+            }
+            if let Some(path) = json_path {
+                walk_json_path_functions(path, depth)?;
+            }
+            if let Some(sample) = sample {
+                walk_table_sample_kind_functions(sample, depth)?;
+            }
+            Ok(())
+        }
+        TableFactor::Derived {
+            subquery, sample, ..
+        } => {
+            walk_query_functions(subquery, depth)?;
+            if let Some(sample) = sample {
+                walk_table_sample_kind_functions(sample, depth)?;
+            }
+            Ok(())
+        }
+        TableFactor::TableFunction { expr, .. } => walk_expr_functions(expr, depth),
+        TableFactor::Function { name, args, .. } => {
+            ensure_function_allowed(name)?;
+            walk_function_args_functions(args, depth)
+        }
+        TableFactor::UNNEST { array_exprs, .. } => {
+            for expr in array_exprs {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        // JSON_TABLE / OPENJSON column definitions only hold data types and literal paths.
+        TableFactor::JsonTable { json_expr, .. }
+        | TableFactor::OpenJsonTable { json_expr, .. } => walk_expr_functions(json_expr, depth),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => walk_table_with_joins_functions(table_with_joins, depth),
+        TableFactor::Pivot {
+            table,
+            aggregate_functions,
+            value_column,
+            value_source,
+            default_on_null,
+            ..
+        } => {
+            walk_table_factor_functions(table, depth)?;
+            for item in aggregate_functions {
+                walk_expr_with_alias_functions(item, depth)?;
+            }
+            for expr in value_column {
+                walk_expr_functions(expr, depth)?;
+            }
+            walk_pivot_value_source_functions(value_source, depth)?;
+            if let Some(expr) = default_on_null {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        TableFactor::Unpivot {
+            table,
+            value,
+            columns,
+            ..
+        } => {
+            walk_table_factor_functions(table, depth)?;
+            walk_expr_functions(value, depth)?;
+            for item in columns {
+                walk_expr_with_alias_functions(item, depth)?;
+            }
+            Ok(())
+        }
+        TableFactor::UnpivotExpr { expression, .. } => walk_expr_functions(expression, depth),
+        TableFactor::MatchRecognize {
+            table,
+            partition_by,
+            order_by,
+            measures,
+            symbols,
+            ..
+        } => {
+            walk_table_factor_functions(table, depth)?;
+            for expr in partition_by {
+                walk_expr_functions(expr, depth)?;
+            }
+            for item in order_by {
+                walk_order_by_expr_functions(item, depth)?;
+            }
+            for measure in measures {
+                walk_expr_functions(&measure.expr, depth)?;
+            }
+            for symbol in symbols {
+                walk_expr_functions(&symbol.definition, depth)?;
+            }
+            Ok(())
+        }
+        TableFactor::XmlTable {
+            namespaces,
+            row_expression,
+            passing,
+            columns,
+            ..
+        } => {
+            for namespace in namespaces {
+                walk_expr_functions(&namespace.uri, depth)?;
+            }
+            walk_expr_functions(row_expression, depth)?;
+            for argument in &passing.arguments {
+                walk_expr_functions(&argument.expr, depth)?;
+            }
+            for column in columns {
+                if let XmlTableColumnOption::NamedInfo {
+                    path,
+                    default,
+                    ..
+                } = &column.option
+                {
+                    for expr in [path, default].into_iter().flatten() {
+                        walk_expr_functions(expr, depth)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        TableFactor::SemanticView {
+            dimensions,
+            metrics,
+            facts,
+            where_clause,
+            ..
+        } => {
+            for expr in dimensions.iter().chain(metrics).chain(facts) {
+                walk_expr_functions(expr, depth)?;
+            }
+            if let Some(expr) = where_clause {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_table_version_functions(version: &TableVersion, depth: u32) -> Result<()> {
+    match version {
+        TableVersion::ForSystemTimeAsOf(expr)
+        | TableVersion::TimestampAsOf(expr)
+        | TableVersion::VersionAsOf(expr)
+        | TableVersion::Function(expr) => walk_expr_functions(expr, depth),
+        TableVersion::Changes { changes, at, end } => {
+            walk_expr_functions(changes, depth)?;
+            walk_expr_functions(at, depth)?;
+            if let Some(end) = end {
+                walk_expr_functions(end, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_table_sample_kind_functions(sample: &TableSampleKind, depth: u32) -> Result<()> {
+    match sample {
+        TableSampleKind::BeforeTableAlias(sample)
+        | TableSampleKind::AfterTableAlias(sample) => walk_table_sample_functions(sample, depth),
+    }
+}
+
+fn walk_table_sample_functions(sample: &TableSample, depth: u32) -> Result<()> {
+    if let Some(quantity) = &sample.quantity {
+        walk_expr_functions(&quantity.value, depth)?;
+    }
+    if let Some(bucket) = &sample.bucket
+        && let Some(on) = &bucket.on
+    {
+        walk_expr_functions(on, depth)?;
+    }
+    if let Some(offset) = &sample.offset {
+        walk_expr_functions(offset, depth)?;
+    }
+    Ok(())
+}
+
+fn walk_pivot_value_source_functions(source: &PivotValueSource, depth: u32) -> Result<()> {
+    match source {
+        PivotValueSource::List(items) => {
+            for item in items {
+                walk_expr_with_alias_functions(item, depth)?;
+            }
+            Ok(())
+        }
+        PivotValueSource::Any(order_by) => {
+            for item in order_by {
+                walk_order_by_expr_functions(item, depth)?;
+            }
+            Ok(())
+        }
+        PivotValueSource::Subquery(query) => walk_query_functions(query, depth),
+    }
+}
+
+fn walk_expr_with_alias_functions(item: &ExprWithAlias, depth: u32) -> Result<()> {
+    walk_expr_functions(&item.expr, depth)
+}
+
+fn walk_function_functions(function: &Function, depth: u32) -> Result<()> {
+    ensure_function_allowed(&function.name)?;
+    walk_object_name_functions(&function.name, depth)?;
+    walk_function_arguments_functions(&function.parameters, depth)?;
+    walk_function_arguments_functions(&function.args, depth)?;
+    for order_by in &function.within_group {
+        walk_order_by_expr_functions(order_by, depth)?;
+    }
+    if let Some(filter) = &function.filter {
+        walk_expr_functions(filter, depth)?;
+    }
+    if let Some(over) = &function.over {
+        walk_window_type_functions(over, depth)?;
+    }
+    Ok(())
+}
+
+/// Walks the segments of an object name; identifier-generating name parts embed a call.
+fn walk_object_name_functions(name: &ObjectName, depth: u32) -> Result<()> {
+    for part in &name.0 {
+        if let ObjectNamePart::Function(part) = part {
+            if walk_enforces_readonly_rules() && !is_allowed_function_leaf(&part.name.value) {
+                return Err(denied_function_error(&part.name.value));
+            }
+            walk_function_args_functions(&part.args, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_function_arguments_functions(args: &FunctionArguments, depth: u32) -> Result<()> {
+    match args {
+        FunctionArguments::None => Ok(()),
+        FunctionArguments::Subquery(query) => walk_query_functions(query, depth),
+        FunctionArguments::List(list) => {
+            for arg in &list.args {
+                walk_function_arg_functions(arg, depth)?;
+            }
+            for clause in &list.clauses {
+                walk_function_argument_clause_functions(clause, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_function_args_functions(args: &[FunctionArg], depth: u32) -> Result<()> {
+    for arg in args {
+        walk_function_arg_functions(arg, depth)?;
+    }
+    Ok(())
+}
+
+fn walk_function_arg_functions(arg: &FunctionArg, depth: u32) -> Result<()> {
+    match arg {
+        FunctionArg::Named { arg, .. } => walk_function_arg_expr_functions(arg, depth),
+        FunctionArg::ExprNamed { name, arg, .. } => {
+            walk_expr_functions(name, depth)?;
+            walk_function_arg_expr_functions(arg, depth)
+        }
+        FunctionArg::Unnamed(arg) => walk_function_arg_expr_functions(arg, depth),
+    }
+}
+
+fn walk_function_arg_expr_functions(arg: &FunctionArgExpr, depth: u32) -> Result<()> {
+    match arg {
+        FunctionArgExpr::Expr(expr) => walk_expr_functions(expr, depth),
+        FunctionArgExpr::QualifiedWildcard(_) | FunctionArgExpr::Wildcard => Ok(()),
+        FunctionArgExpr::WildcardWithOptions(options) => {
+            walk_wildcard_options_functions(options, depth)
+        }
+    }
+}
+
+fn walk_function_argument_clause_functions(
+    clause: &FunctionArgumentClause,
+    depth: u32,
+) -> Result<()> {
+    match clause {
+        FunctionArgumentClause::Where(expr) | FunctionArgumentClause::Limit(expr) => {
+            walk_expr_functions(expr, depth)
+        }
+        FunctionArgumentClause::Having(bound) => walk_expr_functions(&bound.1, depth),
+        FunctionArgumentClause::OrderBy(order_by) => {
+            for item in order_by {
+                walk_order_by_expr_functions(item, depth)?;
+            }
+            Ok(())
+        }
+        FunctionArgumentClause::JsonReturningClause(returning) => {
+            walk_data_type_functions(&returning.data_type, depth)
+        }
+        // Null treatment, overflow, separator, and JSON null clauses hold no expressions.
+        FunctionArgumentClause::IgnoreOrRespectNulls(_)
+        | FunctionArgumentClause::OnOverflow(_)
+        | FunctionArgumentClause::Separator(_)
+        | FunctionArgumentClause::JsonNullClause(_) => Ok(()),
+    }
+}
+
+fn walk_window_type_functions(window: &WindowType, depth: u32) -> Result<()> {
+    match window {
+        WindowType::WindowSpec(spec) => walk_window_spec_functions(spec, depth),
+        // A named window reference; its specification is visited via `Select::named_window`.
+        WindowType::NamedWindow(_) => Ok(()),
+    }
+}
+
+fn walk_window_spec_functions(spec: &WindowSpec, depth: u32) -> Result<()> {
+    for expr in &spec.partition_by {
+        walk_expr_functions(expr, depth)?;
+    }
+    for order_by in &spec.order_by {
+        walk_order_by_expr_functions(order_by, depth)?;
+    }
+    if let Some(frame) = &spec.window_frame {
+        for bound in [Some(&frame.start_bound), frame.end_bound.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            walk_window_frame_bound_functions(bound, depth)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_window_frame_bound_functions(bound: &WindowFrameBound, depth: u32) -> Result<()> {
+    match bound {
+        WindowFrameBound::CurrentRow => Ok(()),
+        WindowFrameBound::Preceding(expr) | WindowFrameBound::Following(expr) => {
+            if let Some(expr) = expr {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_in_target_functions(target: &InTarget, depth: u32) -> Result<()> {
+    match target {
+        InTarget::List(exprs) => {
+            for expr in exprs {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        InTarget::Subquery(query) => walk_query_functions(query, depth),
+        InTarget::Unnest(expr) => walk_expr_functions(expr, depth),
+        InTarget::Table { name, args } => {
+            if args.is_some() {
+                ensure_function_allowed(name)?;
+            }
+            if let Some(args) = args {
+                walk_function_args_functions(args, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_access_expr_functions(access: &AccessExpr, depth: u32) -> Result<()> {
+    match access {
+        AccessExpr::Dot(expr) => walk_expr_functions(expr, depth),
+        AccessExpr::Subscript(subscript) => walk_subscript_functions(subscript, depth),
+    }
+}
+
+fn walk_subscript_functions(subscript: &Subscript, depth: u32) -> Result<()> {
+    match subscript {
+        Subscript::Index { index } => walk_expr_functions(index, depth),
+        Subscript::Slice {
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            for expr in [lower_bound, upper_bound, stride].into_iter().flatten() {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn walk_json_path_functions(path: &JsonPath, depth: u32) -> Result<()> {
+    for elem in &path.path {
+        match elem {
+            JsonPathElem::Dot { .. } => {}
+            JsonPathElem::Bracket { key } | JsonPathElem::ColonBracket { key } => {
+                walk_expr_functions(key, depth)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Data types only embed expressions in a handful of composite forms; the remaining
+/// variants are primitives or column-definition bearing types that PostgreSQL rejects
+/// as cast targets before anything is planned.
+fn walk_data_type_functions(data_type: &DataType, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    match data_type {
+        DataType::Enum(members, _) => {
+            for member in members {
+                if let EnumMember::NamedValue(_, expr) = member {
+                    walk_expr_functions(expr, depth)?;
+                }
+            }
+        }
+        DataType::Zerofill(inner)
+        | DataType::Collate(inner, _)
+        | DataType::Nullable(inner)
+        | DataType::LowCardinality(inner) => walk_data_type_functions(inner, depth)?,
+        DataType::Array(elem) => walk_array_elem_type_functions(elem, depth)?,
+        DataType::Map(key, value, _) => {
+            walk_data_type_functions(key, depth)?;
+            walk_data_type_functions(value, depth)?;
+        }
+        DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+            for field in fields {
+                walk_struct_field_functions(field, depth)?;
+            }
+        }
+        DataType::Union(fields) => {
+            for field in fields {
+                walk_data_type_functions(&field.field_type, depth)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn walk_array_elem_type_functions(elem: &ArrayElemTypeDef, depth: u32) -> Result<()> {
+    match elem {
+        ArrayElemTypeDef::None => Ok(()),
+        ArrayElemTypeDef::AngleBracket(inner)
+        | ArrayElemTypeDef::SquareBracket(inner, _)
+        | ArrayElemTypeDef::Parenthesis(inner)
+        | ArrayElemTypeDef::ParenthesisNotNull(inner)
+        | ArrayElemTypeDef::Qualified(inner, _) => walk_data_type_functions(inner, depth),
+    }
+}
+
+fn walk_struct_field_functions(field: &StructField, depth: u32) -> Result<()> {
+    walk_data_type_functions(&field.field_type, depth)?;
+    for option in field.options.iter().flatten() {
+        walk_sql_option_functions(option, depth)?;
+    }
+    Ok(())
+}
+
+fn walk_sql_option_functions(option: &SqlOption, depth: u32) -> Result<()> {
+    match option {
+        SqlOption::KeyValue { value, .. } => walk_expr_functions(value, depth),
+        SqlOption::Partition { for_values, .. } => {
+            for expr in for_values {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        SqlOption::Clustered(_)
+        | SqlOption::Ident(_)
+        | SqlOption::Comment(_)
+        | SqlOption::TableSpace(_)
+        | SqlOption::NamedParenthesizedList(_) => Ok(()),
+    }
+}
+
+fn walk_expr_functions(expr: &Expr, depth: u32) -> Result<()> {
+    let depth = enter_walk_depth(depth)?;
+    match expr {
+        // Leaves without nested expressions.
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::TypedString(_)
+        | Expr::Wildcard(_)
+        | Expr::QualifiedWildcard(_, _)
+        | Expr::MatchAgainst { .. } => Ok(()),
+
+        Expr::IsFalse(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner)
+        | Expr::Nested(inner)
+        | Expr::OuterJoin(inner)
+        | Expr::Prior(inner) => walk_expr_functions(inner, depth),
+
+        Expr::IsJson { expr, .. }
+        | Expr::IsNormalized { expr, .. }
+        | Expr::UnaryOp { expr, .. }
+        | Expr::Extract { expr, .. }
+        | Expr::Ceil { expr, .. }
+        | Expr::Floor { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Prefixed { value: expr, .. }
+        | Expr::Named { expr, .. } => walk_expr_functions(expr, depth),
+
+        Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right)
+        | Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::AllOp { left, right, .. }
+        | Expr::AtTimeZone {
+            timestamp: left,
+            time_zone: right,
+        } => {
+            walk_expr_functions(left, depth)?;
+            walk_expr_functions(right, depth)
+        }
+
+        Expr::CompoundFieldAccess {
+            root,
+            access_chain,
+        } => {
+            walk_expr_functions(root, depth)?;
+            for access in access_chain {
+                walk_access_expr_functions(access, depth)?;
+            }
+            Ok(())
+        }
+        Expr::JsonAccess { value, path } => {
+            walk_expr_functions(value, depth)?;
+            walk_json_path_functions(path, depth)
+        }
+        Expr::In { expr, target, .. } => {
+            walk_expr_functions(expr, depth)?;
+            walk_in_target_functions(target, depth)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            walk_expr_functions(expr, depth)?;
+            walk_expr_functions(low, depth)?;
+            walk_expr_functions(high, depth)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::SimilarTo {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            walk_expr_functions(expr, depth)?;
+            walk_expr_functions(pattern, depth)?;
+            if let Some(escape) = escape_char {
+                walk_expr_functions(escape, depth)?;
+            }
+            Ok(())
+        }
+        Expr::RLike { expr, pattern, .. } => {
+            walk_expr_functions(expr, depth)?;
+            walk_expr_functions(pattern, depth)
+        }
+        Expr::Convert { expr, styles, .. } => {
+            walk_expr_functions(expr, depth)?;
+            for style in styles {
+                walk_expr_functions(style, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Cast { expr, data_type, .. } => {
+            walk_expr_functions(expr, depth)?;
+            walk_data_type_functions(data_type, depth)
+        }
+        Expr::Position { expr, r#in } => {
+            walk_expr_functions(expr, depth)?;
+            walk_expr_functions(r#in, depth)
+        }
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            walk_expr_functions(expr, depth)?;
+            for part in [substring_from, substring_for].into_iter().flatten() {
+                walk_expr_functions(part, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Trim {
+            trim_what,
+            expr,
+            trim_characters,
+            ..
+        } => {
+            if let Some(what) = trim_what {
+                walk_expr_functions(what, depth)?;
+            }
+            walk_expr_functions(expr, depth)?;
+            if let Some(characters) = trim_characters {
+                for character in characters {
+                    walk_expr_functions(character, depth)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            walk_expr_functions(expr, depth)?;
+            walk_expr_functions(overlay_what, depth)?;
+            walk_expr_functions(overlay_from, depth)?;
+            if let Some(overlay_for) = overlay_for {
+                walk_expr_functions(overlay_for, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Function(function) => walk_function_functions(function, depth),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                walk_expr_functions(operand, depth)?;
+            }
+            for case_when in conditions {
+                walk_expr_functions(&case_when.condition, depth)?;
+                walk_expr_functions(&case_when.result, depth)?;
+            }
+            if let Some(else_result) = else_result {
+                walk_expr_functions(else_result, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Exists { subquery, .. } => walk_query_functions(subquery, depth),
+        Expr::Subquery(subquery) => walk_query_functions(subquery, depth),
+        Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
+            for group in groups {
+                for expr in group {
+                    walk_expr_functions(expr, depth)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Tuple(items) => {
+            for expr in items {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Struct { values, fields } => {
+            for expr in values {
+                walk_expr_functions(expr, depth)?;
+            }
+            for field in fields {
+                walk_struct_field_functions(field, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Dictionary(fields) => {
+            for field in fields {
+                walk_expr_functions(&field.value, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                walk_expr_functions(&entry.key, depth)?;
+                walk_expr_functions(&entry.value, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Array(array) => {
+            for expr in &array.elem {
+                walk_expr_functions(expr, depth)?;
+            }
+            Ok(())
+        }
+        Expr::Interval(interval) => walk_expr_functions(&interval.value, depth),
+        Expr::Lambda(lambda) => walk_expr_functions(&lambda.body, depth),
+        Expr::MemberOf(member_of) => {
+            walk_expr_functions(&member_of.value, depth)?;
+            walk_expr_functions(&member_of.array, depth)
         }
     }
 }
@@ -1206,17 +2925,30 @@ pub fn parse_and_validate_mongo_command(
         .ok_or_else(|| QdxError::Query("MongoDB command must be a JSON object".into()))?;
 
     let cmd = if let Some(coll) = obj.get("find").and_then(Value::as_str) {
+        for option in MONGO_FIND_FORBIDDEN_OPTIONS {
+            if obj
+                .get(*option)
+                .is_some_and(|value| !matches!(value, Value::Bool(false) | Value::Null))
+            {
+                return Err(QdxError::Query(format!(
+                    "find option '{option}' is not supported: tailable cursors never terminate"
+                )));
+            }
+        }
         let filter = optional_object(obj.get("filter"), "filter")?;
-        if policy.readonly && has_mongo_js_map(&filter) {
-            return Err(QdxError::ReadOnlyViolation(
-                "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-            ));
+        let projection = optional_object_opt(obj.get("projection"), "projection")?;
+        let sort = optional_object_opt(obj.get("sort"), "sort")?;
+        if policy.readonly {
+            ensure_mongo_js_free_map(&filter)?;
+            for document in [&projection, &sort].into_iter().flatten() {
+                ensure_mongo_js_free_map(document)?;
+            }
         }
         MongoCommand::Find {
             collection: require_collection_name(coll)?,
             filter,
-            projection: optional_object_opt(obj.get("projection"), "projection")?,
-            sort: optional_object_opt(obj.get("sort"), "sort")?,
+            projection,
+            sort,
             limit: obj.get("limit").and_then(Value::as_u64),
             skip: obj.get("skip").and_then(Value::as_u64),
         }
@@ -1226,6 +2958,8 @@ pub fn parse_and_validate_mongo_command(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // Never-terminating and administrative stages hang the request under any policy.
+        ensure_pipeline_supported(&pipeline)?;
         if policy.readonly {
             validate_pipeline_readonly(&pipeline)?;
         }
@@ -1235,10 +2969,8 @@ pub fn parse_and_validate_mongo_command(
         }
     } else if let Some(coll) = obj.get("count").and_then(Value::as_str) {
         let filter = optional_object(obj.get("filter"), "filter")?;
-        if policy.readonly && has_mongo_js_map(&filter) {
-            return Err(QdxError::ReadOnlyViolation(
-                "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-            ));
+        if policy.readonly {
+            ensure_mongo_js_free_map(&filter)?;
         }
         MongoCommand::Count {
             collection: require_collection_name(coll)?,
@@ -1253,10 +2985,8 @@ pub fn parse_and_validate_mongo_command(
             .ok_or_else(|| QdxError::Query("'distinct' requires a non-empty 'field'".into()))?
             .to_string();
         let filter = optional_object(obj.get("filter"), "filter")?;
-        if policy.readonly && has_mongo_js_map(&filter) {
-            return Err(QdxError::ReadOnlyViolation(
-                "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-            ));
+        if policy.readonly {
+            ensure_mongo_js_free_map(&filter)?;
         }
         MongoCommand::Distinct {
             collection: require_collection_name(coll)?,
@@ -1348,61 +3078,157 @@ pub fn validate_mongo_filter_readonly(
     filter: &serde_json::Map<String, Value>,
     policy: &ExecutionPolicy,
 ) -> Result<()> {
-    if policy.readonly && has_mongo_js_map(filter) {
-        return Err(QdxError::ReadOnlyViolation(
-            "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-        ));
+    if policy.readonly {
+        ensure_mongo_js_free_map(filter)?;
     }
     Ok(())
 }
 
 fn has_mongo_js_map(map: &serde_json::Map<String, Value>) -> bool {
-    map.iter()
-        .any(|(k, v)| k == "$where" || k == "$function" || has_mongo_js_operator(v))
+    find_mongo_js_in_map(map, 0).is_some()
 }
 
-fn has_mongo_js_operator(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => has_mongo_js_map(map),
-        Value::Array(arr) => arr.iter().any(has_mongo_js_operator),
-        _ => false,
+/// Rejects a MongoDB document that carries server-side JavaScript at any depth.
+fn ensure_mongo_js_free_map(map: &serde_json::Map<String, Value>) -> Result<()> {
+    match find_mongo_js_in_map(map, 0) {
+        None => Ok(()),
+        Some(hazard) => Err(QdxError::ReadOnlyViolation(hazard.message())),
     }
 }
 
-fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
+/// Same check for any MongoDB value, including pipeline stages that are not objects.
+fn ensure_mongo_js_free(value: &Value) -> Result<()> {
+    match find_mongo_js(value, 0) {
+        None => Ok(()),
+        Some(hazard) => Err(QdxError::ReadOnlyViolation(hazard.message())),
+    }
+}
+
+/// Server-side JavaScript construct found inside a MongoDB document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MongoJsHazard<'a> {
+    /// A `$where` / `$function` / `$accumulator` operator key.
+    Operator(&'a str),
+    /// A `"lang": "js"` payload: the language switch used by `$function` / `$accumulator`.
+    JavaScript,
+    /// Nesting exceeded [`MAX_MONGO_WALK_DEPTH`]; rejected rather than risk the stack.
+    TooDeep,
+}
+
+impl MongoJsHazard<'_> {
+    fn message(self) -> String {
+        match self {
+            Self::Operator(op) => format!(
+                "MongoDB '{op}' executes server-side JavaScript and is not permitted in readonly mode"
+            ),
+            Self::JavaScript => {
+                "MongoDB JavaScript payloads (\"lang\": \"js\") are not permitted in readonly mode"
+                    .to_string()
+            }
+            Self::TooDeep => {
+                "MongoDB document nesting exceeds the readonly validation depth limit".to_string()
+            }
+        }
+    }
+}
+
+/// Scans every object key and array element below `value` for JavaScript operators or a
+/// `"lang": "js"` switch.
+fn find_mongo_js(value: &Value, depth: u32) -> Option<MongoJsHazard<'_>> {
+    if depth > MAX_MONGO_WALK_DEPTH {
+        return Some(MongoJsHazard::TooDeep);
+    }
+    match value {
+        Value::Object(map) => find_mongo_js_in_map(map, depth),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_mongo_js(item, depth + 1)),
+        _ => None,
+    }
+}
+
+fn find_mongo_js_in_map<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    depth: u32,
+) -> Option<MongoJsHazard<'a>> {
+    if depth > MAX_MONGO_WALK_DEPTH {
+        return Some(MongoJsHazard::TooDeep);
+    }
+    map.iter().find_map(|(key, value)| {
+        if MONGO_JS_OPERATORS.contains(&key.as_str()) {
+            return Some(MongoJsHazard::Operator(key));
+        }
+        if key == MONGO_JS_LANG_KEY
+            && matches!(value, Value::String(lang) if lang.eq_ignore_ascii_case("js"))
+        {
+            return Some(MongoJsHazard::JavaScript);
+        }
+        find_mongo_js(value, depth + 1)
+    })
+}
+
+/// Invokes `check` for every stage operator in `stages`, including the sub-pipelines nested
+/// inside `$lookup` / `$unionWith` / `$facet`, so no stage can hide behind an operator the
+/// callers do not model.
+fn walk_pipeline_stages(
+    stages: &[Value],
+    check: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     for stage in stages {
         let Some(map) = stage.as_object() else {
             return Err(QdxError::Query(
                 "each aggregation pipeline stage must be a JSON object".into(),
             ));
         };
-        if has_mongo_js_map(map) {
-            return Err(QdxError::ReadOnlyViolation(
-                "MongoDB '$where'/'$function' operators are not permitted in readonly mode".into(),
-            ));
-        }
         for (op, body) in map {
-            if op == "$out" || op == "$merge" {
-                return Err(QdxError::ReadOnlyViolation(format!(
-                    "aggregation stage '{op}' writes data and is not permitted in readonly mode"
-                )));
-            }
+            check(op)?;
             if op == "$lookup" || op == "$unionWith" {
                 if let Some(sub) = body.get("pipeline").and_then(Value::as_array) {
-                    validate_pipeline_readonly(sub)?;
+                    walk_pipeline_stages(sub, check)?;
                 }
             } else if op == "$facet"
                 && let Some(facets) = body.as_object()
             {
                 for facet_pipeline in facets.values() {
                     if let Some(arr) = facet_pipeline.as_array() {
-                        validate_pipeline_readonly(arr)?;
+                        walk_pipeline_stages(arr, check)?;
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
+    for stage in stages {
+        // Covers every nested object/array of the stage, including `$lookup` / `$facet`
+        // sub-pipelines, so JS cannot hide behind an operator the walk below ignores.
+        ensure_mongo_js_free(stage)?;
+    }
+    walk_pipeline_stages(stages, &mut |op| {
+        if op == "$out" || op == "$merge" {
+            Err(QdxError::ReadOnlyViolation(format!(
+                "aggregation stage '{op}' writes data and is not permitted in readonly mode"
+            )))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Rejects the stages in [`MONGO_FORBIDDEN_STAGES`] whatever the policy: a `$changeStream`
+/// cursor is tailable, so draining it never returns and the pooled connection stays pinned.
+fn ensure_pipeline_supported(stages: &[Value]) -> Result<()> {
+    walk_pipeline_stages(stages, &mut |op| {
+        if MONGO_FORBIDDEN_STAGES.contains(&op) {
+            Err(QdxError::Query(format!(
+                "aggregation stage '{op}' is not supported: it never terminates or exposes server-wide state"
+            )))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1753,5 +3579,480 @@ mod tests {
         assert_eq!(sort["created_at"], serde_json::json!(-1));
 
         assert!(parse_mongo_browse_filter(r#"{ $where: "this.a > 1" }"#, true).is_err());
+    }
+
+    #[test]
+    fn sql_input_limits_reject_oversized_and_deeply_nested_text_before_parsing() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        // The byte cap and the nesting cap are inclusive.
+        let at_cap = format!("SELECT '{}'", "a".repeat(MAX_SQL_INPUT_BYTES - "SELECT ''".len()));
+        assert_eq!(at_cap.len(), MAX_SQL_INPUT_BYTES);
+        assert!(check_sql_input_limits(&at_cap).is_ok());
+        let at_depth = format!(
+            "SELECT {}1{}",
+            "(".repeat(MAX_SQL_PAREN_DEPTH),
+            ")".repeat(MAX_SQL_PAREN_DEPTH)
+        );
+        assert!(check_sql_input_limits(&at_depth).is_ok());
+
+        // Oversized text is refused by every entry point, before the parser ever sees it. It is
+        // one byte past the cap in a non-whitespace character, so the raw and the trimmed text
+        // both exceed it.
+        let over_cap = format!(
+            "SELECT '{}'",
+            "a".repeat(MAX_SQL_INPUT_BYTES - "SELECT ''".len() + 1)
+        );
+        assert_eq!(over_cap.len(), MAX_SQL_INPUT_BYTES + 1);
+        assert!(matches!(
+            validate_sql_statements(&over_cap, &policy),
+            Err(QdxError::Query(msg)) if msg.contains("input limit")
+        ));
+        assert!(matches!(
+            validate_sql_where_clause(&over_cap),
+            Err(QdxError::Query(msg)) if msg.contains("input limit")
+        ));
+        assert!(matches!(
+            build_sql_browse_query("\"public\".\"users\"", Some(&over_cap), None, 50, 0),
+            Err(QdxError::Query(msg)) if msg.contains("input limit")
+        ));
+
+        // One level past the cap is refused by the pre-parse guard (`Query`, not the readonly
+        // walker's `ReadOnlyViolation`), so the recursive descent parser never runs on it.
+        let too_deep = format!(
+            "SELECT {}1{}",
+            "(".repeat(MAX_SQL_PAREN_DEPTH + 1),
+            ")".repeat(MAX_SQL_PAREN_DEPTH + 1)
+        );
+        assert!(matches!(
+            validate_sql_statements(&too_deep, &policy),
+            Err(QdxError::Query(msg)) if msg.contains("nesting exceeds the limit")
+        ));
+        assert!(matches!(
+            check_sql_input_limits(&format!("SELECT {}", "[".repeat(MAX_SQL_PAREN_DEPTH + 1))),
+            Err(QdxError::Query(_))
+        ));
+        let deep_filter = format!(
+            "{}id = 1{}",
+            "(".repeat(MAX_SQL_PAREN_DEPTH + 1),
+            ")".repeat(MAX_SQL_PAREN_DEPTH + 1)
+        );
+        assert!(matches!(
+            validate_sql_where_clause(&deep_filter),
+            Err(QdxError::Query(_))
+        ));
+        assert!(matches!(
+            build_sql_browse_query("\"public\".\"users\"", Some(&deep_filter), None, 50, 0),
+            Err(QdxError::Query(_))
+        ));
+
+        // Classification parses arbitrary text; it must fall back instead of overflowing, and
+        // text the pre-parse guard refuses can never be classified as a safe read.
+        let classified = classify_query(DriverKind::Postgres, &too_deep, EnvironmentTag::Local);
+        assert_eq!(classified.risk, QueryRiskLevel::Mutating);
+        assert_eq!(
+            classify_query(DriverKind::Postgres, &over_cap, EnvironmentTag::Local).risk,
+            QueryRiskLevel::Mutating
+        );
+
+        // Parentheses inside strings, dollar-quoted strings, and comments are not nesting.
+        let padding = "(".repeat(MAX_SQL_PAREN_DEPTH + 1);
+        for sql in [
+            format!("SELECT '{padding}'"),
+            format!("SELECT \"{padding}\""),
+            format!("SELECT $tag${padding}$tag$"),
+            format!("SELECT $${padding}$$"),
+            format!("SELECT 1 -- {padding}"),
+            format!("SELECT 1 /* {padding} */"),
+            "SELECT a$b$c WHERE id = $1".to_string(),
+        ] {
+            assert!(check_sql_input_limits(&sql).is_ok(), "{sql:.48}");
+        }
+    }
+
+    #[test]
+    fn readonly_function_allow_list_rejects_server_state_and_unknown_functions() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        // Server-state builtins, extension functions, and user-defined functions are refused.
+        for sql in [
+            "SELECT pg_promote()",
+            "SELECT pg_checkpoint()",
+            "SELECT pg_signal_backend(1, 'x')",
+            "SELECT query_to_xmlschema('select 1', true, false, '')",
+            "SELECT http_get('http://169.254.169.254/')",
+            "SELECT pg_sleep(1)",
+            "SELECT pg_catalog.pg_terminate_backend(1)",
+            "SELECT \"PG_Sleep\"(1)",
+            "SELECT set_config('x', 'y', false)",
+            "SELECT nextval('s')",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT pg_advisory_lock(1)",
+            "SELECT public.my_function(1)",
+            "SELECT 1 FROM users WHERE name = my_udf(name)",
+            "SELECT * FROM pg_ls_dir('.')",
+            "SELECT * FROM dblink('dbname=x', 'select 1') AS t(c int)",
+            "SELECT EXISTS (SELECT 1 FROM pg_read_file('/etc/passwd'))",
+            "EXPLAIN SELECT pg_promote()",
+        ] {
+            assert!(
+                matches!(
+                    validate_sql_statements(sql, &policy),
+                    Err(QdxError::ReadOnlyViolation(_))
+                ),
+                "{sql}"
+            );
+        }
+
+        // Allow-listed leaves pass however they are qualified, quoted, or nested.
+        for sql in [
+            "SELECT count(*) FROM users",
+            "SELECT lower(name) FROM users",
+            "SELECT coalesce(name, '') FROM users",
+            "SELECT * FROM generate_series(1, 10)",
+            "SELECT pg_catalog.count(*) FROM users",
+            "SELECT \"COUNT\"(*) FROM users",
+            "SELECT now(), CURRENT_TIMESTAMP, current_date FROM users",
+            "SELECT jsonb_build_object('a', count(*)) FROM users GROUP BY id",
+            "SELECT row_number() OVER (ORDER BY id) FROM users",
+            "WITH c AS (SELECT max(id) AS m FROM users) SELECT * FROM c",
+            "SELECT 1 FROM users WHERE id IN (SELECT unnest(array[1, 2]))",
+            "SELECT id, rank() OVER w FROM users WINDOW w AS (ORDER BY id)",
+        ] {
+            assert!(validate_sql_statements(sql, &policy).is_ok(), "{sql}");
+        }
+
+        // The allow-list only governs readonly policies.
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..policy
+        };
+        assert!(validate_sql_statements("SELECT pg_sleep(1), my_udf(1)", &rw).is_ok());
+
+        // The table must stay sorted and free of duplicates so additions remain reviewable.
+        assert!(
+            ALLOWED_READONLY_FUNCTIONS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+    }
+
+    #[test]
+    fn readonly_rejects_every_lock_clause_at_every_depth() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        for sql in [
+            "SELECT 1 FROM t FOR UPDATE",
+            "SELECT 1 FROM t FOR SHARE",
+            "SELECT 1 FROM t FOR NO KEY UPDATE",
+            "SELECT 1 FROM t FOR KEY SHARE",
+            "SELECT 1 FROM t FOR UPDATE OF t NOWAIT",
+            "SELECT 1 FROM t FOR SHARE OF t SKIP LOCKED",
+            "SELECT EXISTS (SELECT 1 FROM t FOR UPDATE)",
+            "SELECT * FROM (SELECT * FROM t FOR UPDATE) x",
+            "SELECT (SELECT 1 FROM t FOR UPDATE) AS locked",
+            "SELECT 1 FROM t WHERE id IN (SELECT id FROM t2 FOR SHARE)",
+            "WITH c AS (SELECT 1 FROM t FOR KEY SHARE) SELECT * FROM c",
+            "SELECT 1 UNION SELECT 1 FROM t FOR NO KEY UPDATE",
+            "EXPLAIN SELECT 1 FROM t FOR UPDATE",
+        ] {
+            // `sqlparser` 0.64.0 rejects `FOR NO KEY UPDATE` and `FOR KEY SHARE` as parse errors
+            // (`Query`) instead of handing them to the readonly walker; either way they never run
+            // under a readonly policy. `FOR UPDATE`/`FOR SHARE` parse and must hit the walker.
+            let res = validate_sql_statements(sql, &policy);
+            let unparsed_lock_variant = (sql.contains("FOR NO KEY UPDATE")
+                || sql.contains("FOR KEY SHARE"))
+                && matches!(res, Err(QdxError::Query(_)));
+            assert!(
+                unparsed_lock_variant || matches!(res, Err(QdxError::ReadOnlyViolation(_))),
+                "{sql}: {res:?}"
+            );
+        }
+
+        // Read-write profiles keep row locks, and classification flags every lock variant.
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..policy
+        };
+        assert!(validate_sql_statements("SELECT 1 FROM t FOR SHARE", &rw).is_ok());
+        let share = classify_query(
+            DriverKind::Postgres,
+            "SELECT 1 FROM t FOR SHARE",
+            EnvironmentTag::Local,
+        );
+        assert_eq!(share.risk, QueryRiskLevel::Mutating);
+    }
+
+    #[test]
+    fn browse_filter_and_order_by_reject_sql_comments() {
+        let target = "\"public\".\"users\"";
+
+        // A trailing comment would neutralise the appended LIMIT.
+        for filter in [
+            "status = 1 --",
+            "status = 1 /*",
+            "status = 1 /* LIMIT 1 */",
+            "status = 1 */",
+            "-- status = 1",
+            "status = 1; --",
+        ] {
+            assert!(build_sql_browse_query(target, Some(filter), None, 50, 0).is_err(), "{filter}");
+            assert!(validate_sql_where_clause(filter).is_err(), "{filter}");
+        }
+        for order_by in ["id --", "id /*", "id DESC /* x */", "id; --"] {
+            assert!(
+                build_sql_browse_query(target, None, Some(order_by), 50, 0).is_err(),
+                "{order_by}"
+            );
+            assert!(
+                build_sql_browse_query(target, Some("status = 1"), Some(order_by), 50, 0).is_err(),
+                "{order_by}"
+            );
+        }
+        assert!(matches!(
+            build_sql_browse_query(target, Some("status = 1 --"), None, 50, 0),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("comments")
+        ));
+
+        // Comment markers inside string literals are data, not comments.
+        let q = build_sql_browse_query(
+            target,
+            Some("note = '-- not a comment'"),
+            Some("id"),
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            q.sql,
+            "SELECT * FROM \"public\".\"users\" WHERE note = '-- not a comment' ORDER BY id LIMIT 51 OFFSET 0"
+        );
+        assert!(validate_sql_where_clause("note = '/* x */'").is_ok());
+        assert!(validate_sql_where_clause("note = $$--$$").is_ok());
+        assert!(
+            build_sql_browse_query(target, Some("note = $tag$/*x*/$tag$"), None, 50, 0).is_ok()
+        );
+    }
+
+    #[test]
+    fn mongo_rejects_change_streams_admin_stages_and_tailable_cursors() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$changeStream": {}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$currentOp": {}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$listLocalSessions": {}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$changeStream": {}}], "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$facet": {"f": [{"$currentOp": {}}]}}]}"#,
+            r#"{"find": "orders", "tailable": true}"#,
+            r#"{"find": "orders", "tailable": true, "awaitData": true}"#,
+            r#"{"find": "orders", "awaitData": true}"#,
+        ] {
+            assert!(parse_and_validate_mongo_command(cmd, &policy).is_err(), "{cmd}");
+        }
+
+        // Never-ending cursors are refused even where writes are allowed.
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..policy
+        };
+        assert!(
+            parse_and_validate_mongo_command(
+                r#"{"aggregate": "orders", "pipeline": [{"$changeStream": {}}]}"#,
+                &rw
+            )
+            .is_err()
+        );
+        assert!(parse_and_validate_mongo_command(r#"{"find": "orders", "tailable": true}"#, &rw).is_err());
+
+        // Explicitly disabled options and ordinary pipelines stay usable.
+        assert!(
+            parse_and_validate_mongo_command(
+                r#"{"find": "orders", "tailable": false, "filter": {"status": "paid"}}"#,
+                &policy
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_and_validate_mongo_command(
+                r#"{"aggregate": "orders", "pipeline": [{"$match": {"status": "paid"}}, {"$lookup": {"from": "items", "pipeline": [{"$match": {"qty": {"$gt": 0}}}], "as": "items"}}]}"#,
+                &policy
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn sql_operator_token_limit_rejects_long_operator_chains_before_parsing() {
+        let rw = ExecutionPolicy {
+            readonly: false,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        // The cap is inclusive: `SELECT 1+1+...` carries one `+` per repetition.
+        let at_cap = format!("SELECT 1{}", "+1".repeat(MAX_SQL_OPERATOR_TOKENS));
+        assert!(check_sql_input_limits(&at_cap).is_ok());
+        let over_cap = format!("SELECT 1{}", "+1".repeat(MAX_SQL_OPERATOR_TOKENS + 1));
+        assert!(matches!(
+            check_sql_input_limits(&over_cap),
+            Err(QdxError::Query(msg)) if msg.contains("operator limit")
+        ));
+
+        // Every entry point refuses it with the pre-parse guard's message, so the parser never
+        // sees the chain.
+        assert!(matches!(
+            validate_sql_statements(&over_cap, &rw),
+            Err(QdxError::Query(msg)) if msg.contains("operator limit")
+        ));
+        let over_cap_filter = format!("1{}", "+1".repeat(MAX_SQL_OPERATOR_TOKENS + 1));
+        assert!(matches!(
+            validate_sql_where_clause(&over_cap_filter),
+            Err(QdxError::Query(msg)) if msg.contains("operator limit")
+        ));
+        assert!(matches!(
+            build_sql_browse_query("\"public\".\"users\"", Some(&over_cap_filter), None, 50, 0),
+            Err(QdxError::Query(msg)) if msg.contains("operator limit")
+        ));
+
+        // Operators inside strings and comments are data, not code.
+        let padding = "+".repeat(MAX_SQL_OPERATOR_TOKENS + 1);
+        for sql in [
+            format!("SELECT '{padding}'"),
+            format!("SELECT \"{padding}\""),
+            format!("SELECT $tag${padding}$tag$"),
+            format!("SELECT $${padding}$$"),
+            format!("SELECT 1 -- {padding}\n"),
+            format!("SELECT 1 /* {padding} */"),
+        ] {
+            assert!(check_sql_input_limits(&sql).is_ok(), "{sql:.40}");
+        }
+
+        // Multi-character symbols are one token and keyword operators are whole words.
+        assert_eq!(count_sql_operator_tokens("a::int::text || b <> c AND d <= e"), 6);
+        assert_eq!(count_sql_operator_tokens("x NOT LIKE y OR z IS NOT NULL"), 5);
+        assert_eq!(
+            count_sql_operator_tokens("SELECT \"and\", android, is_active, andy FROM t"),
+            0
+        );
+        let keyword_chain =
+            |repetitions| format!("SELECT 1 WHERE 1{}", " AND 1".repeat(repetitions));
+        assert!(check_sql_input_limits(&keyword_chain(MAX_SQL_OPERATOR_TOKENS)).is_ok());
+        assert!(matches!(
+            check_sql_input_limits(&keyword_chain(MAX_SQL_OPERATOR_TOKENS + 1)),
+            Err(QdxError::Query(msg)) if msg.contains("operator limit")
+        ));
+    }
+
+    #[test]
+    fn readwrite_policy_bounds_query_depth_before_rendering() {
+        let rw = ExecutionPolicy {
+            readonly: false,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        // A flat `UNION` chain opens no bracket and has no operator token, so only the AST walk
+        // sees its depth. It must be refused before `to_string()` recurses over it.
+        let chain = format!(
+            "SELECT 1{}",
+            " UNION SELECT 1".repeat(MAX_READONLY_WALK_DEPTH as usize + 1)
+        );
+        assert!(check_sql_input_limits(&chain).is_ok());
+        for sql in [&chain, &format!("EXPLAIN {chain}")] {
+            assert!(
+                matches!(
+                    validate_sql_statements(sql, &rw),
+                    Err(QdxError::Query(msg)) if msg.contains("nesting exceeds the limit")
+                ),
+                "{sql:.40}"
+            );
+        }
+
+        // The readonly rules stay off for read-write policies, and a depth-only walk does not
+        // leak that into the readonly walk that follows.
+        assert!(validate_sql_statements("SELECT pg_sleep(1) FROM t FOR SHARE", &rw).is_ok());
+        let ro = ExecutionPolicy {
+            readonly: true,
+            ..rw
+        };
+        assert!(matches!(
+            validate_sql_statements("SELECT pg_sleep(1)", &ro),
+            Err(QdxError::ReadOnlyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn classify_query_never_marks_select_with_non_allowlisted_function_as_safe_read() {
+        for sql in [
+            "SELECT pg_sleep(1)",
+            "SELECT pg_catalog.pg_terminate_backend(1)",
+            "SELECT \"PG_Sleep\"(1)",
+            "SELECT * FROM dblink('dbname=x', 'select 1') AS t(c int)",
+            "SELECT 1 FROM users WHERE name = my_udf(name)",
+            "SELECT * FROM (SELECT http_get('http://169.254.169.254/')) AS t",
+            "EXPLAIN SELECT pg_promote()",
+        ] {
+            let classified = classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{sql}");
+            assert!(
+                classified
+                    .hazards
+                    .iter()
+                    .any(|hazard| hazard.code == "unverified_read"),
+                "{sql}"
+            );
+        }
+
+        // Allow-listed functions keep a SELECT a safe read.
+        for sql in [
+            "SELECT count(*) FROM users",
+            "SELECT lower(name) FROM users",
+            "SELECT now(), CURRENT_TIMESTAMP",
+        ] {
+            let classified = classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::SafeRead, "{sql}");
+        }
+    }
+
+    #[test]
+    fn classify_query_never_marks_unparsable_sql_as_safe_read() {
+        for sql in ["SELEC 1", "SELECT 1 +", "SELECT * FROM", ";", "this is not sql"] {
+            let classified = classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{sql}");
+            assert!(
+                classified
+                    .hazards
+                    .iter()
+                    .any(|hazard| hazard.code == "unparsable_sql"),
+                "{sql}"
+            );
+        }
+
+        // Keyword evidence of a drop or a write still raises the risk of unparsable text.
+        assert_eq!(
+            classify_query(DriverKind::Postgres, "DROP TABLE users (", EnvironmentTag::Local).risk,
+            QueryRiskLevel::Destructive
+        );
+        assert_eq!(
+            classify_query(DriverKind::Postgres, "INSERT INTO users (", EnvironmentTag::Local).risk,
+            QueryRiskLevel::Mutating
+        );
     }
 }

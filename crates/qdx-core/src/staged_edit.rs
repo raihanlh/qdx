@@ -15,16 +15,35 @@ pub struct StagedEdit {
     pub new_value: DataValue,
 }
 
-/// Collection of locally staged inline edits.
+/// Collection of locally staged inline edits, optionally bound to the connection they target.
+///
+/// `StagedEdit` itself carries no target on purpose; the batch records it so callers can verify
+/// that staged edits are only ever applied against the profile/database they were created for.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StagedEditBatch {
     pub edits: Vec<StagedEdit>,
+    /// Profile the staged edits belong to; `None` until a target is set.
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    /// Database (override) the staged edits belong to; `None` means the profile default.
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 impl StagedEditBatch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Binds the batch to `profile_name` / `database`. Blank strings are stored as `None`.
+    pub fn set_target(&mut self, profile_name: Option<String>, database: Option<String>) {
+        self.profile_name = profile_name
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        self.database = database
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
     }
 
     pub fn stage(&mut self, edit: StagedEdit) {
@@ -40,8 +59,11 @@ impl StagedEditBatch {
         }
     }
 
+    /// Discards every staged edit and forgets the target they were staged for.
     pub fn discard_all(&mut self) {
         self.edits.clear();
+        self.profile_name = None;
+        self.database = None;
     }
 
     pub fn remove(&mut self, id: Uuid) {
@@ -162,5 +184,52 @@ mod tests {
             sql,
             "UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = 7;"
         );
+    }
+
+    #[test]
+    fn batch_records_and_clears_its_target() {
+        let mut batch = StagedEditBatch::new();
+        assert_eq!(batch.profile_name, None);
+        assert_eq!(batch.database, None);
+
+        batch.set_target(Some("  prod-pg ".into()), Some("".into()));
+        assert_eq!(batch.profile_name.as_deref(), Some("prod-pg"));
+        assert_eq!(batch.database, None);
+
+        batch.set_target(Some("prod-pg".into()), Some(" analytics ".into()));
+        assert_eq!(batch.database.as_deref(), Some("analytics"));
+
+        batch.stage(StagedEdit {
+            id: Uuid::new_v4(),
+            namespace: "public".into(),
+            container: "users".into(),
+            primary_key: vec![("id".into(), DataValue::Int(1))],
+            column: "plan".into(),
+            old_value: DataValue::String("free".into()),
+            new_value: DataValue::String("pro".into()),
+        });
+
+        // Discarding every edit also forgets the target, so a later edit can never inherit it.
+        batch.discard_all();
+        assert!(batch.is_empty());
+        assert_eq!(batch.profile_name, None);
+        assert_eq!(batch.database, None);
+    }
+
+    #[test]
+    fn batch_round_trips_targets_and_accepts_legacy_json() {
+        let mut batch = StagedEditBatch::new();
+        batch.set_target(Some("prod-pg".into()), Some("analytics".into()));
+        let json = serde_json::to_string(&batch).unwrap();
+        assert!(json.contains("\"profile_name\":\"prod-pg\""));
+        assert!(json.contains("\"database\":\"analytics\""));
+        let restored: StagedEditBatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, batch);
+
+        // Batches persisted before the target fields existed still deserialize (as unbound).
+        let legacy: StagedEditBatch = serde_json::from_str("{\"edits\":[]}").unwrap();
+        assert!(legacy.is_empty());
+        assert_eq!(legacy.profile_name, None);
+        assert_eq!(legacy.database, None);
     }
 }

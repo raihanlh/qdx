@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::time::Duration;
 
 use qdx_core::{
     ContainerKind, ContainerNode, FieldInfo, ForeignKeyInfo, IndexInfo, JoinSuggestion,
@@ -6,7 +8,37 @@ use qdx_core::{
 };
 use tokio_postgres::Client;
 
+use crate::decode::truncate_utf8;
+use crate::query::quote_ident;
+
+/// Longest catalog `comment` / `default_expr` kept in a [`FieldInfo`], in bytes.
+pub const MAX_CATALOG_TEXT_BYTES: usize = 4096;
+
+/// Client-side deadline for one catalog introspection call.
+const CATALOG_TIMEOUT_MS: u64 = 15_000;
+const CATALOG_TIMEOUT: Duration = Duration::from_millis(CATALOG_TIMEOUT_MS);
+
+/// Bounds one catalog call by [`CATALOG_TIMEOUT`]. The pooled connection stays usable: the
+/// driver drains the abandoned response before it runs the next command.
+async fn within_catalog_timeout<T: Send>(
+    call: impl Future<Output = Result<T>> + Send,
+) -> Result<T> {
+    tokio::time::timeout(CATALOG_TIMEOUT, call)
+        .await
+        .map_err(|_| QdxError::Timeout(CATALOG_TIMEOUT_MS))?
+}
+
+/// Caps a catalog text field on a character boundary, so a planted oversized `COMMENT` or
+/// `DEFAULT` cannot balloon a describe.
+fn catalog_text(value: Option<String>) -> Option<String> {
+    value.map(|text| truncate_utf8(text, MAX_CATALOG_TEXT_BYTES, "…"))
+}
+
 pub async fn list_databases(client: &Client) -> Result<Vec<String>> {
+    within_catalog_timeout(list_databases_catalog(client)).await
+}
+
+async fn list_databases_catalog(client: &Client) -> Result<Vec<String>> {
     let rows = client
         .query(
             r#"
@@ -29,6 +61,10 @@ pub async fn list_databases(client: &Client) -> Result<Vec<String>> {
 }
 
 pub async fn introspect_schema(client: &Client) -> Result<SchemaTree> {
+    within_catalog_timeout(introspect_schema_catalog(client)).await
+}
+
+async fn introspect_schema_catalog(client: &Client) -> Result<SchemaTree> {
     let rows = client
         .query(
             r#"
@@ -100,6 +136,14 @@ pub async fn introspect_schema(client: &Client) -> Result<SchemaTree> {
 }
 
 pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Result<ObjectSchema> {
+    within_catalog_timeout(describe_object_catalog(client, namespace, name)).await
+}
+
+async fn describe_object_catalog(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<ObjectSchema> {
     let meta_row = client
         .query_opt(
             r#"
@@ -173,8 +217,8 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
                 name: col_name,
                 data_type: row.get(1),
                 nullable: row.get(2),
-                default_value: row.get(3),
-                comment: row.get(4),
+                default_value: catalog_text(row.get(3)),
+                comment: catalog_text(row.get(4)),
             }
         })
         .collect();
@@ -279,6 +323,14 @@ pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Re
 }
 
 pub async fn object_stats(client: &Client, namespace: &str, name: &str) -> Result<ObjectStats> {
+    within_catalog_timeout(object_stats_catalog(client, namespace, name)).await
+}
+
+async fn object_stats_catalog(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<ObjectStats> {
     let row = client
         .query_opt(
             r#"
@@ -313,6 +365,14 @@ pub async fn object_stats(client: &Client, namespace: &str, name: &str) -> Resul
 }
 
 pub async fn suggest_joins(
+    client: &Client,
+    namespace: Option<&str>,
+    object: Option<&str>,
+) -> Result<Vec<JoinSuggestion>> {
+    within_catalog_timeout(suggest_joins_catalog(client, namespace, object)).await
+}
+
+async fn suggest_joins_catalog(
     client: &Client,
     namespace: Option<&str>,
     object: Option<&str>,
@@ -357,9 +417,7 @@ pub async fn suggest_joins(
         let to_ns: String = row.get(4);
         let to_obj: String = row.get(5);
         let to_col: String = row.get(6);
-        let snippet = format!(
-            "JOIN \"{to_ns}\".\"{to_obj}\" ON \"{from_ns}\".\"{from_obj}\".\"{from_col}\" = \"{to_ns}\".\"{to_obj}\".\"{to_col}\""
-        );
+        let snippet = join_snippet(&from_ns, &from_obj, &from_col, &to_ns, &to_obj, &to_col);
         out.push(JoinSuggestion {
             from_namespace: from_ns,
             from_object: from_obj,
@@ -372,4 +430,89 @@ pub async fn suggest_joins(
         });
     }
     Ok(out)
+}
+
+/// Formats `"schema"."object"."column"` with every identifier quoted.
+fn quoted_column(schema: &str, object: &str, column: &str) -> String {
+    format!(
+        "{}.{}.{}",
+        quote_ident(schema),
+        quote_ident(object),
+        quote_ident(column)
+    )
+}
+
+/// Builds the `JOIN` snippet handed back to clients.
+///
+/// Every name comes straight from the catalog (`pg_constraint`, `pg_class`, `pg_attribute`),
+/// so each one is passed through [`quote_ident`]: a hostile identifier cannot terminate the
+/// quoted identifier and smuggle extra SQL into a statement the snippet is appended to.
+fn join_snippet(
+    from_ns: &str,
+    from_obj: &str,
+    from_col: &str,
+    to_ns: &str,
+    to_obj: &str,
+    to_col: &str,
+) -> String {
+    format!(
+        "JOIN {}.{} ON {} = {}",
+        quote_ident(to_ns),
+        quote_ident(to_obj),
+        quoted_column(from_ns, from_obj, from_col),
+        quoted_column(to_ns, to_obj, to_col)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_snippet_quotes_plain_identifiers() {
+        assert_eq!(
+            join_snippet("public", "orders", "user_id", "public", "users", "id"),
+            r#"JOIN "public"."users" ON "public"."orders"."user_id" = "public"."users"."id""#
+        );
+    }
+
+    #[test]
+    fn join_snippet_neutralizes_hostile_catalog_identifiers() {
+        // A schema named to break out of its quotes and append a side-effecting call.
+        let hostile = "evil\".\"users\" ON \"1\"=\"1\"; SELECT pg_sleep(10); --";
+        let snippet = join_snippet("public", "orders", "user_id", hostile, "users", "id");
+
+        // Every embedded `"` is doubled, so the whole name stays one identifier.
+        assert_eq!(
+            snippet,
+            "JOIN \"evil\"\".\"\"users\"\" ON \"\"1\"\"=\"\"1\"\"; SELECT pg_sleep(10); --\".\"users\" \
+             ON \"public\".\"orders\".\"user_id\" \
+             = \"evil\"\".\"\"users\"\" ON \"\"1\"\"=\"\"1\"\"; SELECT pg_sleep(10); --\".\"users\".\"id\""
+        );
+    }
+
+    #[test]
+    fn catalog_text_passes_short_values_through_unchanged() {
+        assert_eq!(catalog_text(None), None);
+        let short = Some("primary key".to_string());
+        assert_eq!(catalog_text(short.clone()), short);
+    }
+
+    #[test]
+    fn catalog_text_cuts_oversized_comments_and_defaults_on_a_char_boundary() {
+        // A planted 1 MiB `COMMENT ON COLUMN` / `DEFAULT` literal.
+        let planted = Some("x".repeat(1024 * 1024));
+        let kept = catalog_text(planted).expect("a value stays a value");
+        assert!(kept.len() <= MAX_CATALOG_TEXT_BYTES, "{}", kept.len());
+        assert_eq!(kept, format!("{}…", "x".repeat(MAX_CATALOG_TEXT_BYTES - 3)));
+
+        // A multi-byte character straddling the limit is never split.
+        let multibyte = catalog_text(Some("é".repeat(3_000))).expect("a value stays a value");
+        assert!(multibyte.len() <= MAX_CATALOG_TEXT_BYTES);
+        assert!(multibyte.ends_with('…'));
+
+        // Exactly at the limit: nothing is cut.
+        let exact = Some("y".repeat(MAX_CATALOG_TEXT_BYTES));
+        assert_eq!(catalog_text(exact.clone()), exact);
+    }
 }

@@ -1,9 +1,8 @@
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use futures::TryStreamExt;
-use mongodb::Client;
 use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
+use mongodb::{Client, Cursor};
 use qdx_core::{
     BrowseRequest, DataValue, DocumentResult, ExecutionPolicy, ExplainNode, ExplainPlan,
     MongoCommand, MutationResult, QdxError, QueryResult, QueryResultKind, Result, StagedEdit,
@@ -12,10 +11,147 @@ use qdx_core::{
 };
 use serde_json::Value;
 
-use crate::schema::{bson_doc_to_json, bson_to_json, infer_columns_from_docs};
+use crate::client::bounded;
+use crate::schema::{
+    bson_doc_to_json, bson_doc_to_json_budgeted, bson_to_json, cap_json_strings,
+    infer_columns_from_docs, json_value_bytes,
+};
+
+/// Total decoded bytes one request may keep before the rest of its documents are dropped.
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Longest string field kept inside a document; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: usize = 1024 * 1024;
+/// Largest wire document that is decoded at all. A bigger one is skipped before it becomes
+/// a `Document` and a JSON tree, which cost several times its BSON size on the heap.
+pub const MAX_DOCUMENT_BYTES: usize = MAX_CELL_BYTES * 4;
 
 fn scrub(err: impl ToString, secret: &str) -> QdxError {
     QdxError::Query(redact_secrets(&err.to_string(), &[secret]))
+}
+
+/// Client-side deadline of one policy-bound operation.
+fn policy_timeout(policy: &ExecutionPolicy) -> Duration {
+    Duration::from_millis(policy.timeout_ms)
+}
+
+/// Documents drained from a cursor, already capped and measured against the byte budget.
+#[derive(Debug)]
+pub struct DrainedDocs {
+    pub docs: Vec<Value>,
+    remaining_bytes: usize,
+    /// The budget ran out before the cursor did; the documents left behind were dropped.
+    pub byte_truncated: bool,
+    /// Documents dropped because their raw BSON was longer than [`MAX_DOCUMENT_BYTES`].
+    pub oversized_docs: usize,
+    /// String fields cut down to [`MAX_CELL_BYTES`].
+    pub capped_cells: usize,
+}
+
+impl DrainedDocs {
+    fn with_budget(limit: usize) -> Self {
+        Self {
+            docs: Vec::new(),
+            remaining_bytes: limit,
+            byte_truncated: false,
+            oversized_docs: 0,
+            capped_cells: 0,
+        }
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        self.remaining_bytes
+    }
+
+    /// Decides on the wire size of a document before it is materialised: one longer than
+    /// [`MAX_DOCUMENT_BYTES`], or than the budget that is left, is dropped without ever
+    /// becoming a `Document`. Returns `false` when the drain must stop.
+    pub fn admit_raw_len(&mut self, raw_len: usize) -> bool {
+        if raw_len > MAX_DOCUMENT_BYTES {
+            self.oversized_docs += 1;
+            return false;
+        }
+        if raw_len > self.remaining_bytes {
+            self.byte_truncated = true;
+            return false;
+        }
+        true
+    }
+
+    /// [`Self::admit`] for a document still in BSON: the conversion to JSON gives up as
+    /// soon as the tree would outgrow the budget that is left, so a document of millions of
+    /// tiny fields is never built in full only to be dropped. Returns `false` when the
+    /// drain must stop.
+    pub fn admit_bson(&mut self, doc: &Document) -> bool {
+        let mut remaining = self.remaining_bytes;
+        match bson_doc_to_json_budgeted(doc, &mut remaining) {
+            Some(json) => self.admit(json),
+            None => {
+                self.byte_truncated = true;
+                false
+            }
+        }
+    }
+
+    /// Keeps `doc` after capping its oversized strings, unless it would push the request
+    /// past the byte budget. Returns `false` when the budget is exhausted, which is the
+    /// signal for the caller to stop draining.
+    pub fn admit(&mut self, mut doc: Value) -> bool {
+        cap_json_strings(&mut doc, MAX_CELL_BYTES, &mut self.capped_cells);
+        match self.remaining_bytes.checked_sub(json_value_bytes(&doc)) {
+            Some(left) => {
+                self.remaining_bytes = left;
+                self.docs.push(doc);
+                true
+            }
+            None => {
+                self.byte_truncated = true;
+                false
+            }
+        }
+    }
+}
+
+/// Drains `cursor` into JSON documents under a client-side deadline and the byte budget.
+///
+/// Every document is sized on the wire first: one that cannot be kept is skipped before it
+/// is materialised, and the JSON conversion of the rest stops as soon as it would outgrow
+/// the budget. The cursor is moved in, so an expired deadline drops it — with the pooled
+/// connection it holds — instead of leaving a tailable stream open; the same goes for the
+/// documents past [`MAX_RESULT_BYTES`] once the budget stops the drain.
+pub async fn drain_cursor(
+    cursor: Cursor<Document>,
+    timeout: Duration,
+    timeout_ms: u64,
+    secret_to_redact: &str,
+) -> Result<DrainedDocs> {
+    bounded(timeout, timeout_ms, async move {
+        let mut cursor = cursor;
+        let mut drained = DrainedDocs::with_budget(MAX_RESULT_BYTES);
+        while cursor
+            .advance()
+            .await
+            .map_err(|err| scrub(err, secret_to_redact))?
+        {
+            let raw_len = cursor.current().as_bytes().len();
+            if !drained.admit_raw_len(raw_len) {
+                tracing::warn!(
+                    raw_len = raw_len,
+                    document_limit = MAX_DOCUMENT_BYTES,
+                    remaining = drained.remaining_bytes(),
+                    "document too large to decode; stopping the cursor drain"
+                );
+                break;
+            }
+            let doc: Document = cursor
+                .deserialize_current()
+                .map_err(|err| scrub(err, secret_to_redact))?;
+            if !drained.admit_bson(&doc) {
+                break;
+            }
+        }
+        Ok(drained)
+    })
+    .await
 }
 
 pub fn json_map_to_bson_doc(map: &serde_json::Map<String, Value>) -> Result<Document> {
@@ -38,7 +174,10 @@ pub async fn execute_query(
 ) -> Result<Vec<QueryResult>> {
     let cmd = parse_and_validate_mongo_command(query, policy)?;
     let db = client.database(default_db);
-    let max_time = Duration::from_millis(policy.timeout_ms);
+    // One deadline for the whole operation: it bounds the server-side command (`maxTimeMS`)
+    // and, through `bounded`, the client-side wait for that command's reply as well as every
+    // cursor `getMore`.
+    let max_time = policy_timeout(policy);
     let start = Instant::now();
 
     let result = match cmd {
@@ -69,16 +208,15 @@ pub async fn execute_query(
                 find = find.skip(sk);
             }
 
-            let mut cursor = find.await.map_err(|err| scrub(err, secret_to_redact))?;
-            let mut docs = Vec::new();
-            while let Some(doc) = cursor
-                .try_next()
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?
-            {
-                docs.push(bson_doc_to_json(&doc));
-            }
-            build_doc_query_result(docs, effective_limit, start.elapsed())
+            // The first round trip is bounded client-side too: `maxTimeMS` alone would let a
+            // stalled reply hold the handler and its pooled connection indefinitely.
+            let cursor = bounded(max_time, policy.timeout_ms, async {
+                find.await.map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
+            let drained =
+                drain_cursor(cursor, max_time, policy.timeout_ms, secret_to_redact).await?;
+            build_doc_query_result(drained, effective_limit, start.elapsed())
         }
         MongoCommand::Aggregate {
             collection,
@@ -93,31 +231,33 @@ pub async fn execute_query(
             let fetch_limit = i64::try_from(policy.max_rows.saturating_add(1)).unwrap_or(1001);
             bson_pipeline.push(doc! { "$limit": fetch_limit });
 
-            let mut cursor = coll
-                .aggregate(bson_pipeline)
-                .max_time(max_time)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
-            let mut docs = Vec::new();
-            while let Some(doc) = cursor
-                .try_next()
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?
-            {
-                docs.push(bson_doc_to_json(&doc));
-            }
-            build_doc_query_result(docs, policy.max_rows, start.elapsed())
+            let cursor = bounded(max_time, policy.timeout_ms, async {
+                coll.aggregate(bson_pipeline)
+                    .max_time(max_time)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
+            // The drain is bounded client-side too: a tailable cursor (for example a
+            // change stream) would otherwise issue `getMore` forever, since `maxTimeMS`
+            // only covers the `aggregate` command itself.
+            let drained =
+                drain_cursor(cursor, max_time, policy.timeout_ms, secret_to_redact).await?;
+            build_doc_query_result(drained, policy.max_rows, start.elapsed())
         }
         MongoCommand::Count { collection, filter } => {
             let coll = db.collection::<Document>(&collection);
             let filter_doc = json_map_to_bson_doc(&filter)?;
-            let count = coll
-                .count_documents(filter_doc)
-                .max_time(max_time)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
-            let docs = vec![serde_json::json!({ "count": count })];
-            build_doc_query_result(docs, policy.max_rows, start.elapsed())
+            let count = bounded(max_time, policy.timeout_ms, async {
+                coll.count_documents(filter_doc)
+                    .max_time(max_time)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
+            let mut drained = DrainedDocs::with_budget(MAX_RESULT_BYTES);
+            drained.admit(serde_json::json!({ "count": count }));
+            build_doc_query_result(drained, policy.max_rows, start.elapsed())
         }
         MongoCommand::Distinct {
             collection,
@@ -126,17 +266,20 @@ pub async fn execute_query(
         } => {
             let coll = db.collection::<Document>(&collection);
             let filter_doc = json_map_to_bson_doc(&filter)?;
-            let values = coll
-                .distinct(&field, filter_doc)
-                .max_time(max_time)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
-            let docs: Vec<Value> = values
-                .into_iter()
-                .take(policy.max_rows)
-                .map(|v| serde_json::json!({ field.clone(): bson_to_json(&v) }))
-                .collect();
-            build_doc_query_result(docs, policy.max_rows, start.elapsed())
+            let values = bounded(max_time, policy.timeout_ms, async {
+                coll.distinct(&field, filter_doc)
+                    .max_time(max_time)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
+            let mut drained = DrainedDocs::with_budget(MAX_RESULT_BYTES);
+            for value in values {
+                if !drained.admit(serde_json::json!({ field.clone(): bson_to_json(&value) })) {
+                    break;
+                }
+            }
+            build_doc_query_result(drained, policy.max_rows, start.elapsed())
         }
         MongoCommand::InsertOne {
             collection,
@@ -144,9 +287,12 @@ pub async fn execute_query(
         } => {
             let coll = db.collection::<Document>(&collection);
             let doc_to_insert = json_map_to_bson_doc(&document)?;
-            coll.insert_one(doc_to_insert)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
+            bounded(max_time, policy.timeout_ms, async {
+                coll.insert_one(doc_to_insert)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
             QueryResult {
                 statement_index: 0,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -163,13 +309,15 @@ pub async fn execute_query(
             update,
         } => {
             let coll = db.collection::<Document>(&collection);
-            let res = coll
-                .update_one(
+            let res = bounded(max_time, policy.timeout_ms, async {
+                coll.update_one(
                     json_map_to_bson_doc(&filter)?,
                     json_map_to_bson_doc(&update)?,
                 )
                 .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
+                .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
             QueryResult {
                 statement_index: 0,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -189,13 +337,15 @@ pub async fn execute_query(
             update,
         } => {
             let coll = db.collection::<Document>(&collection);
-            let res = coll
-                .update_many(
+            let res = bounded(max_time, policy.timeout_ms, async {
+                coll.update_many(
                     json_map_to_bson_doc(&filter)?,
                     json_map_to_bson_doc(&update)?,
                 )
                 .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
+                .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
             QueryResult {
                 statement_index: 0,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -211,10 +361,12 @@ pub async fn execute_query(
         }
         MongoCommand::DeleteOne { collection, filter } => {
             let coll = db.collection::<Document>(&collection);
-            let res = coll
-                .delete_one(json_map_to_bson_doc(&filter)?)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
+            let res = bounded(max_time, policy.timeout_ms, async {
+                coll.delete_one(json_map_to_bson_doc(&filter)?)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
             QueryResult {
                 statement_index: 0,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -230,10 +382,12 @@ pub async fn execute_query(
         }
         MongoCommand::DeleteMany { collection, filter } => {
             let coll = db.collection::<Document>(&collection);
-            let res = coll
-                .delete_many(json_map_to_bson_doc(&filter)?)
-                .await
-                .map_err(|err| scrub(err, secret_to_redact))?;
+            let res = bounded(max_time, policy.timeout_ms, async {
+                coll.delete_many(json_map_to_bson_doc(&filter)?)
+                    .await
+                    .map_err(|err| scrub(err, secret_to_redact))
+            })
+            .await?;
             QueryResult {
                 statement_index: 0,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -252,16 +406,45 @@ pub async fn execute_query(
     Ok(vec![result])
 }
 
-fn build_doc_query_result(mut docs: Vec<Value>, limit: usize, elapsed: Duration) -> QueryResult {
-    let truncated = docs.len() > limit;
-    if truncated {
-        docs.truncate(limit);
-    }
-    let inferred_columns = infer_columns_from_docs(&docs);
+/// Turns drained documents into the result, reporting every reason it is incomplete: the
+/// document cap, the byte budget, a document too large to decode, and any field that had to
+/// be cut.
+fn build_doc_query_result(drained: DrainedDocs, limit: usize, elapsed: Duration) -> QueryResult {
+    let DrainedDocs {
+        mut docs,
+        byte_truncated,
+        oversized_docs,
+        capped_cells,
+        ..
+    } = drained;
+    let doc_truncated = docs.len() > limit;
+    let truncated = byte_truncated || oversized_docs > 0 || doc_truncated;
+
     let mut warnings = Vec::new();
-    if truncated {
+    if doc_truncated {
         warnings.push(format!("Result truncated at {limit} document limit"));
     }
+    if oversized_docs > 0 {
+        warnings.push(format!(
+            "{oversized_docs} document(s) exceeded the {} MiB per-document limit and were dropped; project fewer or smaller fields",
+            MAX_DOCUMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    if byte_truncated {
+        warnings.push(format!(
+            "Result truncated at the {} MiB result-size limit; narrow the query",
+            MAX_RESULT_BYTES / (1024 * 1024)
+        ));
+    }
+    if capped_cells > 0 {
+        warnings.push(format!(
+            "{capped_cells} oversized field(s) were cut to the {} MiB per-field limit",
+            MAX_CELL_BYTES / (1024 * 1024)
+        ));
+    }
+
+    docs.truncate(limit);
+    let inferred_columns = infer_columns_from_docs(&docs);
 
     QueryResult {
         statement_index: 0,
@@ -300,7 +483,7 @@ pub async fn browse_object(
 
     let effective_limit = req.limit.min(policy.max_rows);
     let fetch_limit = i64::try_from(effective_limit.saturating_add(1)).unwrap_or(1001);
-    let max_time = Duration::from_millis(policy.timeout_ms);
+    let max_time = policy_timeout(policy);
 
     let mut find = coll
         .find(filter_doc)
@@ -319,18 +502,15 @@ pub async fn browse_object(
     }
 
     let start = Instant::now();
-    let mut cursor = find.await.map_err(|err| scrub(err, secret_to_redact))?;
-    let mut docs = Vec::new();
-    while let Some(doc) = cursor
-        .try_next()
-        .await
-        .map_err(|err| scrub(err, secret_to_redact))?
-    {
-        docs.push(bson_doc_to_json(&doc));
-    }
-
+    // Bounded client-side like the query paths: a stalled reply to the first `find` must
+    // not hold the handler and its pooled connection indefinitely.
+    let cursor = bounded(max_time, policy.timeout_ms, async {
+        find.await.map_err(|err| scrub(err, secret_to_redact))
+    })
+    .await?;
+    let drained = drain_cursor(cursor, max_time, policy.timeout_ms, secret_to_redact).await?;
     Ok(build_doc_query_result(
-        docs,
+        drained,
         effective_limit,
         start.elapsed(),
     ))
@@ -411,18 +591,27 @@ pub async fn explain_query(
         "queryPlanner"
     };
 
-    let explain_doc = doc! {
-        "explain": explain_target,
-        "verbosity": verbosity,
-    };
+    let explain_doc = explain_command(explain_target, verbosity, policy.timeout_ms);
 
-    let raw_doc = db
-        .run_command(explain_doc)
-        .await
-        .map_err(|err| scrub(err, secret_to_redact))?;
+    let raw_doc = bounded(policy_timeout(policy), policy.timeout_ms, async {
+        db.run_command(explain_doc)
+            .await
+            .map_err(|err| scrub(err, secret_to_redact))
+    })
+    .await?;
     let raw_json = bson_doc_to_json(&raw_doc);
 
     Ok(parse_mongo_explain(&raw_json))
+}
+
+/// Wraps `explain_target` in an `explain` command bounded by `maxTimeMS`, so the server
+/// enforces the policy timeout even when `executionStats` runs the query for real.
+fn explain_command(explain_target: Document, verbosity: &str, timeout_ms: u64) -> Document {
+    doc! {
+        "explain": explain_target,
+        "verbosity": verbosity,
+        "maxTimeMS": i64::try_from(timeout_ms).unwrap_or(i64::MAX),
+    }
 }
 
 #[must_use]
@@ -554,10 +743,15 @@ pub async fn apply_staged_edits(
             }
         };
 
-        let res = coll
-            .update_one(filter, update)
-            .await
-            .map_err(|err| scrub(err, secret_to_redact))?;
+        // The `Update` action has no server-side `maxTimeMS` option, so the policy timeout is
+        // enforced client-side: a write that has not answered within it fails as a timeout
+        // instead of holding the connection (and the UI) indefinitely.
+        let res = bounded(policy_timeout(policy), policy.timeout_ms, async {
+            coll.update_one(filter, update)
+                .await
+                .map_err(|err| scrub(err, secret_to_redact))
+        })
+        .await?;
         total_modified = total_modified.saturating_add(res.modified_count);
     }
 
@@ -593,10 +787,13 @@ pub async fn count_rows(
     };
     let db = client.database(namespace);
     let coll = db.collection::<Document>(collection);
-    coll.count_documents(filter_doc)
-        .max_time(Duration::from_millis(policy.timeout_ms))
-        .await
-        .map_err(|err| scrub(err, secret_to_redact))
+    bounded(policy_timeout(policy), policy.timeout_ms, async {
+        coll.count_documents(filter_doc)
+            .max_time(policy_timeout(policy))
+            .await
+            .map_err(|err| scrub(err, secret_to_redact))
+    })
+    .await
 }
 
 fn data_value_to_bson(val: &DataValue) -> Bson {
@@ -624,6 +821,12 @@ fn data_value_to_bson(val: &DataValue) -> Bson {
 mod tests {
     use super::*;
 
+    /// Wire length of `doc`: what `drain_cursor` measures from the cursor before deciding to
+    /// decode a document.
+    fn wire_len(doc: &Document) -> usize {
+        mongodb::bson::to_vec(doc).unwrap().len()
+    }
+
     #[test]
     fn parses_mongo_explain_winning_plan() {
         let raw = serde_json::json!({
@@ -647,5 +850,220 @@ mod tests {
         assert_eq!(plan.root.children[0].operation, "IXSCAN");
         assert_eq!(plan.execution_time_ms, Some(2.0));
         assert_eq!(plan.root.actual_rows, Some(15));
+    }
+
+    #[test]
+    fn explain_command_is_bounded_by_the_policy_timeout() {
+        for verbosity in ["queryPlanner", "executionStats"] {
+            let cmd = explain_command(doc! { "find": "users" }, verbosity, 2_500);
+            assert_eq!(cmd.get_str("verbosity"), Ok(verbosity));
+            assert_eq!(cmd.get_i64("maxTimeMS"), Ok(2_500));
+            let target = cmd.get_document("explain").expect("explain target");
+            assert_eq!(target.get_str("find"), Ok("users"));
+        }
+    }
+
+    #[test]
+    fn explain_command_saturates_instead_of_overflowing() {
+        let cmd = explain_command(doc! {}, "queryPlanner", u64::MAX);
+        assert_eq!(cmd.get_i64("maxTimeMS"), Ok(i64::MAX));
+    }
+
+    fn doc_of(bytes: usize) -> Value {
+        serde_json::json!({ "_id": 1, "blob": "x".repeat(bytes) })
+    }
+
+    fn drained_all(docs: Vec<Value>) -> DrainedDocs {
+        let mut drained = DrainedDocs::with_budget(usize::MAX);
+        for doc in docs {
+            assert!(drained.admit(doc));
+        }
+        drained
+    }
+
+    fn documents_of(result: &QueryResult) -> &DocumentResult {
+        match &result.result {
+            QueryResultKind::Documents(documents) => documents,
+            _ => panic!("expected a document result"),
+        }
+    }
+
+    #[test]
+    fn drained_docs_keep_documents_until_the_byte_budget_runs_out() {
+        let mut drained = DrainedDocs::with_budget(1_000);
+        assert!(drained.admit(doc_of(100)));
+        assert!(drained.admit(doc_of(100)));
+        assert_eq!(drained.docs.len(), 2);
+        assert!(!drained.byte_truncated);
+
+        // The document that would cross the budget is dropped rather than kept, and the
+        // `false` tells the drain to stop fetching.
+        assert!(!drained.admit(doc_of(5_000)));
+        assert!(drained.byte_truncated);
+        assert_eq!(drained.docs.len(), 2);
+    }
+
+    #[test]
+    fn drained_docs_cut_oversized_strings_before_charging_the_budget() {
+        let mut drained = DrainedDocs::with_budget(2 * MAX_CELL_BYTES);
+        assert!(drained.admit(doc_of(8 * MAX_CELL_BYTES)));
+        assert_eq!(drained.capped_cells, 1);
+        assert!(!drained.byte_truncated, "a cut cell is charged at its cut size");
+        assert!(drained.docs[0]["blob"].as_str().unwrap().len() <= MAX_CELL_BYTES);
+    }
+
+    #[test]
+    fn bson_documents_are_converted_under_the_budget_that_is_left() {
+        let doc = json_to_bson_doc(&doc_of(2 * MAX_CELL_BYTES)).unwrap();
+
+        // Plenty of budget: the document is kept, its oversized string cut as before.
+        let mut drained = DrainedDocs::with_budget(usize::MAX);
+        assert!(drained.admit_bson(&doc));
+        assert_eq!(drained.docs.len(), 1);
+        assert_eq!(drained.docs[0]["_id"], 1);
+        assert!(drained.docs[0]["blob"].as_str().unwrap().len() <= MAX_CELL_BYTES);
+        assert_eq!(drained.capped_cells, 1);
+
+        // A JSON tree that cannot fit what is left is never built in full: the document is
+        // reported as over budget and the drain stops.
+        let mut drained = DrainedDocs::with_budget(json_value_bytes(&doc_of(0)) + 512);
+        assert!(!drained.admit_bson(&doc));
+        assert!(drained.byte_truncated);
+        assert!(drained.docs.is_empty());
+
+        // 100k tiny fields: little BSON, far more JSON than a tight budget holds.
+        let wide = json_to_bson_doc(&serde_json::json!({
+            "_id": 1,
+            "items": (0..100_000).collect::<Vec<i64>>(),
+        }))
+        .unwrap();
+        let mut drained = DrainedDocs::with_budget(1024 * 1024);
+        assert!(!drained.admit_bson(&wide));
+        assert!(drained.byte_truncated);
+        assert!(drained.docs.is_empty());
+    }
+
+    #[test]
+    fn oversized_documents_are_dropped_on_their_wire_length_before_decoding() {
+        let mut drained = DrainedDocs::with_budget(MAX_RESULT_BYTES);
+        assert!(
+            drained.admit_raw_len(MAX_DOCUMENT_BYTES),
+            "the limit itself is still decoded"
+        );
+        assert!(!drained.admit_raw_len(MAX_DOCUMENT_BYTES + 1));
+        assert_eq!(drained.oversized_docs, 1);
+        assert!(
+            !drained.byte_truncated,
+            "the per-document limit, not the budget, rejected it"
+        );
+
+        // A document that cannot fit what is left of the budget is skipped for that reason:
+        // under the per-document limit, only the budget refuses it.
+        let budget = MAX_DOCUMENT_BYTES / 2;
+        let mut drained = DrainedDocs::with_budget(budget);
+        assert!(drained.admit_raw_len(budget));
+        assert!(!drained.admit_raw_len(budget + 1));
+        assert!(drained.byte_truncated);
+        assert_eq!(drained.oversized_docs, 0);
+    }
+
+    #[test]
+    fn a_kept_document_is_charged_to_the_budget_exactly_once() {
+        // The steps `drain_cursor` takes for one document: the wire length only decides
+        // whether it is decoded, the budgeted conversion builds it against a copy of what
+        // is left, and keeping it is the one step that charges the budget.
+        let doc = json_to_bson_doc(&doc_of(1_000)).unwrap();
+        let mut drained = DrainedDocs::with_budget(MAX_RESULT_BYTES);
+        let before = drained.remaining_bytes();
+
+        assert!(drained.admit_raw_len(wire_len(&doc)));
+        assert!(drained.admit_bson(&doc));
+        assert_eq!(drained.docs.len(), 1);
+        assert_eq!(drained.remaining_bytes(), before - json_value_bytes(&drained.docs[0]));
+    }
+
+    #[test]
+    fn a_rejected_document_leaves_the_budget_and_the_kept_documents_untouched() {
+        // Short on the wire, so it is decoded; far too large as a JSON tree for what is
+        // left, so the conversion gives up on it instead of building it in full.
+        let wide = json_to_bson_doc(&serde_json::json!({
+            "_id": 2,
+            "items": (0..100_000_i32).collect::<Vec<i32>>(),
+        }))
+        .unwrap();
+        let mut drained = DrainedDocs::with_budget(2 * 1024 * 1024);
+        assert!(drained.admit(doc_of(1)));
+        let before = drained.remaining_bytes();
+
+        assert!(drained.admit_raw_len(wire_len(&wide)));
+        assert!(!drained.admit_bson(&wide));
+        assert!(drained.byte_truncated, "the budget, not the document limit, stopped it");
+        assert_eq!(drained.oversized_docs, 0);
+        assert_eq!(drained.remaining_bytes(), before);
+        assert_eq!(drained.docs.len(), 1, "documents kept before it survive");
+    }
+
+    #[test]
+    fn doc_results_report_a_document_too_large_to_decode() {
+        let mut docs = drained_all(vec![doc_of(1)]);
+        assert!(!docs.admit_raw_len(MAX_DOCUMENT_BYTES + 1));
+        let result = build_doc_query_result(docs, 100, Duration::ZERO);
+        let documents = documents_of(&result);
+
+        assert!(documents.truncated);
+        assert_eq!(documents.total_docs, None);
+        assert_eq!(
+            documents.documents.len(),
+            1,
+            "documents drained before it survive"
+        );
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(
+            result.warnings[0].contains("1 document(s) exceeded the 4 MiB per-document limit"),
+            "{}",
+            result.warnings[0]
+        );
+    }
+
+    #[test]
+    fn doc_results_report_the_document_cap_and_nothing_else() {
+        let two = || drained_all(vec![doc_of(1), doc_of(1)]);
+        let result = build_doc_query_result(two(), 10, Duration::from_millis(5));
+        let documents = documents_of(&result);
+        assert!(!documents.truncated);
+        assert_eq!(documents.total_docs, Some(2));
+        assert!(result.warnings.is_empty());
+        assert_eq!(result.elapsed_ms, 5);
+
+        // The extra document that proves the cap was hit is dropped and reported.
+        let result = build_doc_query_result(two(), 1, Duration::ZERO);
+        let documents = documents_of(&result);
+        assert!(documents.truncated);
+        assert_eq!(documents.total_docs, None);
+        assert_eq!(documents.documents.len(), 1);
+        assert_eq!(result.warnings, ["Result truncated at 1 document limit"]);
+    }
+
+    #[test]
+    fn doc_results_report_the_byte_budget_even_below_the_document_cap() {
+        let mut docs = drained_all(vec![doc_of(1)]);
+        docs.byte_truncated = true;
+        docs.capped_cells = 2;
+        let result = build_doc_query_result(docs, 100, Duration::ZERO);
+        let documents = documents_of(&result);
+
+        assert!(documents.truncated);
+        assert_eq!(documents.total_docs, None);
+        assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+        assert!(result.warnings[0].contains("16 MiB result-size limit"));
+        assert!(result.warnings[1].contains("2 oversized field(s)"));
+        assert!(result.warnings[1].contains("1 MiB per-field limit"));
+    }
+
+    #[test]
+    fn byte_limits_are_the_documented_sizes() {
+        assert_eq!(MAX_RESULT_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_CELL_BYTES, 1024 * 1024);
+        assert_eq!(MAX_DOCUMENT_BYTES, 4 * 1024 * 1024);
     }
 }

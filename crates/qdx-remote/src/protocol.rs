@@ -159,6 +159,10 @@ impl ApiErrorResponse {
     pub fn into_qdx_error(self, status: StatusCode) -> QdxError {
         match self.code.as_str() {
             "unauthorized" => QdxError::Unauthorized(self.message),
+            // Throttled after repeated failed authentications: the server refused the
+            // credentials of this address for now, which is an auth problem rather than a
+            // transport failure.
+            "rate_limited" => QdxError::Unauthorized(self.message),
             "forbidden" => QdxError::Forbidden(self.message),
             "readonly_violation" => QdxError::ReadOnlyViolation(self.message),
             "profile_not_found" => QdxError::ProfileNotFound(self.message),

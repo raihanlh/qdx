@@ -330,9 +330,16 @@ impl SecretStore for VaultSecretStore {
             .lock()
             .map_err(|_| QdxError::Keychain("vault I/O lock poisoned".into()))?;
 
-        if self.vault_path.exists()
-            && let Some(master) = self.get_or_init_master_key(false)?
-        {
+        // An existing vault can only be rewritten with its master key: without it the entry
+        // cannot be removed, so fail loudly instead of reporting a deletion that never happened.
+        if self.vault_path.exists() {
+            let master = self.get_or_init_master_key(false)?.ok_or_else(|| {
+                QdxError::Keychain(format!(
+                    "encrypted vault '{}' exists, but master key '{}' was not found in OS keychain",
+                    self.vault_path.display(),
+                    VAULT_MASTER_KEY_ACCOUNT
+                ))
+            })?;
             let mut entries = self.load_entries(&master)?;
             if entries.remove(key).is_some() {
                 self.save_entries(&master, &entries)?;
@@ -499,19 +506,91 @@ pub fn sanitize_uri(raw: &str) -> String {
 }
 
 /// Replaces any known secret substrings inside driver error messages with `[REDACTED]`.
+///
+/// A secret that is a connection URI is additionally broken down: drivers quote the password on
+/// its own (percent-encoded as stored, decoded, or inside a `user:password@` block) without the
+/// full URI, so each of those forms is removed as well.
 #[must_use]
 pub fn redact_secrets(message: &str, secrets: &[&str]) -> String {
     let mut out = message.to_string();
     for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret, "[REDACTED]");
-            let sanitized = sanitize_uri(secret);
-            if sanitized != "[INVALID_OR_REDACTED_URI]" && sanitized != *secret {
-                out = out.replace(&sanitized, "[REDACTED_URI]");
+        if secret.is_empty() {
+            continue;
+        }
+        out = out.replace(secret, "[REDACTED]");
+        let sanitized = sanitize_uri(secret);
+        if sanitized != "[INVALID_OR_REDACTED_URI]" && sanitized != *secret {
+            out = out.replace(&sanitized, "[REDACTED_URI]");
+        }
+        out = redact_uri_password(&out, secret);
+    }
+    out
+}
+
+/// Shortest decoded password that is replaced on its own. A shorter value would match unrelated
+/// words of an error message, so it is only removed inside the `user:password@` block and in its
+/// stored (percent-encoded) form.
+const MIN_DECODED_PASSWORD_LEN: usize = 4;
+
+/// Removes the password of the connection `uri` from `message` wherever a driver quoted it
+/// without the full URI: as the `user:password@` block, as the percent-encoded value stored in
+/// the URI and, when long enough to be unambiguous, as its decoded form.
+fn redact_uri_password(message: &str, uri: &str) -> String {
+    let Ok(parsed) = Url::parse(uri.trim()) else {
+        return message.to_string();
+    };
+    let Some(encoded) = parsed.password().filter(|pw| !pw.is_empty()) else {
+        return message.to_string();
+    };
+
+    let mut out = message.replace(
+        &format!("{}:{}@", parsed.username(), encoded),
+        &format!("{}:[REDACTED]@", parsed.username()),
+    );
+    if let Some(decoded) = percent_decode(encoded)
+        && decoded.chars().count() >= MIN_DECODED_PASSWORD_LEN
+    {
+        out = out.replace(&decoded, "[REDACTED]");
+    }
+    out.replace(encoded, "[REDACTED]")
+}
+
+/// Percent-decodes the `%XX` byte escapes of `value`. Returns `None` when `value` carries no
+/// escape (the decoded form equals the input) or does not decode to valid UTF-8, i.e. whenever
+/// there is no distinct decoded form to look for. A malformed escape is kept verbatim.
+fn percent_decode(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = bytes.get(i..i + 3).and_then(|seq| match seq {
+            [b'%', hi, lo] => Some((hex_digit(*hi)?, hex_digit(*lo)?)),
+            _ => None,
+        });
+        match escaped {
+            Some((hi, lo)) => {
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
             }
         }
     }
-    out
+    String::from_utf8(out).ok()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -636,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn vault_delete_secret_fails_when_master_key_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let vault_path = dir.path().join("vault.enc");
+        let keychain = Arc::new(MemorySecretStore::new());
+        let vault = VaultSecretStore::new(vault_path.clone(), keychain.clone());
+        vault
+            .set_secret("prof-a", &SecretString::new("secret-val"))
+            .unwrap();
+        let before = fs::read(&vault_path).unwrap();
+
+        // A keychain without the master key must not silently report a successful deletion.
+        let orphaned =
+            VaultSecretStore::new(vault_path.clone(), Arc::new(MemorySecretStore::new()));
+        let err = orphaned.delete_secret("prof-a").unwrap_err();
+        assert!(
+            err.to_string().contains("master key"),
+            "unexpected error: {err}"
+        );
+
+        // The vault is left untouched, so the secret is still recoverable with the real key.
+        assert_eq!(fs::read(&vault_path).unwrap(), before);
+        assert_eq!(
+            vault.get_secret("prof-a").unwrap().unwrap().expose(),
+            "secret-val"
+        );
+
+        // Without a vault file there is nothing to decrypt, so deletion still succeeds.
+        let empty = VaultSecretStore::new(
+            dir.path().join("missing.enc"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        empty.delete_secret("prof-a").unwrap();
+    }
+
+    #[test]
     fn vault_migrates_legacy_keychain_entry_automatically() {
         let dir = TempDir::new().unwrap();
         let vault_path = dir.path().join("vault.enc");
@@ -686,5 +800,64 @@ mod tests {
         let redacted = redact_secrets(msg, &["topsecret"]);
         assert!(!redacted.contains("topsecret"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_secrets_removes_password_quoted_alone_from_uri_secret() {
+        let uri = "postgres://alice:p%40ssw0rd@db.internal:5432/app?sslmode=require";
+
+        // The password alone, in both encodings and inside a `user:password@` block, without
+        // the full URI (e.g. a driver naming a different host or port).
+        let msg = "auth failed for alice:p%40ssw0rd@replica.internal:5432: password 'p@ssw0rd' rejected for p%40ssw0rd";
+        let redacted = redact_secrets(msg, &[uri]);
+        assert!(!redacted.contains("p%40ssw0rd"), "{redacted}");
+        assert!(!redacted.contains("p@ssw0rd"), "{redacted}");
+        assert!(
+            redacted.contains("alice:[REDACTED]@replica.internal:5432"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("auth failed for"), "{redacted}");
+
+        // The full URI and its password-masked form are still replaced as a whole.
+        let masked = redact_secrets(
+            "at postgres://alice:***@db.internal:5432/app?sslmode=require",
+            &[uri],
+        );
+        assert!(masked.contains("[REDACTED_URI]"), "{masked}");
+        assert!(!masked.contains("alice"), "{masked}");
+        assert_eq!(redact_secrets(&format!("at {uri}"), &[uri]), "at [REDACTED]");
+
+        // A short decoded password is removed only in its stored form and inside the block, never
+        // as a bare three-character word.
+        let short = redact_secrets(
+            "alice:p%40w@h and p@w alone",
+            &["postgres://alice:p%40w@h/db"],
+        );
+        assert!(!short.contains("p%40w"), "{short}");
+        assert!(
+            short.contains("alice:[REDACTED]@h and p@w alone"),
+            "{short}"
+        );
+
+        // A URI without a password and a non-URI secret keep the whole-value behaviour.
+        assert_eq!(
+            redact_secrets("connect postgres://u@h/db", &["postgres://u@h/db"]),
+            "connect [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("token abc123", &["abc123"]),
+            "token [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn percent_decode_handles_escapes_and_malformed_input() {
+        assert_eq!(percent_decode("p%40ss%3Aw").as_deref(), Some("p@ss:w"));
+        assert_eq!(percent_decode("caf%C3%A9").as_deref(), Some("café"));
+        // No escape: the decoded form equals the input and must not be reported.
+        assert_eq!(percent_decode("plain"), None);
+        // A malformed escape is kept verbatim; undecodable bytes yield no distinct form.
+        assert_eq!(percent_decode("bad%zz").as_deref(), Some("bad%zz"));
+        assert_eq!(percent_decode("%ff"), None);
     }
 }

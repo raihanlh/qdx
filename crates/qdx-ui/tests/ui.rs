@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size,
+};
 use qdx_core::{
     AddProfileRequest, BrowseRequest, ColumnMeta, ConnectionHealth, ConnectionManager,
     ConnectionProfile, ContainerKind, ContainerNode, CreateDraftRequest, DataValue, DatabaseDriver,
@@ -2050,10 +2052,20 @@ async fn remote_access_settings_page_renders_and_creates_scoped_api_key(cx: &mut
         window.render_frame(cx);
         assert!(window.try_find("remote-api-export-yaml").is_some());
         assert!(window.try_find("remote-api-key-create").is_some());
-        assert!(window.try_find("remote-host-add-btn").is_some());
         window.click("remote-api-key-create", cx);
         window.render_frame(cx);
         assert!(window.try_find("copy-new-api-key-btn").is_some());
+
+        // A settings page is a virtualized list: the last group ("Remote qdx Hosts") starts
+        // below the fold of the fixed-height panel and is only rendered once scrolled into
+        // view, so wheel the page down to the end before looking for its button.
+        window.scroll(
+            "remote-api-key-create",
+            ScrollDelta::Pixels(point(px(0.0), px(-4000.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("remote-host-add-btn").is_some());
     })
     .unwrap();
 }

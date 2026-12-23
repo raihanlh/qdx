@@ -72,6 +72,9 @@ pub struct SettingsController {
     pub manual_format: McpConfigFormat,
     pub recent_activity: Vec<McpActivityEntry>,
     pub default_page_ix: usize,
+    /// Last failed settings write; shown at the top of the dialog so a switch never implies a
+    /// protection that was not persisted.
+    pub settings_save_error: Option<String>,
 }
 
 impl EventEmitter<SettingsControllerEvent> for SettingsController {}
@@ -122,19 +125,144 @@ impl SettingsController {
             manual_format: McpConfigFormat::JsonMcpServers,
             recent_activity,
             default_page_ix: 0,
+            settings_save_error: None,
         }
     }
 
-    pub fn refresh_api_keys(&mut self) {
-        self.api_keys = self.api_key_store.list().unwrap_or_default();
+    /// Reloads the key list. A failed read keeps the list as last read — an empty one would
+    /// read as "every key was revoked" while the keys still authenticate — and returns the
+    /// error for the caller to show.
+    pub fn refresh_api_keys(&mut self) -> Result<(), String> {
+        match self.api_key_store.list() {
+            Ok(keys) => {
+                self.api_keys = keys;
+                Ok(())
+            }
+            Err(err) => Err(format!("Could not read API keys: {err}")),
+        }
     }
 
-    pub fn refresh_remotes(&mut self) {
-        self.remotes = self
+    /// Forgets the raw secret of the last created API key.
+    ///
+    /// "Shown once" only holds if the secret does not outlive the dialog that revealed it, and
+    /// the controller does: the dialog calls this whenever it opens or closes.
+    pub fn clear_newly_created_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.newly_created_api_key.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Enables or disables an API key, then reloads the list.
+    ///
+    /// A failed write is never dropped: the manifest is unchanged, so the key keeps its access.
+    /// The error reaches `remote_api_status_note` and the list stays as last read.
+    pub fn set_api_key_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        let written = self
+            .api_key_store
+            .update(
+                id,
+                UpdateApiKeyRequest {
+                    enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .map_err(|err| {
+                format!(
+                    "Could not {} API key '{id}': {err}",
+                    if enabled { "enable" } else { "disable" }
+                )
+            });
+        self.finish_api_key_change(cx, written, |record| {
+            format!(
+                "{} API key '{}'",
+                if enabled { "Enabled" } else { "Disabled" },
+                record.label
+            )
+        });
+    }
+
+    /// Revokes an API key, then reloads the list (see [`Self::set_api_key_enabled`]).
+    pub fn revoke_api_key(&mut self, id: &str, cx: &mut Context<Self>) {
+        let revoked = self
+            .api_key_store
+            .revoke(id)
+            .map_err(|err| format!("Could not revoke API key '{id}': {err}"));
+        self.finish_api_key_change(cx, revoked, |record| {
+            format!("Revoked API key '{}'", record.label)
+        });
+    }
+
+    /// Reports the API key `write` and reloads the list. The note is the confirmation
+    /// `describe` builds from the written record — qualified when the list could not be
+    /// re-read, so it never passes for a failed write — or the error that stopped the write.
+    /// The list itself is only ever replaced by a successful read.
+    fn finish_api_key_change(
+        &mut self,
+        cx: &mut Context<Self>,
+        write: Result<ApiKeyRecord, String>,
+        describe: impl FnOnce(&ApiKeyRecord) -> String,
+    ) {
+        let outcome = write.and_then(|record| {
+            let note = describe(&record);
+            self.refresh_api_keys()
+                .map_err(|err| format!("{note}, but the key list was not reloaded: {err}"))
+                .map(|()| note)
+        });
+        self.remote_api_status_note = Some(match outcome {
+            Ok(note) => note,
+            Err(err) => err,
+        });
+        cx.notify();
+    }
+
+    /// Removes a remote host. Only a removal that was written reloads the list and tells the
+    /// workbench the remotes changed; a failed write keeps the host listed and shows the error.
+    pub fn remove_remote_host(&mut self, name: &str, cx: &mut Context<Self>) {
+        let removed = self
             .remote_store
-            .as_ref()
-            .and_then(|rs| rs.list_remotes().ok())
-            .unwrap_or_default();
+            .clone()
+            .ok_or_else(|| "Remote host store unavailable".to_string())
+            .and_then(|rs| {
+                rs.remove_remote(name)
+                    .map_err(|err| format!("Could not remove remote host '{name}': {err}"))
+            });
+        match removed {
+            Ok(remote) => {
+                let note = format!("Removed remote host '{}'", remote.name);
+                self.remote_client_status_note = Some(match self.reload_remotes() {
+                    Ok(()) => note,
+                    // The host is gone from disk; only the list is stale now.
+                    Err(err) => format!("{note}, but the host list was not reloaded: {err}"),
+                });
+                cx.emit(SettingsControllerEvent::RemotesChanged);
+            }
+            Err(err) => self.remote_client_status_note = Some(err),
+        }
+        cx.notify();
+    }
+
+    /// Reloads the remote host list for callers with nowhere to show a read error. The list is
+    /// still never blanked by one (see [`Self::reload_remotes`]).
+    pub fn refresh_remotes(&mut self) {
+        let _ = self.reload_remotes();
+    }
+
+    /// Reloads the remote host list the way [`Self::refresh_api_keys`] reloads the key list: a
+    /// failed read keeps the list as last read — an empty one would read as "every host was
+    /// removed" while the hosts are still configured — and returns the error for the caller.
+    fn reload_remotes(&mut self) -> Result<(), String> {
+        let Some(rs) = self.remote_store.as_ref() else {
+            // Without a store there is nothing to list.
+            self.remotes.clear();
+            return Ok(());
+        };
+        match rs.list_remotes() {
+            Ok(remotes) => {
+                self.remotes = remotes;
+                Ok(())
+            }
+            Err(err) => Err(format!("could not read remote hosts: {err}")),
+        }
     }
 
     #[must_use]
@@ -155,12 +283,63 @@ impl SettingsController {
             })
     }
 
-    pub fn persist_and_emit(&mut self, cx: &mut Context<Self>) {
-        let _ = self.store.save(&self.settings);
+    /// Persists the in-memory settings and forwards them to the workbench.
+    ///
+    /// A failed write is reported to the caller *without* emitting, so the caller can revert to
+    /// the last value that was actually stored instead of advertising a change that did not stick.
+    pub fn persist_and_emit(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.store
+            .save(&self.settings)
+            .map_err(|err| err.to_string())?;
         cx.emit(SettingsControllerEvent::SettingsChanged(
             self.settings.clone(),
         ));
         cx.notify();
+        Ok(())
+    }
+
+    /// Applies `apply` to the settings and persists them.
+    ///
+    /// When the write fails the previous settings are restored, nothing is emitted, and the
+    /// error is surfaced in [`Self::settings_save_error`]; returns `true` only when the change
+    /// was persisted and emitted.
+    pub fn persist_setting(
+        &mut self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut AppSettings),
+    ) -> bool {
+        let previous = self.settings.clone();
+        apply(&mut self.settings);
+        match self.persist_and_emit(cx) {
+            Ok(()) => {
+                self.settings_save_error = None;
+                true
+            }
+            Err(err) => {
+                self.settings = previous;
+                self.settings_save_error = Some(format!("Could not save settings: {err}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Restarts the running MCP daemon so a change to a setting that is only read when the
+    /// daemon starts (bind address, TLS, bearer token, port) takes effect immediately instead
+    /// of at the next launch.
+    pub fn restart_mcp_daemon_if_running(&mut self, cx: &mut Context<Self>) {
+        if self.mcp_running_addr.is_some() {
+            cx.emit(SettingsControllerEvent::ToggleMcpDaemon(false));
+            cx.emit(SettingsControllerEvent::ToggleMcpDaemon(true));
+        }
+    }
+
+    /// Remote API counterpart of [`Self::restart_mcp_daemon_if_running`].
+    pub fn restart_remote_api_daemon_if_running(&mut self, cx: &mut Context<Self>) {
+        if self.remote_api_running_addr.is_some() {
+            cx.emit(SettingsControllerEvent::ToggleRemoteApiDaemon(false));
+            cx.emit(SettingsControllerEvent::ToggleRemoteApiDaemon(true));
+        }
     }
 
     pub fn refresh_activity(&mut self, cx: &mut Context<Self>) {
@@ -192,16 +371,17 @@ impl SettingsController {
                 bearer_token: None,
             }
         } else {
-            McpClientEndpoint::Stdio {
-                command: resolve_qdx_command(),
-                args: vec!["mcp".into()],
-            }
+            Self::stdio_endpoint()
         }
     }
 
+    /// Endpoint written into a coding-agent config, the only place the vault bearer token is
+    /// handed out. The token is attached only while qdx itself serves `mcp_running_addr`: the
+    /// enabled setting just says a daemon *should* be running, so falling back to the preferred
+    /// port would give the token to whatever process squats it.
     pub fn endpoint_for_install(&self) -> McpClientEndpoint {
         match self.current_endpoint() {
-            McpClientEndpoint::Http { url, .. } => {
+            McpClientEndpoint::Http { url, .. } if self.mcp_running_addr.is_some() => {
                 let token = current_mcp_bearer_token(
                     &self.profile_store,
                     self.settings.mcp.auto_generate_token,
@@ -212,7 +392,14 @@ impl SettingsController {
                     bearer_token: token,
                 }
             }
-            stdio => stdio,
+            _ => Self::stdio_endpoint(),
+        }
+    }
+
+    fn stdio_endpoint() -> McpClientEndpoint {
+        McpClientEndpoint::Stdio {
+            command: resolve_qdx_command(),
+            args: vec!["mcp".into()],
         }
     }
 }
@@ -338,12 +525,19 @@ fn render_harness_rows(
                                         )
                                     })
                                 } else {
-                                    install_client(target, &install_ep).map(|p| {
-                                        format!(
+                                    install_client(target, &install_ep).map(|outcome| {
+                                        let mut note = format!(
                                             "Enabled qdx for {} ({}) — restart it to load tools.",
                                             target.display_name(),
-                                            p.display()
-                                        )
+                                            outcome.path.display()
+                                        );
+                                        // Never drop install warnings (plaintext bearer
+                                        // token copy in the client config) on the floor.
+                                        for notice in &outcome.notices {
+                                            note.push_str(" Warning: ");
+                                            note.push_str(notice);
+                                        }
+                                        note
                                     })
                                 };
                                 c_btn.update(cx, |s, cx| {
@@ -386,6 +580,9 @@ impl SettingsDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // The controller outlives the dialog, so the raw secret of a key created in an earlier
+        // session is still in memory: forget it before this session renders anything.
+        controller.update(cx, |s, cx| s.clear_newly_created_api_key(cx));
         let harness_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter coding agents…"));
         let api_key_label_input =
@@ -442,8 +639,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.general.restore_tabs_on_launch = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.general.restore_tabs_on_launch = val;
+                                            });
                                         });
                                     }
                                 },
@@ -469,9 +667,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.general.default_row_limit =
-                                                val.round().clamp(10.0, 100_000.0) as usize;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.general.default_row_limit =
+                                                    val.round().clamp(10.0, 100_000.0) as usize;
+                                            });
                                         });
                                     }
                                 },
@@ -497,9 +696,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.general.default_timeout_ms =
-                                                val.round().clamp(500.0, 120_000.0) as u64;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.general.default_timeout_ms =
+                                                    val.round().clamp(500.0, 120_000.0) as u64;
+                                            });
                                         });
                                     }
                                 },
@@ -528,8 +728,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.table.compact_density = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.table.compact_density = val;
+                                            });
                                         });
                                     }
                                 },
@@ -550,8 +751,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.table.striped_rows = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.table.striped_rows = val;
+                                            });
                                         });
                                     }
                                 },
@@ -572,8 +774,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.table.show_null_badges = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.table.show_null_badges = val;
+                                            });
                                         });
                                     }
                                 },
@@ -602,8 +805,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.editor.show_line_numbers = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.editor.show_line_numbers = val;
+                                            });
                                         });
                                     }
                                 },
@@ -629,9 +833,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.editor.tab_size =
-                                                val.round().clamp(2.0, 8.0) as u8;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.editor.tab_size =
+                                                    val.round().clamp(2.0, 8.0) as u8;
+                                            });
                                         });
                                     }
                                 },
@@ -666,8 +871,9 @@ impl SettingsDialogView {
                                         };
                                         gpui_kit::component::Theme::change(mode, None, cx);
                                         c.update(cx, |s, cx| {
-                                            s.settings.appearance.dark_mode = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.appearance.dark_mode = val;
+                                            });
                                         });
                                     }
                                 },
@@ -695,9 +901,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.appearance.mono_font_size =
-                                                val.round().clamp(10.0, 24.0) as u16;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.appearance.mono_font_size =
+                                                    val.round().clamp(10.0, 24.0) as u16;
+                                            });
                                         });
                                     }
                                 },
@@ -731,9 +938,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.security.approval_needed_for_unsafe_query =
-                                                val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.security.approval_needed_for_unsafe_query =
+                                                    val;
+                                            });
                                         });
                                     }
                                 },
@@ -755,8 +963,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.security.default_prod_readonly = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.security.default_prod_readonly = val;
+                                            });
                                         });
                                     }
                                 },
@@ -777,8 +986,9 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.security.redact_uris_in_ui = val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.security.redact_uris_in_ui = val;
+                                            });
                                         });
                                     }
                                 },
@@ -826,7 +1036,11 @@ impl SettingsDialogView {
                                                     let c_evt = c_imp.clone();
                                                     move |_, window, cx| {
                                                         window.close_dialog(cx);
-                                                        c_evt.update(cx, |_, cx| {
+                                                        c_evt.update(cx, |s, cx| {
+                                                            // Settings is closing: the raw secret
+                                                            // must not wait in the controller for
+                                                            // the next session.
+                                                            s.clear_newly_created_api_key(cx);
                                                             cx.emit(
                                                                 SettingsControllerEvent::OpenImportDbeaver,
                                                             );
@@ -933,13 +1147,14 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.mcp.enabled = val;
-                                            let _ = s.store.save(&s.settings);
-                                            cx.emit(SettingsControllerEvent::SettingsChanged(
-                                                s.settings.clone(),
-                                            ));
-                                            cx.emit(SettingsControllerEvent::ToggleMcpDaemon(val));
-                                            cx.notify();
+                                            // Only start/stop the daemon once the new state is
+                                            // actually on disk, so it never disagrees with the
+                                            // persisted setting.
+                                            let persisted =
+                                                s.persist_setting(cx, |settings| settings.mcp.enabled = val);
+                                            if persisted {
+                                                cx.emit(SettingsControllerEvent::ToggleMcpDaemon(val));
+                                            }
                                         });
                                     }
                                 },
@@ -1405,16 +1620,22 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.mcp.preferred_port =
+                                            let port =
                                                 val.round().clamp(1024.0, 65535.0) as u16;
-                                            s.persist_and_emit(cx);
+                                            if s.settings.mcp.preferred_port != port
+                                                && s.persist_setting(cx, |settings| {
+                                                    settings.mcp.preferred_port = port
+                                                })
+                                            {
+                                                s.restart_mcp_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(f64::from(DEFAULT_MCP_PORT)),
                         )
-                        .description("Default 28430 (unassigned by IANA; automatically falls back to next available port).")
+                        .description("Default 28430 (unassigned by IANA). The server fails to start if this port is taken; it never silently falls back to another port.")
                         .keywords(["port", "28430"]),
                     )
                     .item(
@@ -1429,15 +1650,18 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.mcp.auto_generate_token = val;
-                                            s.persist_and_emit(cx);
+                                            if s.persist_setting(cx, |settings| {
+                                                settings.mcp.auto_generate_token = val
+                                            }) {
+                                                s.restart_mcp_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(true),
                         )
-                        .description("Stores a local bearer token in your vault for HTTP mode; disable to read QDX_MCP_ACCESS_TOKEN.")
+                        .description("Stores a local bearer token in your vault for HTTP mode; disable to read QDX_MCP_ACCESS_TOKEN. The server refuses to start without a token.")
                         .keywords(["token", "bearer", "keychain"]),
                     )
                     .item(
@@ -1452,15 +1676,18 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.mcp.allow_remote_tls = val;
-                                            s.persist_and_emit(cx);
+                                            if s.persist_setting(cx, |settings| {
+                                                settings.mcp.allow_remote_tls = val
+                                            }) {
+                                                s.restart_mcp_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(false),
                         )
-                        .description("OFF by default (binds strictly to 127.0.0.1). Enable to generate a self-signed TLS cert.")
+                        .description("OFF by default (binds strictly to 127.0.0.1). Enable to bind 0.0.0.0 with a self-signed TLS cert; the running server restarts immediately and requires an access token.")
                         .keywords(["tls", "remote", "certificate"]),
                     )
                     .item(
@@ -1537,9 +1764,10 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.security.approval_needed_for_unsafe_query =
-                                                val;
-                                            s.persist_and_emit(cx);
+                                            s.persist_setting(cx, |settings| {
+                                                settings.security.approval_needed_for_unsafe_query =
+                                                    val;
+                                            });
                                         });
                                     }
                                 },
@@ -1569,15 +1797,18 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.remote_api.enabled = val;
-                                            let _ = s.store.save(&s.settings);
-                                            cx.emit(SettingsControllerEvent::SettingsChanged(
-                                                s.settings.clone(),
-                                            ));
-                                            cx.emit(SettingsControllerEvent::ToggleRemoteApiDaemon(
-                                                val,
-                                            ));
-                                            cx.notify();
+                                            // Only start/stop the daemon once the new state
+                                            // is actually on disk (see the MCP switch above).
+                                            let persisted = s.persist_setting(cx, |settings| {
+                                                settings.remote_api.enabled = val
+                                            });
+                                            if persisted {
+                                                cx.emit(
+                                                    SettingsControllerEvent::ToggleRemoteApiDaemon(
+                                                        val,
+                                                    ),
+                                                );
+                                            }
                                         });
                                     }
                                 },
@@ -1723,16 +1954,22 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.remote_api.preferred_port =
+                                            let port =
                                                 val.round().clamp(1024.0, 65535.0) as u16;
-                                            s.persist_and_emit(cx);
+                                            if s.settings.remote_api.preferred_port != port
+                                                && s.persist_setting(cx, |settings| {
+                                                    settings.remote_api.preferred_port = port
+                                                })
+                                            {
+                                                s.restart_remote_api_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(f64::from(DEFAULT_REMOTE_API_PORT)),
                         )
-                        .description("Default 28431. Automatically falls back if occupied."),
+                        .description("Default 28431. The server fails to start if this port is taken; it never silently falls back to another port."),
                     )
                     .item(
                         SettingItem::new(
@@ -1746,15 +1983,18 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.remote_api.allow_remote_tls = val;
-                                            s.persist_and_emit(cx);
+                                            if s.persist_setting(cx, |settings| {
+                                                settings.remote_api.allow_remote_tls = val
+                                            }) {
+                                                s.restart_remote_api_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(false),
                         )
-                        .description("OFF binds strictly to 127.0.0.1. Enable to bind 0.0.0.0 with a self-signed TLS cert."),
+                        .description("OFF binds strictly to 127.0.0.1. Enable to bind 0.0.0.0 with a self-signed TLS cert; the running server restarts immediately."),
                     )
                     .item(
                         SettingItem::render({
@@ -1823,15 +2063,18 @@ impl SettingsDialogView {
                                     let c = ctrl.clone();
                                     move |val, cx| {
                                         c.update(cx, |s, cx| {
-                                            s.settings.remote_api.allow_insecure_http = val;
-                                            s.persist_and_emit(cx);
+                                            if s.persist_setting(cx, |settings| {
+                                                settings.remote_api.allow_insecure_http = val
+                                            }) {
+                                                s.restart_remote_api_daemon_if_running(cx);
+                                            }
                                         });
                                     }
                                 },
                             )
                             .default_value(false),
                         )
-                        .description("Allow non-loopback plain HTTP when terminating TLS at nginx, Caddy, or Tailscale."),
+                        .description("Allow non-loopback plain HTTP when terminating TLS at nginx, Caddy, or Tailscale. The running server restarts immediately."),
                     ),
             )
             .group(
@@ -1951,7 +2194,17 @@ impl SettingsDialogView {
                                                             }) {
                                                                 Ok(created) => {
                                                                     s.newly_created_api_key = Some(created);
-                                                                    s.refresh_api_keys();
+                                                                    if let Err(err) = s.refresh_api_keys() {
+                                                                        s.remote_api_status_note =
+                                                                            Some(err);
+                                                                    }
+                                                                    // Write access and the
+                                                                    // connection scope are
+                                                                    // per-key choices: never
+                                                                    // carry them into the
+                                                                    // next created key.
+                                                                    s.new_key_allow_write = false;
+                                                                    s.new_key_selected_connections.clear();
                                                                     created_ok = true;
                                                                 }
                                                                 Err(err) => {
@@ -2191,15 +2444,11 @@ impl SettingsDialogView {
                                                                 .label(if enabled { "Disable" } else { "Enable" })
                                                                 .on_click(move |_, _, cx| {
                                                                     c_tog.update(cx, |s, cx| {
-                                                                        let _ = s.api_key_store.update(
+                                                                        s.set_api_key_enabled(
                                                                             &id_toggle,
-                                                                            UpdateApiKeyRequest {
-                                                                                enabled: Some(!enabled),
-                                                                                ..Default::default()
-                                                                            },
+                                                                            !enabled,
+                                                                            cx,
                                                                         );
-                                                                        s.refresh_api_keys();
-                                                                        cx.notify();
                                                                     });
                                                                 }),
                                                             )
@@ -2214,9 +2463,7 @@ impl SettingsDialogView {
                                                                 .tooltip("Revoke API key")
                                                                 .on_click(move |_, _, cx| {
                                                                     c_rev.update(cx, |s, cx| {
-                                                                        let _ = s.api_key_store.revoke(&id_revoke);
-                                                                        s.refresh_api_keys();
-                                                                        cx.notify();
+                                                                        s.revoke_api_key(&id_revoke, cx);
                                                                     });
                                                                 }),
                                                             ),
@@ -2398,6 +2645,13 @@ impl SettingsDialogView {
                                                             }) {
                                                                 Ok(_) => {
                                                                     s.refresh_remotes();
+                                                                    // Skipping certificate
+                                                                    // verification is an
+                                                                    // explicit per-host
+                                                                    // choice: reset it so
+                                                                    // the next host is
+                                                                    // verified by default.
+                                                                    s.new_remote_insecure_tls = false;
                                                                     s.remote_client_status_note = Some(format!(
                                                                         "Saved remote '{name}' — syncing connections…"
                                                                     ));
@@ -2504,12 +2758,7 @@ impl SettingsDialogView {
                                                         .tooltip("Remove remote host")
                                                         .on_click(move |_, _, cx| {
                                                             c_rm.update(cx, |s, cx| {
-                                                                if let Some(rs) = &s.remote_store {
-                                                                    let _ = rs.remove_remote(&rem_remove);
-                                                                }
-                                                                s.refresh_remotes();
-                                                                cx.emit(SettingsControllerEvent::RemotesChanged);
-                                                                cx.notify();
+                                                                s.remove_remote_host(&rem_remove, cx);
                                                             });
                                                         }),
                                                     )
@@ -2618,18 +2867,495 @@ struct ControllerSnapshot {
 impl Render for SettingsDialogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let default_ix = self.controller.read(cx).default_page_ix;
+        let save_error = self.controller.read(cx).settings_save_error.clone();
         let pages = self.build_pages(cx);
-        div().w_full().h(px(650.0)).child(
-            Settings::new(SharedString::from(format!(
-                "qdx-settings-panel-{}",
-                self.open_nonce
-            )))
-            .sidebar_width(px(210.0))
-            .default_selected_index(SelectIndex {
-                page_ix: default_ix,
-                group_ix: None,
+        let ctrl = self.controller.clone();
+        v_flex()
+            .w_full()
+            .when_some(save_error, |col, err| {
+                col.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().danger.opacity(0.14))
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(SharedString::from(err))
+                        .child(
+                            Button::new("settings-save-error-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label("Dismiss")
+                                .on_click(move |_, _, cx| {
+                                    ctrl.update(cx, |s, cx| {
+                                        s.settings_save_error = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
             })
-            .pages(pages),
-        )
+            .child(
+                div().w_full().h(px(650.0)).child(
+                    Settings::new(SharedString::from(format!(
+                        "qdx-settings-panel-{}",
+                        self.open_nonce
+                    )))
+                    .sidebar_width(px(210.0))
+                    .default_selected_index(SelectIndex {
+                        page_ix: default_ix,
+                        group_ix: None,
+                    })
+                    .pages(pages),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use qdx_core::MemorySecretStore;
+
+    #[derive(Default)]
+    struct EventLog {
+        changes: usize,
+        mcp_toggles: Vec<bool>,
+        remote_toggles: Vec<bool>,
+        remotes_changed: usize,
+        _sub: Option<Subscription>,
+    }
+
+    /// Controller wired to a recorder so emitted `SettingsControllerEvent`s can be asserted.
+    fn controller(
+        cx: &mut TestAppContext,
+        settings: AppSettings,
+        store: Arc<SettingsStore>,
+        remote_store: Option<Arc<RemoteHostStore>>,
+        dir: &std::path::Path,
+    ) -> (Entity<SettingsController>, Entity<EventLog>) {
+        let profile_store = Arc::new(ProfileStore::with_path_and_secrets(
+            dir.join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        ));
+        cx.update(|cx| {
+            let ctrl = cx.new(|_| {
+                SettingsController::new(settings, store, profile_store, remote_store, Vec::new())
+            });
+            let log = cx.new(|_| EventLog::default());
+            log.update(cx, |log, cx| {
+                log._sub = Some(cx.subscribe(
+                    &ctrl,
+                    |log, _, event: &SettingsControllerEvent, _| match event {
+                        SettingsControllerEvent::SettingsChanged(_) => log.changes += 1,
+                        SettingsControllerEvent::ToggleMcpDaemon(v) => {
+                            log.mcp_toggles.push(*v)
+                        }
+                        SettingsControllerEvent::ToggleRemoteApiDaemon(v) => {
+                            log.remote_toggles.push(*v)
+                        }
+                        SettingsControllerEvent::RemotesChanged => log.remotes_changed += 1,
+                        _ => {}
+                    },
+                ));
+            });
+            (ctrl, log)
+        })
+    }
+
+    /// A key created straight in the controller's store, the way "Create Key" does it.
+    fn create_key(s: &SettingsController, label: &str) -> CreatedApiKey {
+        s.api_key_store
+            .create(CreateApiKeyRequest {
+                id: None,
+                label: label.to_string(),
+                connections: vec!["*".to_string()],
+                allow_write: false,
+                max_rows: None,
+                timeout_ms: None,
+                expires_at: None,
+            })
+            .unwrap()
+    }
+
+    /// Writes `file` into `dir` as a YAML sequence: it parses, but is never a manifest, so every
+    /// store read of it fails.
+    fn corrupt_manifest(dir: &std::path::Path, file: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(file), b"- not\n- a\n- mapping\n").unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn failed_settings_save_reverts_the_setting_and_surfaces_the_error(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        // A *file* where the settings directory should be makes every settings.toml write fail.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let failing_store = Arc::new(SettingsStore::with_dir(&blocker));
+
+        let mut settings = AppSettings::default();
+        settings.mcp.allow_remote_tls = true;
+        settings.remote_api.allow_insecure_http = true;
+        let (ctrl, log) = controller(cx, settings, failing_store, None, dir.path());
+
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                assert!(
+                    !s.persist_setting(cx, |settings| settings.mcp.allow_remote_tls = false),
+                    "a failed write must be reported to the caller"
+                );
+                assert!(!s.persist_setting(cx, |settings| {
+                    settings.remote_api.allow_insecure_http = false
+                }));
+                assert!(s.persist_and_emit(cx).is_err());
+            });
+        });
+
+        cx.update(|cx| {
+            let s = ctrl.read(cx);
+            // The switches were flipped off, but the file still says ON: revert the in-memory
+            // settings to what is persisted and show the failure instead of hiding it.
+            assert!(s.settings.mcp.allow_remote_tls);
+            assert!(s.settings.remote_api.allow_insecure_http);
+            assert!(
+                s.settings_save_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("Could not save settings:")),
+                "{:?}",
+                s.settings_save_error
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            // Nothing was emitted for the failed writes, so the workbench keeps the settings
+            // that are actually on disk.
+            assert_eq!(log.read(cx).changes, 0);
+        });
+
+        // With a writable store the change sticks, is persisted, and clears a previous error.
+        let ok_store = Arc::new(SettingsStore::with_dir(dir.path()));
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.store = ok_store.clone();
+                assert!(s.persist_setting(cx, |settings| settings.mcp.allow_remote_tls = false));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = ctrl.read(cx);
+            assert!(!s.settings.mcp.allow_remote_tls);
+            assert!(s.settings_save_error.is_none());
+            assert_eq!(log.read(cx).changes, 1);
+        });
+        assert!(!ok_store.load().unwrap().mcp.allow_remote_tls);
+    }
+
+    #[gpui_kit::test]
+    async fn daemon_lifetime_changes_restart_only_a_running_daemon(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let (ctrl, log) = controller(cx, AppSettings::default(), store, None, dir.path());
+
+        // Daemon stopped: the setting is persisted but no start/stop is emitted, so changing a
+        // switch never starts a daemon the user has not enabled.
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                if s.persist_setting(cx, |settings| settings.mcp.allow_remote_tls = true) {
+                    s.restart_mcp_daemon_if_running(cx);
+                }
+                if s.persist_setting(cx, |settings| {
+                    settings.remote_api.allow_insecure_http = true
+                }) {
+                    s.restart_remote_api_daemon_if_running(cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let log = log.read(cx);
+            assert_eq!(log.changes, 2);
+            assert!(log.mcp_toggles.is_empty());
+            assert!(log.remote_toggles.is_empty());
+        });
+
+        // Daemon running: a lifetime change stops and restarts it so the new bind address,
+        // TLS mode, token source or port applies immediately instead of at the next launch.
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.mcp_running_addr = Some("127.0.0.1:28430".into());
+                s.remote_api_running_addr = Some("127.0.0.1:28431".into());
+                if s.persist_setting(cx, |settings| settings.mcp.preferred_port = 28440) {
+                    s.restart_mcp_daemon_if_running(cx);
+                }
+                if s.persist_setting(cx, |settings| settings.remote_api.allow_remote_tls = true) {
+                    s.restart_remote_api_daemon_if_running(cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let log = log.read(cx);
+            assert_eq!(log.mcp_toggles, vec![false, true]);
+            assert_eq!(log.remote_toggles, vec![false, true]);
+            assert_eq!(log.changes, 4);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn install_endpoint_carries_the_bearer_token_only_while_qdx_is_listening(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let mut settings = AppSettings::default();
+        settings.mcp.enabled = true;
+        // Read the token from the (in-memory) vault rather than the environment.
+        settings.mcp.auto_generate_token = true;
+        let (ctrl, _log) = controller(cx, settings, store, None, dir.path());
+
+        cx.update(|cx| {
+            ctrl.update(cx, |s, _| {
+                s.profile_store
+                    .secret_store()
+                    .set_secret(
+                        qdx_mcp::MCP_TOKEN_KEYCHAIN_KEY,
+                        &SecretString::new("vault-token"),
+                    )
+                    .unwrap();
+            });
+
+            // Enabled but not listening (daemon still starting, or failed to start): no install
+            // may write the vault token for a port qdx does not hold.
+            assert_eq!(
+                ctrl.read(cx).endpoint_for_install(),
+                SettingsController::stdio_endpoint()
+            );
+
+            // Listening: the bound address is the one that gets the token.
+            ctrl.update(cx, |s, _| s.mcp_running_addr = Some("127.0.0.1:28430".into()));
+            assert_eq!(
+                ctrl.read(cx).endpoint_for_install(),
+                McpClientEndpoint::Http {
+                    url: "http://127.0.0.1:28430/mcp".into(),
+                    bearer_token: Some("vault-token".into()),
+                }
+            );
+
+            // Stopped again: straight back to stdio without the token.
+            ctrl.update(cx, |s, _| s.mcp_running_addr = None);
+            assert_eq!(
+                ctrl.read(cx).endpoint_for_install(),
+                SettingsController::stdio_endpoint()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn failed_api_key_disable_and_revoke_keep_the_list_and_show_the_error(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let (ctrl, _log) = controller(cx, AppSettings::default(), store, None, dir.path());
+
+        // Two keys exist and are listed…
+        let laptop_id = cx.update(|cx| {
+            ctrl.update(cx, |s, _| {
+                let laptop = create_key(s, "laptop");
+                create_key(s, "ci-runner");
+                s.refresh_api_keys().unwrap();
+                laptop.record.id
+            })
+        });
+
+        cx.update(|cx| {
+            let working = ctrl.read(cx).api_key_store.clone();
+            assert_eq!(ctrl.read(cx).api_keys.len(), 2);
+
+            // …but from now on the manifest cannot be read, so no write goes through either.
+            let broken = dir.path().join("broken-keys");
+            corrupt_manifest(&broken, "api_keys.yaml");
+            ctrl.update(cx, |s, cx| {
+                s.api_key_store = Arc::new(ApiKeyStore::with_dir(&broken));
+
+                s.set_api_key_enabled(&laptop_id, false, cx);
+                assert_eq!(s.api_keys.len(), 2, "a failed write must leave the list alone");
+                assert!(
+                    s.api_keys.iter().any(|k| k.id == laptop_id && k.enabled),
+                    "the key is still enabled on disk, so it must still read as active"
+                );
+                assert!(
+                    s.remote_api_status_note.as_deref().is_some_and(|note| {
+                        note.starts_with(
+                            format!("Could not disable API key '{laptop_id}':").as_str(),
+                        )
+                    }),
+                    "{:?}",
+                    s.remote_api_status_note
+                );
+
+                s.revoke_api_key(&laptop_id, cx);
+                assert_eq!(s.api_keys.len(), 2);
+                assert!(s.api_keys.iter().any(|k| k.id == laptop_id));
+                assert!(
+                    s.remote_api_status_note.as_deref().is_some_and(|note| {
+                        note.starts_with(
+                            format!("Could not revoke API key '{laptop_id}':").as_str(),
+                        )
+                    }),
+                    "{:?}",
+                    s.remote_api_status_note
+                );
+
+                // A failed read is not "no keys" either.
+                assert!(
+                    s.refresh_api_keys()
+                        .unwrap_err()
+                        .starts_with("Could not read API keys:")
+                );
+                assert_eq!(s.api_keys.len(), 2);
+
+                // On the real manifest the same actions go through and the list follows.
+                s.api_key_store = working.clone();
+                s.set_api_key_enabled(&laptop_id, false, cx);
+                assert_eq!(s.remote_api_status_note.as_deref(), Some("Disabled API key 'laptop'"));
+                assert!(s.api_keys.iter().any(|k| k.id == laptop_id && !k.enabled));
+
+                s.revoke_api_key(&laptop_id, cx);
+                assert_eq!(s.remote_api_status_note.as_deref(), Some("Revoked API key 'laptop'"));
+                assert_eq!(s.api_keys.len(), working.list().unwrap().len());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn failed_remote_host_removal_keeps_the_host_listed_and_shows_the_error(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let secrets = Arc::new(MemorySecretStore::new());
+        let remote_store = Arc::new(RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            secrets.clone(),
+        ));
+        // Two hosts are configured…
+        for name in ["bastion", "backup"] {
+            remote_store
+                .add_remote(AddRemoteHostRequest {
+                    name: name.to_string(),
+                    url: "https://db.internal:28431".to_string(),
+                    api_key: None,
+                    api_key_env: Some("QDX_REMOTE_KEY".to_string()),
+                    ca_cert_path: None,
+                    insecure_skip_verify: false,
+                    replace: true,
+                })
+                .unwrap();
+        }
+        let (ctrl, log) = controller(
+            cx,
+            AppSettings::default(),
+            store,
+            Some(remote_store),
+            dir.path(),
+        );
+        // …and listed.
+        let (listed, working) = cx.update(|cx| {
+            let s = ctrl.read(cx);
+            (s.remotes.clone(), s.remote_store.clone().unwrap())
+        });
+        assert_eq!(listed.len(), 2);
+
+        // The manifest can no longer be read: the removal is not written…
+        let broken = dir.path().join("broken-remotes");
+        corrupt_manifest(&broken, "remotes.yaml");
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.remote_store = Some(Arc::new(RemoteHostStore::with_path_and_secrets(
+                    broken.join("remotes.yaml"),
+                    secrets.clone(),
+                )));
+
+                // …nor does a failed reload blank the list, which would read as "no hosts".
+                s.refresh_remotes();
+                assert_eq!(s.remotes, listed);
+
+                s.remove_remote_host("bastion", cx);
+                assert_eq!(
+                    s.remotes, listed,
+                    "a failed removal must keep the host listed"
+                );
+                assert!(
+                    s.remote_client_status_note.as_deref().is_some_and(|note| {
+                        note.starts_with("Could not remove remote host 'bastion':")
+                    }),
+                    "{:?}",
+                    s.remote_client_status_note
+                );
+
+                // Without a store the removal is refused the same way.
+                s.remote_store = None;
+                s.remove_remote_host("bastion", cx);
+                assert_eq!(s.remotes, listed);
+                assert_eq!(
+                    s.remote_client_status_note.as_deref(),
+                    Some("Remote host store unavailable")
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                log.read(cx).remotes_changed,
+                0,
+                "the workbench must not be told the remotes changed"
+            );
+        });
+
+        // On the real manifest the host is removed, the list follows and the workbench hears
+        // about it.
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.remote_store = Some(working.clone());
+                s.remove_remote_host("bastion", cx);
+                let names: Vec<&str> = s.remotes.iter().map(|r| r.name.as_str()).collect();
+                assert_eq!(names, vec!["backup"]);
+                assert_eq!(
+                    s.remote_client_status_note.as_deref(),
+                    Some("Removed remote host 'bastion'")
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(log.read(cx).remotes_changed, 1));
+        assert_eq!(working.list_remotes().unwrap().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn clearing_the_new_api_key_forgets_the_raw_secret(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let (ctrl, _log) = controller(cx, AppSettings::default(), store, None, dir.path());
+
+        cx.update(|cx| {
+            ctrl.update(cx, |s, cx| {
+                s.newly_created_api_key = Some(create_key(s, "laptop"));
+                s.clear_newly_created_api_key(cx);
+                assert!(s.newly_created_api_key.is_none());
+
+                // Nothing left to forget: clearing again stays a no-op.
+                s.clear_newly_created_api_key(cx);
+                assert!(s.newly_created_api_key.is_none());
+            });
+        });
     }
 }

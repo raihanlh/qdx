@@ -325,22 +325,65 @@ pub fn is_client_installed_at_path(target: McpClientTarget, path: &Path) -> bool
     }
 }
 
-pub fn install_client(target: McpClientTarget, endpoint: &McpClientEndpoint) -> Result<PathBuf> {
+/// Outcome of installing the qdx MCP entry into a client configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOutcome {
+    /// Configuration file that was (re)written.
+    pub path: PathBuf,
+    /// Warnings the operator has to be shown, such as [`plaintext_token_notice`].
+    pub notices: Vec<String>,
+}
+
+/// Warning attached to HTTP installs that embed the bearer token.
+///
+/// Client configurations are plain files, so this writes a plaintext copy of the very token
+/// that guards the qdx MCP server. The file is owner-only (`0600` on Unix), but anything
+/// running as the same user can read it and talk to every connection qdx exposes.
+#[must_use]
+pub fn plaintext_token_notice(path: &Path) -> String {
+    format!(
+        "a plaintext copy of the qdx MCP bearer token was written to '{}' (file permissions \
+         0600 on Unix); anything that can read that file can call the qdx MCP server, so prefer \
+         the stdio transport on shared machines",
+        path.display()
+    )
+}
+
+/// Notices an install of `endpoint` into `path` has to surface to the operator.
+fn install_notices(endpoint: &McpClientEndpoint, path: &Path) -> Vec<String> {
+    match endpoint {
+        McpClientEndpoint::Http {
+            bearer_token: Some(_),
+            ..
+        } => vec![plaintext_token_notice(path)],
+        McpClientEndpoint::Http {
+            bearer_token: None, ..
+        }
+        | McpClientEndpoint::Stdio { .. } => Vec::new(),
+    }
+}
+
+pub fn install_client(
+    target: McpClientTarget,
+    endpoint: &McpClientEndpoint,
+) -> Result<InstallOutcome> {
     let path = client_config_path(target).ok_or_else(|| {
         QdxError::Config(format!(
             "cannot resolve home directory for {}",
             target.display_name()
         ))
     })?;
-    install_client_at_path(target, &path, endpoint)?;
-    Ok(path)
+    install_client_at_path(target, &path, endpoint)
 }
 
+/// Writes the qdx entry into `path` and reports what was written. The result carries the
+/// operator warnings, which are also emitted through `tracing` so no caller can drop them
+/// silently.
 pub fn install_client_at_path(
     target: McpClientTarget,
     path: &Path,
     endpoint: &McpClientEndpoint,
-) -> Result<()> {
+) -> Result<InstallOutcome> {
     match target.format_kind() {
         McpConfigFormat::CodexToml => install_codex_toml(path, endpoint),
         McpConfigFormat::JsonMcpServers => install_json_key(
@@ -361,7 +404,16 @@ pub fn install_client_at_path(
             vscode_json_entry(endpoint),
             "VS Code MCP config root must be a JSON object",
         ),
+    }?;
+
+    let notices = install_notices(endpoint, path);
+    for notice in &notices {
+        tracing::warn!("{notice}");
     }
+    Ok(InstallOutcome {
+        path: path.to_path_buf(),
+        notices,
+    })
 }
 
 pub fn remove_client(target: McpClientTarget) -> Result<bool> {
@@ -738,6 +790,65 @@ mod tests {
             assert!(!s.contains("secret_tok"));
             assert!(s.contains("<QDX_MCP_ACCESS_TOKEN>"));
         }
+    }
+
+    #[test]
+    fn http_installs_embedding_a_token_report_the_plaintext_copy() {
+        let dir = TempDir::new().unwrap();
+        let http_ep = McpClientEndpoint::Http {
+            url: "http://127.0.0.1:28430/mcp".into(),
+            bearer_token: Some("tok_123".into()),
+        };
+
+        // Every supported client format embeds the token the same way.
+        for target in McpClientTarget::all() {
+            let path = dir.path().join(format!("{}.cfg", target.id()));
+            let outcome = install_client_at_path(*target, &path, &http_ep).unwrap();
+            assert_eq!(outcome.path, path);
+            assert_eq!(outcome.notices.len(), 1, "one warning per install");
+            let notice = &outcome.notices[0];
+            assert!(
+                notice.contains("plaintext copy of the qdx MCP bearer token")
+                    && notice.contains("0600")
+                    && notice.contains(&path.display().to_string()),
+                "{notice}"
+            );
+            assert!(
+                !notice.contains("tok_123"),
+                "the warning must not echo the token"
+            );
+
+            // The warning is accurate: the token really is in the file, which is owner-only.
+            let body = fs::read_to_string(&path).unwrap();
+            assert!(body.contains("Bearer tok_123"), "{body}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        // Nothing embedded, nothing to warn about: a token-less HTTP entry or stdio.
+        let path = dir.path().join("claude-code.cfg");
+        let tokenless = McpClientEndpoint::Http {
+            url: "http://127.0.0.1:28430/mcp".into(),
+            bearer_token: None,
+        };
+        let outcome =
+            install_client_at_path(McpClientTarget::ClaudeCode, &path, &tokenless).unwrap();
+        assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
+        assert!(!fs::read_to_string(&path).unwrap().contains("tok_123"));
+
+        let stdio_ep = McpClientEndpoint::Stdio {
+            command: "/opt/qdx/bin/qdx".into(),
+            args: vec!["mcp".into()],
+        };
+        let outcome =
+            install_client_at_path(McpClientTarget::ClaudeCode, &path, &stdio_ep).unwrap();
+        assert!(outcome.notices.is_empty(), "{:?}", outcome.notices);
     }
 
     #[test]

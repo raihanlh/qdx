@@ -3,11 +3,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
+use qdx_core::export::neutralize_spreadsheet_cell;
+use qdx_core::history::redact_sql_literals;
 use qdx_core::{
     ActivityLogStore, BrowseRequest, ConnectionManager, ConnectionProfile, CreateDraftRequest,
-    DraftStore, DriverKind, ExecutionPolicy, HistoryStore, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS,
-    MCP_SAMPLE_HARD_MAX_ROWS, ProfileStore, QdxError, QueryResult, SanitizedProfile,
-    SavedQueryStore, format_query as core_format_query, substitute_named_params,
+    DataValue, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
+    MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS, ProfileStore, QdxError,
+    QueryHistoryRecord, QueryResult, QueryRiskLevel, SanitizedProfile, SavedQueryStore,
+    classify_query, format_query as core_format_query, substitute_named_params,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -337,8 +340,7 @@ impl QdxMcpServer {
         let target = format!("{}:{}", params.connection, params.object);
         self.tracked("describe_object", Some(target), || async {
             let profile = self.ensure_allowed(&params.connection)?;
-            let (ns, name) =
-                split_object_name(&params.object, profile.driver, profile.database.as_deref());
+            let (ns, name) = split_object_name(&params.object, &profile)?;
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -365,7 +367,11 @@ impl QdxMcpServer {
     ) -> Result<String, McpError> {
         let target = params.connection.clone();
         self.tracked("suggest_joins", Some(target), || async {
-            let _ = self.ensure_allowed(&params.connection)?;
+            let profile = self.ensure_allowed(&params.connection)?;
+            // A MongoDB `namespace` filter selects a database: keep it inside the profile's.
+            if let Some(namespace) = params.namespace.as_deref().filter(|ns| !ns.is_empty()) {
+                ensure_namespace_allowed(&profile, namespace)?;
+            }
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -393,8 +399,7 @@ impl QdxMcpServer {
         let target = format!("{}:{}", params.connection, params.object);
         self.tracked("get_object_stats", Some(target), || async {
             let profile = self.ensure_allowed(&params.connection)?;
-            let (ns, name) =
-                split_object_name(&params.object, profile.driver, profile.database.as_deref());
+            let (ns, name) = split_object_name(&params.object, &profile)?;
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -508,8 +513,7 @@ impl QdxMcpServer {
         let target = format!("{}:{}", params.connection, params.object);
         self.tracked("sample_rows", Some(target), || async {
             let profile = self.ensure_allowed(&params.connection)?;
-            let (ns, name) =
-                split_object_name(&params.object, profile.driver, profile.database.as_deref());
+            let (ns, name) = split_object_name(&params.object, &profile)?;
             let limit = params
                 .limit
                 .unwrap_or(10)
@@ -561,8 +565,7 @@ impl QdxMcpServer {
         let target = format!("{}:{}", params.connection, params.object);
         self.tracked("count_rows", Some(target), || async {
             let profile = self.ensure_allowed(&params.connection)?;
-            let (ns, name) =
-                split_object_name(&params.object, profile.driver, profile.database.as_deref());
+            let (ns, name) = split_object_name(&params.object, &profile)?;
             let policy = ExecutionPolicy::for_mcp(&profile, None, self.config.default_timeout_ms);
             let driver = self
                 .manager
@@ -662,10 +665,11 @@ impl QdxMcpServer {
                 .map_err(map_qdx_error)?;
             let filtered: Vec<_> = items
                 .into_iter()
-                .filter(|q| {
-                    self.allowed
-                        .as_ref()
-                        .is_none_or(|set| q.connection.as_deref().is_none_or(|c| set.contains(c)))
+                .filter(|q| match self.allowed.as_ref() {
+                    None => true,
+                    // Under an allowlist only queries bound to an allowed connection are
+                    // exposed; one saved without a connection belongs to none of them.
+                    Some(set) => q.connection.as_deref().is_some_and(|c| set.contains(c)),
                 })
                 .collect();
             serde_json::to_string_pretty(&filtered)
@@ -695,9 +699,23 @@ impl QdxMcpServer {
             let filtered: Vec<_> = entries
                 .into_iter()
                 .filter(|e| {
-                    self.allowed
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&e.connection))
+                    // Only statements confirmed to be reads reach MCP clients, never DDL/DML,
+                    // even redacted. Legacy entries without the flag are classified again
+                    // from their stored text instead of being trusted.
+                    is_confirmed_read(e)
+                        && self
+                            .allowed
+                            .as_ref()
+                            .is_none_or(|set| set.contains(&e.connection))
+                })
+                .map(|mut entry| {
+                    // A legacy entry predates the flag and may predate the recorder's literal
+                    // redaction as well, so it is redacted here once its text has been
+                    // verified above to be a read. Flagged entries are served as recorded.
+                    if entry.is_safe_read.is_none() {
+                        entry.query = redact_sql_literals(&entry.query);
+                    }
+                    entry
                 })
                 .collect();
             serde_json::to_string_pretty(&filtered)
@@ -733,7 +751,7 @@ impl QdxMcpServer {
                         rationale: params.rationale,
                     },
                 )
-                .map_err(map_qdx_error)?;
+                .map_err(map_draft_error)?;
             serde_json::to_string_pretty(&draft)
                 .map_err(|err| McpError::internal_error(err.to_string(), None))
         })
@@ -766,7 +784,7 @@ impl QdxMcpServer {
             && !obj.is_empty()
         {
             let profile = self.ensure_allowed(conn)?;
-            let (ns, name) = split_object_name(obj, profile.driver, profile.database.as_deref());
+            let (ns, name) = split_object_name(obj, &profile)?;
             let driver = self
                 .manager
                 .get_or_connect(conn)
@@ -784,6 +802,13 @@ impl QdxMcpServer {
             format!("unknown qdx resource URI: {uri}"),
             None,
         ))
+    }
+
+    /// `read_resource` body, recorded in the activity log like every tool call: a resource
+    /// read introspects the same databases and returns the same local data as the tools.
+    pub(crate) async fn read_resource_tracked(&self, uri: &str) -> Result<String, McpError> {
+        let target = Some(uri.to_string());
+        self.tracked("read_resource", target, || self.read_resource_text(uri)).await
     }
 }
 
@@ -832,7 +857,7 @@ impl ServerHandler for QdxMcpServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let body = self.read_resource_text(request.uri.as_str()).await?;
+        let body = self.read_resource_tracked(request.uri.as_str()).await?;
         let contents = ResourceContents::text(body, request.uri).with_mime_type("application/json");
         Ok(ReadResourceResult::new(vec![contents]).into())
     }
@@ -872,11 +897,17 @@ fn format_result_in_memory(result: &QueryResult, format: &str) -> Result<String,
                     .map_err(|err| McpError::internal_error(err.to_string(), None));
             };
             let mut wtr = csv::Writer::from_writer(Vec::new());
-            let headers: Vec<&str> = tab.columns.iter().map(|c| c.name.as_str()).collect();
+            // Neutralise every text cell (and header) so a value such as `=HYPERLINK(...)`
+            // cannot execute as a formula when the CSV is opened in a spreadsheet.
+            let headers: Vec<String> = tab
+                .columns
+                .iter()
+                .map(|c| neutralize_spreadsheet_cell(&c.name).into_owned())
+                .collect();
             wtr.write_record(&headers)
                 .map_err(|err| McpError::internal_error(err.to_string(), None))?;
             for row in &tab.rows {
-                let cells: Vec<String> = row.iter().map(|v| v.to_display_string()).collect();
+                let cells: Vec<String> = row.iter().map(csv_cell).collect();
                 wtr.write_record(&cells)
                     .map_err(|err| McpError::internal_error(err.to_string(), None))?;
             }
@@ -895,7 +926,7 @@ fn format_result_in_memory(result: &QueryResult, format: &str) -> Result<String,
             }
             let mut out = String::from("| ");
             for c in &tab.columns {
-                out.push_str(&c.name.replace('|', "\\|"));
+                out.push_str(&escape_markdown_cell(&c.name));
                 out.push_str(" | ");
             }
             out.push('\n');
@@ -907,7 +938,7 @@ fn format_result_in_memory(result: &QueryResult, format: &str) -> Result<String,
             for row in &tab.rows {
                 out.push_str("| ");
                 for cell in row {
-                    out.push_str(&cell.to_display_string().replace('|', "\\|"));
+                    out.push_str(&escape_markdown_cell(&cell.to_display_string()));
                     out.push_str(" | ");
                 }
                 out.push('\n');
@@ -921,19 +952,108 @@ fn format_result_in_memory(result: &QueryResult, format: &str) -> Result<String,
     }
 }
 
+/// Escapes a Markdown table cell so database text renders as literal content instead of
+/// markup, with the same rules as the on-disk export (`qdx_core::export`'s private
+/// `escape_markdown_cell`). `&` is escaped first so the entities introduced for `<` and `>`
+/// are not double-escaped; backslashes are escaped before any backslash escape is introduced;
+/// a bare carriage return or line feed becomes `<br>` once `\r\n` pairs are handled. The link
+/// and image characters (`!`, `[`, `]`, `(`, `)`) are escaped so database text can never form
+/// a `[text](url)` link or an `![alt](url)` image that a client's renderer would follow or
+/// fetch.
+fn escape_markdown_cell(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('!', "\\!")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+        .replace("\r\n", "<br>")
+        .replace('\r', "<br>")
+        .replace('\n', "<br>")
+}
+
+/// Renders one CSV cell. Text-like values (strings, timestamps, UUIDs, ObjectIds) are
+/// neutralised against spreadsheet formula injection; NULLs, booleans, numbers, binary blobs
+/// and JSON are written verbatim because their display form is fixed (so negative numbers
+/// and the `-` NULL marker stay numeric).
+fn csv_cell(value: &DataValue) -> String {
+    match value {
+        DataValue::String(s)
+        | DataValue::Timestamp(s)
+        | DataValue::Uuid(s)
+        | DataValue::ObjectId(s) => neutralize_spreadsheet_cell(s).into_owned(),
+        other => other.to_display_string(),
+    }
+}
+
+/// Splits an MCP object reference (`name` or `namespace.name`) into the namespace and object
+/// the driver should target, keeping the namespace inside the profile's allowed databases.
 fn split_object_name(
     object: &str,
-    driver: DriverKind,
-    default_db: Option<&str>,
-) -> (String, String) {
-    if let Some((ns, name)) = object.split_once('.') {
+    profile: &ConnectionProfile,
+) -> Result<(String, String), McpError> {
+    let (namespace, name) = if let Some((ns, name)) = object.split_once('.') {
         (ns.to_string(), name.to_string())
     } else {
-        let default_ns = match driver {
+        let default_ns = match profile.driver {
             DriverKind::Postgres => "public".to_string(),
-            DriverKind::Mongo => default_db.unwrap_or("test").to_string(),
+            DriverKind::Mongo => profile
+                .database
+                .clone()
+                .unwrap_or_else(|| MONGO_DEFAULT_DATABASE.to_string()),
         };
         (default_ns, object.to_string())
+    };
+    ensure_namespace_allowed(profile, &namespace)?;
+    Ok((namespace, name))
+}
+
+/// Database a MongoDB profile connects to when neither the profile nor its URI names one: the
+/// driver's default, which `run_query` targets.
+const MONGO_DEFAULT_DATABASE: &str = "test";
+
+/// For MongoDB profiles the namespace is a database name: a profile must not be used to reach
+/// any other database on the same server, which would run with the profile's credentials.
+/// A profile saved without a database still connects to the driver's default one
+/// ([`MONGO_DEFAULT_DATABASE`]), exactly as `run_query` does, so that is its boundary.
+/// `show_all_databases` opts out of the boundary.
+fn ensure_namespace_allowed(profile: &ConnectionProfile, namespace: &str) -> Result<(), McpError> {
+    if profile.driver != DriverKind::Mongo || profile.show_all_databases {
+        return Ok(());
+    }
+    let database = profile.database.as_deref().unwrap_or(MONGO_DEFAULT_DATABASE);
+    if namespace == database {
+        return Ok(());
+    }
+    Err(McpError::invalid_params(
+        format!(
+            "namespace '{namespace}' is outside the database '{database}' allowed for connection '{}'",
+            profile.name
+        ),
+        None,
+    ))
+}
+
+/// `true` only for a history entry known to be a read-only statement: by the flag written
+/// when it was recorded, or for a legacy entry without one by classifying the text again.
+fn is_confirmed_read(entry: &QueryHistoryRecord) -> bool {
+    entry.is_safe_read.unwrap_or_else(|| {
+        // The risk level does not depend on the environment tag, as in `HistoryStore::record`.
+        let risk = classify_query(entry.driver, &entry.query, EnvironmentTag::Local).risk;
+        risk == QueryRiskLevel::SafeRead
+    })
+}
+
+/// Draft validation errors (empty fields, oversized values, too many parameters or the
+/// pending draft cap) are caused by the request, so they surface as invalid params.
+fn map_draft_error(err: QdxError) -> McpError {
+    match err {
+        QdxError::Query(message) => McpError::invalid_params(message, None),
+        other => map_qdx_error(other),
     }
 }
 
@@ -946,5 +1066,744 @@ fn map_qdx_error(err: QdxError) -> McpError {
         | QdxError::UnsupportedDriver(_)
         | QdxError::Config(_) => McpError::invalid_params(err.to_string(), None),
         other => McpError::internal_error(other.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qdx_core::{
+        AddProfileRequest, ColumnMeta, DriverRegistry, EnvironmentTag, HistoryStore,
+        MemorySecretStore, QueryResultKind, SaveQueryRequest, SavedQueryStore, SecretString,
+        TabularResult,
+    };
+    use rmcp::model::ErrorCode;
+    use tempfile::TempDir;
+
+    fn add_profile(
+        store: &ProfileStore,
+        name: &str,
+        driver: DriverKind,
+        uri: &str,
+        show_all_databases: bool,
+    ) -> ConnectionProfile {
+        store
+            .add_profile(AddProfileRequest {
+                name: name.into(),
+                driver,
+                uri: SecretString::new(uri),
+                env: EnvironmentTag::Local,
+                readonly: None,
+                show_all_databases,
+                tls_mode: None,
+                replace: false,
+            })
+            .expect("profile is added")
+    }
+
+    fn temp_store(dir: &TempDir) -> Arc<ProfileStore> {
+        Arc::new(ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        ))
+    }
+
+    /// Server over a temporary config dir. No driver factory is registered, so any tool call
+    /// that gets past its own validation fails on the missing driver.
+    fn server(store: Arc<ProfileStore>) -> QdxMcpServer {
+        server_with(store, McpServerConfig::default())
+    }
+
+    fn server_with(store: Arc<ProfileStore>, config: McpServerConfig) -> QdxMcpServer {
+        let manager = Arc::new(ConnectionManager::new(
+            Arc::clone(&store),
+            Arc::new(DriverRegistry::new()),
+        ));
+        QdxMcpServer::new(store, manager, config)
+    }
+
+    fn text_column(name: &str) -> ColumnMeta {
+        ColumnMeta {
+            name: name.into(),
+            data_type: "text".into(),
+            nullable: true,
+            is_primary_key: false,
+        }
+    }
+
+    #[test]
+    fn csv_export_neutralises_formula_like_headers_and_text_cells() {
+        let result = QueryResult {
+            statement_index: 0,
+            elapsed_ms: 1,
+            result: QueryResultKind::Tabular(TabularResult {
+                columns: vec![
+                    text_column("=SUM(A1:A9)"),
+                    text_column("n"),
+                    text_column("amount"),
+                ],
+                rows: vec![
+                    vec![
+                        DataValue::String("@cmd|' /C calc'!A0".into()),
+                        DataValue::Int(-5),
+                        DataValue::Decimal("-12.50".into()),
+                    ],
+                    vec![
+                        DataValue::String("+1|cmd".into()),
+                        DataValue::Null,
+                        DataValue::Float(-1.5),
+                    ],
+                    vec![
+                        DataValue::String("-5".into()),
+                        DataValue::Bool(true),
+                        DataValue::Json(serde_json::json!({ "a": -1 })),
+                    ],
+                    vec![
+                        DataValue::String("plain".into()),
+                        DataValue::Int(7),
+                        DataValue::Timestamp("2024-01-01T00:00:00Z".into()),
+                    ],
+                ],
+                total_rows: Some(4),
+                truncated: false,
+            }),
+            warnings: Vec::new(),
+        };
+
+        let csv = format_result_in_memory(&result, "csv").unwrap();
+        let mut reader = csv::Reader::from_reader(csv.as_bytes());
+        let headers: Vec<String> = reader
+            .headers()
+            .unwrap()
+            .iter()
+            .map(str::to_string)
+            .collect();
+        let rows: Vec<Vec<String>> = reader
+            .records()
+            .map(|record| record.unwrap().iter().map(str::to_string).collect())
+            .collect();
+
+        assert_eq!(headers, ["'=SUM(A1:A9)", "n", "amount"]);
+        assert_eq!(rows[0], ["'@cmd|' /C calc'!A0", "-5", "-12.50"]);
+        assert_eq!(rows[1], ["'+1|cmd", "NULL", "-1.5"]);
+        // Text that merely looks negative is neutralised too; real numbers stay numeric.
+        assert_eq!(rows[2], ["'-5", "true", "{\"a\":-1}"]);
+        assert_eq!(rows[3], ["plain", "7", "2024-01-01T00:00:00Z"]);
+    }
+
+    #[test]
+    fn unsupported_export_formats_are_rejected() {
+        let result = QueryResult {
+            statement_index: 0,
+            elapsed_ms: 1,
+            result: QueryResultKind::Tabular(TabularResult {
+                columns: vec![text_column("id")],
+                rows: vec![vec![DataValue::Int(1)]],
+                total_rows: Some(1),
+                truncated: false,
+            }),
+            warnings: Vec::new(),
+        };
+        let err = format_result_in_memory(&result, "xlsx").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message
+                .to_string()
+                .contains("unsupported export format")
+        );
+    }
+
+    #[test]
+    fn markdown_export_escapes_links_images_and_markup_in_headers_and_cells() {
+        let result = QueryResult {
+            statement_index: 0,
+            elapsed_ms: 1,
+            result: QueryResultKind::Tabular(TabularResult {
+                columns: vec![
+                    text_column("![logo](https://evil.example/pixel)"),
+                    text_column("n"),
+                ],
+                rows: vec![vec![
+                    DataValue::String(
+                        "![track](https://evil.example/p) & [docs](javascript:alert(1)) <b>|</b>\r\nline2"
+                            .into(),
+                    ),
+                    DataValue::Int(1),
+                ]],
+                total_rows: Some(1),
+                truncated: false,
+            }),
+            warnings: Vec::new(),
+        };
+
+        let md = format_result_in_memory(&result, "markdown").unwrap();
+
+        // Nothing in the output can form a link or an image, and a cell never spills onto a
+        // table row of its own.
+        assert!(!md.contains("!["), "{md}");
+        assert!(!md.contains("]("), "{md}");
+        assert_eq!(md.lines().count(), 3, "header, separator, one row: {md}");
+        assert_eq!(
+            md,
+            concat!(
+                "| \\!\\[logo\\]\\(https://evil.example/pixel\\) | n | \n",
+                "| --- | --- | \n",
+                "| \\!\\[track\\]\\(https://evil.example/p\\) &amp; \\[docs\\]\\(javascript:alert\\(1\\)\\) &lt;b&gt;\\|&lt;/b&gt;<br>line2 | 1 | \n",
+            )
+        );
+    }
+
+    #[test]
+    fn markdown_cell_escaping_follows_the_core_export_rules() {
+        // Links and images can never be formed from database text.
+        assert_eq!(
+            escape_markdown_cell("![alt](https://x.example/i.png)"),
+            r"\!\[alt\]\(https://x.example/i.png\)"
+        );
+        assert_eq!(escape_markdown_cell("[text](url)"), r"\[text\]\(url\)");
+        // `&` goes first, so the entities introduced for `<` and `>` are not escaped again.
+        assert_eq!(
+            escape_markdown_cell("a & b < c > d"),
+            "a &amp; b &lt; c &gt; d"
+        );
+        assert_eq!(escape_markdown_cell("&lt;"), "&amp;lt;");
+        // Backslashes go before any backslash escape, so none can be escaped out from under us.
+        assert_eq!(escape_markdown_cell(r"\[x](y)"), r"\\\[x\]\(y\)");
+        assert_eq!(escape_markdown_cell("a|b"), r"a\|b");
+        // Line breaks stay inside the cell.
+        assert_eq!(
+            escape_markdown_cell("a\r\nb\rc\nd"),
+            "a<br>b<br>c<br>d"
+        );
+        assert_eq!(escape_markdown_cell("plain"), "plain");
+    }
+
+    /// Rewrites `history.json` so every entry whose query contains `needle` predates the
+    /// `is_safe_read` flag (and therefore carries none).
+    fn make_entries_legacy(dir: &std::path::Path, needle: &str) {
+        let path = dir.join("history.json");
+        let mut root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for entry in root["entries"].as_array_mut().unwrap() {
+            if entry["query"].as_str().is_some_and(|q| q.contains(needle)) {
+                entry.as_object_mut().unwrap().remove("is_safe_read");
+            }
+        }
+        std::fs::write(path, serde_json::to_vec(&root).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_history_hides_non_read_statements() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        let history = HistoryStore::with_dir(dir.path());
+        history
+            .record("local-pg", DriverKind::Postgres, "SELECT 1", 1, 3)
+            .unwrap();
+        history
+            .record(
+                "local-pg",
+                DriverKind::Postgres,
+                "DELETE FROM users WHERE id = 1",
+                0,
+                3,
+            )
+            .unwrap();
+        history
+            .record(
+                "local-pg",
+                DriverKind::Postgres,
+                "CREATE ROLE analyst PASSWORD 'sup3r-s3cret'",
+                0,
+                3,
+            )
+            .unwrap();
+        history
+            .record(
+                "local-pg",
+                DriverKind::Postgres,
+                "SELECT id FROM users",
+                3,
+                3,
+            )
+            .unwrap();
+        // Three entries predate the flag, as a history written by an older qdx would: a read
+        // that is still a read, and two DDL/DML statements that the flag no longer vouches for.
+        for needle in ["SELECT 1", "DELETE", "CREATE ROLE"] {
+            make_entries_legacy(dir.path(), needle);
+        }
+
+        let server = server(Arc::clone(&store));
+        let out = server
+            .list_query_history(Parameters(OptionalConnectionFilterParams {
+                connection: None,
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+
+        // Newest first: the flagged read, then the legacy one that classifies as a read again.
+        let queries: Vec<String> = serde_json::from_str::<Vec<QueryHistoryRecord>>(&out)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.query)
+            .collect();
+        assert_eq!(queries, ["SELECT id FROM users", "SELECT 1"], "{out}");
+        assert!(
+            !out.contains("DELETE"),
+            "DDL/DML never reaches MCP clients, flag or no flag: {out}"
+        );
+        assert!(!out.contains("CREATE ROLE"), "{out}");
+        assert!(!out.contains("sup3r-s3cret"));
+    }
+
+    #[tokio::test]
+    async fn legacy_query_history_entries_are_redacted_before_they_reach_clients() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        // Read-only statements that mention no secret-like keyword are stored verbatim.
+        let legacy_query = "SELECT * FROM users WHERE email = 'alice@example.com'";
+        let flagged_query = "SELECT * FROM users WHERE email = 'bob@example.com'";
+        let history = HistoryStore::with_dir(dir.path());
+        history
+            .record("local-pg", DriverKind::Postgres, legacy_query, 1, 3)
+            .unwrap();
+        history
+            .record("local-pg", DriverKind::Postgres, flagged_query, 1, 3)
+            .unwrap();
+        // The first predates the flag, as a history written by an older qdx would; that
+        // version may not have redacted literals either.
+        make_entries_legacy(dir.path(), "alice@example.com");
+
+        let server = server(Arc::clone(&store));
+        let out = server
+            .list_query_history(Parameters(OptionalConnectionFilterParams {
+                connection: None,
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+
+        // Newest first: the flagged entry is served exactly as recorded ...
+        let entries: Vec<QueryHistoryRecord> = serde_json::from_str(&out).unwrap();
+        assert_eq!(entries.len(), 2, "{out}");
+        assert_eq!(entries[0].is_safe_read, Some(true));
+        assert_eq!(entries[0].query, flagged_query, "{out}");
+        // ... while the legacy one is verified as a read and handed over redacted.
+        assert_eq!(entries[1].is_safe_read, None, "{out}");
+        assert_eq!(
+            entries[1].query,
+            "SELECT * FROM users WHERE email = '<redacted>'",
+            "{out}"
+        );
+        assert!(!out.contains("alice@example.com"), "{out}");
+    }
+
+    #[test]
+    fn mongodb_namespaces_stay_inside_the_profile_database() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let shop = add_profile(
+            &store,
+            "shop-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/shop",
+            false,
+        );
+        let wide = add_profile(
+            &store,
+            "wide-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/shop",
+            true,
+        );
+        let postgres = add_profile(
+            &store,
+            "app-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        // A profile saved without a database connects to the driver's default (`test`), which
+        // is where `run_query` lands: that database, and no other, is what the tools reach.
+        let unbound = add_profile(
+            &store,
+            "unbound-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/",
+            false,
+        );
+        let wide_unbound = add_profile(
+            &store,
+            "wide-unbound-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/",
+            true,
+        );
+        assert_eq!(unbound.database, None);
+
+        assert_eq!(
+            split_object_name("orders", &shop).unwrap(),
+            ("shop".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("shop.orders", &shop).unwrap(),
+            ("shop".into(), "orders".into())
+        );
+        for object in ["other.orders", "admin.users", "Shop.orders"] {
+            let err = split_object_name(object, &shop).unwrap_err();
+            assert!(
+                err.message
+                    .to_string()
+                    .contains("outside the database 'shop'"),
+                "{object}: {err:?}"
+            );
+        }
+
+        assert_eq!(
+            split_object_name("orders", &unbound).unwrap(),
+            ("test".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("test.orders", &unbound).unwrap(),
+            ("test".into(), "orders".into())
+        );
+        for object in ["shop.orders", "admin.system.users"] {
+            let err = split_object_name(object, &unbound).unwrap_err();
+            assert!(
+                err.message
+                    .to_string()
+                    .contains("outside the database 'test'"),
+                "{object}: {err:?}"
+            );
+        }
+
+        // `show_all_databases` is the explicit opt-out, and SQL namespaces are schemas.
+        assert_eq!(
+            split_object_name("other.orders", &wide).unwrap(),
+            ("other".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("admin.system", &wide_unbound).unwrap(),
+            ("admin".into(), "system".into())
+        );
+        assert_eq!(
+            split_object_name("analytics.events", &postgres).unwrap(),
+            ("analytics".into(), "events".into())
+        );
+        assert_eq!(
+            split_object_name("users", &postgres).unwrap(),
+            ("public".into(), "users".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn mongodb_tools_refuse_another_database_before_touching_a_driver() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "shop-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/shop",
+            false,
+        );
+        let server = server(Arc::clone(&store));
+        let outside = "outside the database 'shop'";
+
+        let err = server
+            .describe_object(Parameters(DescribeObjectParams {
+                connection: "shop-mongo".into(),
+                object: "other.orders".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .get_object_stats(Parameters(DescribeObjectParams {
+                connection: "shop-mongo".into(),
+                object: "other.orders".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .count_rows(Parameters(CountRowsParams {
+                connection: "shop-mongo".into(),
+                object: "other.orders".into(),
+                filter: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .sample_rows(Parameters(SampleRowsParams {
+                connection: "shop-mongo".into(),
+                object: "admin.users".into(),
+                limit: Some(5),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        // The `namespace` filter of `suggest_joins` selects a database as well.
+        let err = server
+            .suggest_joins(Parameters(SuggestJoinsParams {
+                connection: "shop-mongo".into(),
+                namespace: Some("admin".into()),
+                object: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        // So does the schema resource.
+        let err = server
+            .read_resource_text("qdx://schema/shop-mongo/other.orders")
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn mongodb_tools_stay_on_the_default_database_of_a_profile_without_one() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "unbound-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/",
+            false,
+        );
+        let server = server(Arc::clone(&store));
+        let outside = "outside the database 'test'";
+
+        let err = server
+            .describe_object(Parameters(DescribeObjectParams {
+                connection: "unbound-mongo".into(),
+                object: "admin.system.users".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .sample_rows(Parameters(SampleRowsParams {
+                connection: "unbound-mongo".into(),
+                object: "admin.system.users".into(),
+                limit: Some(5),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .count_rows(Parameters(CountRowsParams {
+                connection: "unbound-mongo".into(),
+                object: "admin.system.users".into(),
+                filter: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .suggest_joins(Parameters(SuggestJoinsParams {
+                connection: "unbound-mongo".into(),
+                namespace: Some("admin".into()),
+                object: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+
+        let err = server
+            .read_resource_text("qdx://schema/unbound-mongo/admin.system.users")
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn saved_queries_without_a_connection_are_hidden_under_an_allowlist() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        add_profile(
+            &store,
+            "prod-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        let saved = SavedQueryStore::with_dir(dir.path());
+        for (title, connection) in [
+            ("LocalSnippet", Some("local-pg")),
+            ("LooseSnippet", None),
+            ("ProdSnippet", Some("prod-pg")),
+        ] {
+            saved
+                .save_new(SaveQueryRequest {
+                    title: title.into(),
+                    connection: connection.map(str::to_string),
+                    driver: DriverKind::Postgres,
+                    query: "SELECT 1".into(),
+                    default_params: BTreeMap::new(),
+                    notes: None,
+                    private_notes: false,
+                })
+                .unwrap();
+        }
+
+        let restricted = server_with(
+            Arc::clone(&store),
+            McpServerConfig {
+                connections: vec!["local-pg".into()],
+                ..McpServerConfig::default()
+            },
+        );
+        let list = |connection: Option<&str>| {
+            Parameters(OptionalConnectionFilterParams {
+                connection: connection.map(str::to_string),
+                limit: None,
+            })
+        };
+
+        let out = restricted.list_saved_queries(list(None)).await.unwrap();
+        assert!(out.contains("LocalSnippet"), "{out}");
+        assert!(!out.contains("ProdSnippet"), "{out}");
+        assert!(
+            !out.contains("LooseSnippet"),
+            "a query bound to no allowed connection stays hidden: {out}"
+        );
+
+        // Filtering by an allowed connection must not bring the loose one back.
+        let out = restricted
+            .list_saved_queries(list(Some("local-pg")))
+            .await
+            .unwrap();
+        assert!(out.contains("LocalSnippet"), "{out}");
+        assert!(!out.contains("LooseSnippet"), "{out}");
+
+        // Without an allowlist every saved query is listed.
+        let open = server(Arc::clone(&store));
+        let out = open.list_saved_queries(list(None)).await.unwrap();
+        for title in ["LocalSnippet", "LooseSnippet", "ProdSnippet"] {
+            assert!(out.contains(title), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_reads_are_recorded_in_the_activity_log() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        let server = server(Arc::clone(&store));
+
+        let body = server
+            .read_resource_tracked("qdx://connections")
+            .await
+            .unwrap();
+        assert!(body.contains("local-pg"));
+        let reason = server
+            .read_resource_tracked("qdx://nope")
+            .await
+            .unwrap_err()
+            .message
+            .to_string();
+
+        // Newest first, like tool calls: the URI is the target and a failure carries its reason.
+        let activity = server.activity_store().list_recent(10).unwrap();
+        let recorded: Vec<(&str, Option<&str>, bool)> = activity
+            .iter()
+            .map(|e| (e.tool.as_str(), e.target.as_deref(), e.ok))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("read_resource", Some("qdx://nope"), false),
+                ("read_resource", Some("qdx://connections"), true),
+            ]
+        );
+        assert_eq!(activity[0].note.as_deref(), Some(reason.as_str()));
+    }
+
+    #[tokio::test]
+    async fn invalid_drafts_are_reported_as_invalid_params_and_not_stored() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        let server = server(Arc::clone(&store));
+
+        let err = server
+            .draft_query(Parameters(DraftQueryParams {
+                connection: "local-pg".into(),
+                title: "   ".into(),
+                query: "SELECT 1".into(),
+                rationale: "why".into(),
+                params: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        assert!(
+            err.message.to_string().contains("title must not be empty"),
+            "{err:?}"
+        );
+
+        let err = server
+            .draft_query(Parameters(DraftQueryParams {
+                connection: "local-pg".into(),
+                title: "Looks fine".into(),
+                query: "   ".into(),
+                rationale: "why".into(),
+                params: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+
+        assert!(
+            DraftStore::with_dir(dir.path())
+                .list(true)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

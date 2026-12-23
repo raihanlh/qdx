@@ -7,10 +7,108 @@ use qdx_core::{
     normalize_sql_where_clause, redact_secrets, validate_sql_statements, validate_sql_where_clause,
 };
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::{Client, Row, RowStream};
 
-use crate::decode::RawPgValue;
+use crate::decode::{RawPgValue, cap_cell_bytes, cell_bytes};
 use crate::explain::parse_pg_explain;
+
+/// Total decoded bytes one request may keep before the rest of its rows are dropped.
+pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Longest `String`, `Bytes` or `Json` cell kept; anything larger is cut down to this size.
+pub const MAX_CELL_BYTES: usize = 1024 * 1024;
+/// Most staged edits a single transaction applies.
+pub const MAX_STAGED_EDITS: usize = 500;
+
+/// Heap bytes one decoded row occupies: every cell's content plus its `DataValue` slot, so
+/// the budget tracks real memory rather than only the large payloads.
+fn decoded_row_bytes(cells: &[DataValue]) -> usize {
+    cells.iter().fold(0usize, |total, cell| {
+        total
+            .saturating_add(cell_bytes(cell))
+            .saturating_add(std::mem::size_of::<DataValue>())
+    })
+}
+
+/// Running memory budget for the rows of one request.
+#[derive(Debug)]
+struct ByteBudget {
+    remaining: usize,
+    /// A row was dropped because keeping it would have exceeded the budget.
+    exhausted: bool,
+    /// Cells cut down to [`MAX_CELL_BYTES`].
+    capped_cells: usize,
+}
+
+impl ByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            exhausted: false,
+            capped_cells: 0,
+        }
+    }
+
+    /// Charges `row_bytes`, or marks the budget exhausted (returning `false`) when the row
+    /// would not fit; the caller then stops fetching without keeping that row.
+    fn charge(&mut self, row_bytes: usize) -> bool {
+        match self.remaining.checked_sub(row_bytes) {
+            Some(left) => {
+                self.remaining = left;
+                true
+            }
+            None => {
+                self.exhausted = true;
+                false
+            }
+        }
+    }
+}
+
+/// Rows decoded from a running statement, measured as they arrived and before the row cap
+/// is applied.
+#[derive(Debug)]
+struct FetchedRows {
+    columns: Vec<ColumnMeta>,
+    rows: Vec<Vec<DataValue>>,
+    budget: ByteBudget,
+}
+
+impl FetchedRows {
+    /// Applies the row cap and spells out every reason the result is incomplete.
+    fn into_result(self, max_rows: usize) -> (TabularResult, Vec<String>) {
+        let mut warnings = Vec::new();
+        if self.budget.capped_cells > 0 {
+            warnings.push(format!(
+                "{} cell(s) exceeded the {} MiB per-cell limit and were truncated",
+                self.budget.capped_cells,
+                MAX_CELL_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.budget.exhausted {
+            warnings.push(format!(
+                "Result truncated at the {} MiB result-size limit; narrow the query",
+                MAX_RESULT_BYTES / (1024 * 1024)
+            ));
+        }
+        let row_truncated = self.rows.len() > max_rows;
+        if row_truncated {
+            warnings.push(format!("Result truncated at {max_rows} row limit"));
+        }
+
+        let take_count = self.rows.len().min(max_rows);
+        let rows = self.rows.into_iter().take(take_count).collect();
+        let truncated = self.budget.exhausted || row_truncated;
+        (
+            TabularResult {
+                columns: self.columns,
+                rows,
+                total_rows: (!truncated).then_some(u64::try_from(take_count).unwrap_or(u64::MAX)),
+                truncated,
+            },
+            warnings,
+        )
+    }
+}
 
 pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -88,19 +186,15 @@ pub async fn execute_query(
         }
 
         let rows_res = if can_use_server_cursor(stmt, policy.readonly) {
-            fetch_via_cursor(&tx, stmt, policy.max_rows).await
+            fetch_via_cursor(&tx, stmt, policy.max_rows, secret_to_redact).await
         } else {
-            fetch_bounded_stream(&tx, stmt, policy.max_rows).await
+            fetch_bounded_stream(&tx, stmt, policy.max_rows, secret_to_redact).await
         };
 
         match rows_res {
-            Ok(rows) => {
+            Ok(fetched) => {
                 let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let tabular = rows_to_tabular(&rows, policy.max_rows)?;
-                let mut warnings = Vec::new();
-                if tabular.truncated {
-                    warnings.push(format!("Result truncated at {} row limit", policy.max_rows));
-                }
+                let (tabular, warnings) = fetched.into_result(policy.max_rows);
                 results.push(QueryResult {
                     statement_index: ix,
                     elapsed_ms,
@@ -110,7 +204,7 @@ pub async fn execute_query(
             }
             Err(err) => {
                 let _ = tx.rollback().await;
-                return Err(scrub(err, secret_to_redact));
+                return Err(err);
             }
         }
     }
@@ -132,36 +226,113 @@ async fn fetch_via_cursor(
     tx: &tokio_postgres::Transaction<'_>,
     stmt: &str,
     max_rows: usize,
-) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+    secret_to_redact: &str,
+) -> Result<FetchedRows> {
     let body = stmt.trim().trim_end_matches(';').trim();
     let declare_sql = format!("DECLARE _qdx_cur NO SCROLL CURSOR FOR {body}");
-    tx.batch_execute(&declare_sql).await?;
+    tx.batch_execute(&declare_sql)
+        .await
+        .map_err(|err| scrub(err, secret_to_redact))?;
 
     let fetch_limit = max_rows.saturating_add(1).min(i32::MAX as usize);
     let fetch_sql = format!("FETCH FORWARD {fetch_limit} FROM _qdx_cur");
-    let rows_res = tx.query(&fetch_sql, &[]).await;
+    // `query_raw` streams the FETCH so every row is decoded and measured on arrival; the
+    // rest of the response is discarded by the driver once the budget stops the drain.
+    let fetched = match tx
+        .query_raw(&fetch_sql, std::iter::empty::<&(dyn ToSql + Sync)>())
+        .await
+    {
+        Ok(stream) => drain_rows(stream, max_rows, secret_to_redact).await,
+        Err(err) => Err(scrub(err, secret_to_redact)),
+    };
     let _ = tx.batch_execute("CLOSE _qdx_cur").await;
-    rows_res
+    fetched
 }
 
 async fn fetch_bounded_stream(
     tx: &tokio_postgres::Transaction<'_>,
     stmt: &str,
     max_rows: usize,
-) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
+    secret_to_redact: &str,
+) -> Result<FetchedRows> {
     let stream = tx
         .query_raw(stmt, std::iter::empty::<&(dyn ToSql + Sync)>())
-        .await?;
+        .await
+        .map_err(|err| scrub(err, secret_to_redact))?;
+    drain_rows(stream, max_rows, secret_to_redact).await
+}
+
+/// Decodes a streaming query row by row, capping oversized cells and charging each row
+/// against [`MAX_RESULT_BYTES`] before keeping it, and stopping at the first row that does
+/// not fit or at `max_rows + 1` rows (the extra one proves the row cap was hit).
+///
+/// Raw `Row` messages are never accumulated: each one is decoded and measured as it
+/// arrives, so at most a single row message is held unbudgeted at any time.
+async fn drain_rows(
+    stream: RowStream,
+    max_rows: usize,
+    secret_to_redact: &str,
+) -> Result<FetchedRows> {
     pin_mut!(stream);
     let cap = max_rows.saturating_add(1);
-    let mut rows = Vec::with_capacity(cap.min(256));
-    while let Some(row) = stream.try_next().await? {
-        rows.push(row);
-        if rows.len() >= cap {
+    let mut fetched = FetchedRows {
+        columns: Vec::new(),
+        rows: Vec::with_capacity(cap.min(256)),
+        budget: ByteBudget::new(MAX_RESULT_BYTES),
+    };
+    while let Some(row) = stream
+        .try_next()
+        .await
+        .map_err(|err| scrub(err, secret_to_redact))?
+    {
+        if fetched.rows.is_empty() {
+            fetched.columns = column_metas(&row);
+        }
+        let cells = decode_row(&row, &mut fetched.budget)?;
+        if !fetched.budget.charge(decoded_row_bytes(&cells)) {
+            break;
+        }
+        fetched.rows.push(cells);
+        if fetched.rows.len() >= cap {
             break;
         }
     }
-    Ok(rows)
+    Ok(fetched)
+}
+
+fn column_metas(row: &Row) -> Vec<ColumnMeta> {
+    row.columns()
+        .iter()
+        .map(|c| ColumnMeta {
+            name: c.name().to_string(),
+            data_type: c.type_().name().to_string(),
+            nullable: true,
+            is_primary_key: false,
+        })
+        .collect()
+}
+
+/// Decodes one wire row into cells already capped at [`MAX_CELL_BYTES`], recording how many
+/// of them had to be cut in `budget`.
+fn decode_row(row: &Row, budget: &mut ByteBudget) -> Result<Vec<DataValue>> {
+    let mut cells = Vec::with_capacity(row.len());
+    for col_ix in 0..row.len() {
+        let val: RawPgValue = row
+            .try_get(col_ix)
+            .map_err(|err| QdxError::Query(format!("column decode error: {err}")))?;
+        cells.push(kept_cell(val, budget));
+    }
+    Ok(cells)
+}
+
+/// Caps one decoded cell at [`MAX_CELL_BYTES`], counting it in `budget` when it had to be
+/// cut, whether that happened on the wire (see [`RawPgValue::truncated`]) or just here.
+fn kept_cell(val: RawPgValue, budget: &mut ByteBudget) -> DataValue {
+    let (cell, capped) = cap_cell_bytes(val.value, MAX_CELL_BYTES);
+    if capped || val.truncated {
+        budget.capped_cells += 1;
+    }
+    cell
 }
 
 fn strip_leading_sql_comments(mut s: &str) -> &str {
@@ -210,45 +381,6 @@ fn looks_like_row_returning(stmt: &str) -> bool {
         || upper.contains(" RETURNING ")
 }
 
-fn rows_to_tabular(rows: &[Row], max_rows: usize) -> Result<TabularResult> {
-    let truncated = rows.len() > max_rows;
-    let take_count = rows.len().min(max_rows);
-
-    let columns: Vec<ColumnMeta> = rows
-        .first()
-        .map(|row| {
-            row.columns()
-                .iter()
-                .map(|c| ColumnMeta {
-                    name: c.name().to_string(),
-                    data_type: c.type_().name().to_string(),
-                    nullable: true,
-                    is_primary_key: false,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut out_rows = Vec::with_capacity(take_count);
-    for row in rows.iter().take(take_count) {
-        let mut cells = Vec::with_capacity(row.len());
-        for col_ix in 0..row.len() {
-            let val: RawPgValue = row
-                .try_get(col_ix)
-                .map_err(|err| QdxError::Query(format!("column decode error: {err}")))?;
-            cells.push(val.0);
-        }
-        out_rows.push(cells);
-    }
-
-    Ok(TabularResult {
-        columns,
-        rows: out_rows,
-        total_rows: (!truncated).then_some(u64::try_from(take_count).unwrap_or(u64::MAX)),
-        truncated,
-    })
-}
-
 pub async fn browse_object(
     client: &mut Client,
     req: &BrowseRequest,
@@ -283,11 +415,9 @@ pub async fn browse_object(
     .await
     .map_err(|err| scrub(err, secret_to_redact))?;
 
-    let rows = fetch_bounded_stream(&tx, &built.sql, effective_limit)
-        .await
-        .map_err(|err| scrub(err, secret_to_redact))?;
-
-    let tabular = rows_to_tabular(&rows, effective_limit)?;
+    let fetched = fetch_bounded_stream(&tx, &built.sql, effective_limit, secret_to_redact)
+        .await?;
+    let (tabular, warnings) = fetched.into_result(effective_limit);
     tx.rollback()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
@@ -296,7 +426,7 @@ pub async fn browse_object(
         statement_index: 0,
         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         result: QueryResultKind::Tabular(tabular),
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -360,11 +490,21 @@ pub async fn apply_staged_edits(
             summary: "No staged edits to apply".into(),
         });
     }
+    check_edit_count(edits)?;
 
     let tx = client
         .transaction()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
+    // Every statement and lock wait in this transaction is bounded by the policy timeout,
+    // like the read paths: a row locked by another session cannot pin the pooled
+    // connection and its backend indefinitely.
+    tx.batch_execute(&format!(
+        "SET LOCAL statement_timeout = '{ms}ms'; SET LOCAL lock_timeout = '{ms}ms'",
+        ms = policy.timeout_ms
+    ))
+    .await
+    .map_err(|err| scrub(err, secret_to_redact))?;
 
     let mut total_affected = 0u64;
     for edit in edits {
@@ -460,10 +600,13 @@ pub async fn apply_staged_edits(
             })
             .collect();
 
-        let affected = tx
-            .execute(&sql, &params)
-            .await
-            .map_err(|err| scrub(err, secret_to_redact))?;
+        let affected = match tx.execute(&sql, &params).await {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(scrub(err, secret_to_redact));
+            }
+        };
         total_affected = total_affected.saturating_add(affected);
     }
 
@@ -479,6 +622,18 @@ pub async fn apply_staged_edits(
             total_affected
         ),
     })
+}
+
+/// Rejects an edit list longer than [`MAX_STAGED_EDITS`] before any transaction is opened,
+/// so one request cannot keep a pooled connection busy with an unbounded run of statements.
+fn check_edit_count(edits: &[StagedEdit]) -> Result<()> {
+    if edits.len() > MAX_STAGED_EDITS {
+        return Err(QdxError::Query(format!(
+            "too many staged edits: {} exceeds the limit of {MAX_STAGED_EDITS} per transaction",
+            edits.len()
+        )));
+    }
+    Ok(())
 }
 
 pub async fn count_rows(
@@ -557,5 +712,172 @@ mod tests {
             "INSERT INTO t VALUES (1) RETURNING id",
             false
         ));
+    }
+
+    fn fetched(budget: ByteBudget, rows: Vec<Vec<DataValue>>) -> FetchedRows {
+        FetchedRows {
+            columns: Vec::new(),
+            rows,
+            budget,
+        }
+    }
+
+    fn text_row(bytes: usize) -> Vec<DataValue> {
+        vec![DataValue::String("x".repeat(bytes))]
+    }
+
+    #[test]
+    fn byte_budget_stops_at_the_first_row_that_does_not_fit() {
+        let slot = std::mem::size_of::<DataValue>();
+        let mut budget = ByteBudget::new(1_000);
+
+        assert!(budget.charge(decoded_row_bytes(&text_row(400))));
+        assert!(budget.charge(decoded_row_bytes(&text_row(400))));
+        assert_eq!(budget.remaining, 1_000 - 2 * (400 + slot));
+        assert!(!budget.exhausted);
+
+        // The row that would cross the limit is not kept and never goes negative.
+        assert!(!budget.charge(decoded_row_bytes(&text_row(400))));
+        assert!(budget.exhausted);
+        assert!(budget.remaining > 0, "the overflowing row is not charged");
+    }
+
+    #[test]
+    fn byte_budget_accepts_a_row_that_exactly_fills_it() {
+        let row_bytes = decoded_row_bytes(&text_row(64));
+        let mut budget = ByteBudget::new(row_bytes);
+        assert!(budget.charge(row_bytes));
+        assert_eq!(budget.remaining, 0);
+        assert!(!budget.exhausted);
+    }
+
+    #[test]
+    fn decoded_row_bytes_counts_payloads_and_cell_slots() {
+        let slot = std::mem::size_of::<DataValue>();
+        let cells = vec![
+            DataValue::Null,
+            DataValue::Int(7),
+            DataValue::String("abcd".into()),
+            DataValue::Bytes(vec![0; 10]),
+        ];
+        assert_eq!(decoded_row_bytes(&cells), 4 * slot + 14);
+        assert_eq!(decoded_row_bytes(&[]), 0);
+    }
+
+    #[test]
+    fn a_cell_cut_on_the_wire_is_counted_like_one_capped_after_decoding() {
+        let mut budget = ByteBudget::new(1_000);
+        let on_wire = RawPgValue {
+            value: DataValue::Bytes(vec![7; MAX_CELL_BYTES]),
+            truncated: true,
+        };
+        // Already within the limit when it arrives, so nothing more is cut, yet it is reported.
+        assert_eq!(
+            kept_cell(on_wire, &mut budget),
+            DataValue::Bytes(vec![7; MAX_CELL_BYTES])
+        );
+
+        let after_decode = RawPgValue {
+            value: DataValue::Bytes(vec![7; MAX_CELL_BYTES + 1]),
+            truncated: false,
+        };
+        let DataValue::Bytes(kept) = kept_cell(after_decode, &mut budget) else {
+            panic!("a bytes cell must stay bytes");
+        };
+        assert_eq!(kept.len(), MAX_CELL_BYTES);
+        assert!(kept.capacity() <= MAX_CELL_BYTES, "{}", kept.capacity());
+
+        kept_cell(
+            RawPgValue {
+                value: DataValue::String("fits".into()),
+                truncated: false,
+            },
+            &mut budget,
+        );
+        assert_eq!(budget.capped_cells, 2, "only the cells that were cut are counted");
+    }
+
+    #[test]
+    fn result_reports_the_row_cap_and_keeps_the_extra_row_out() {
+        let (result, warnings) = fetched(ByteBudget::new(1_000), vec![text_row(1), text_row(1)])
+            .into_result(1);
+        assert!(result.truncated);
+        assert_eq!(result.total_rows, None);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(warnings, ["Result truncated at 1 row limit"]);
+    }
+
+    #[test]
+    fn result_reports_an_exhausted_byte_budget_even_below_the_row_cap() {
+        let mut budget = ByteBudget::new(8);
+        assert!(!budget.charge(1_024));
+        let (result, warnings) = fetched(budget, vec![text_row(1)]).into_result(100);
+
+        assert!(result.truncated);
+        assert_eq!(result.total_rows, None);
+        assert_eq!(result.rows.len(), 1, "rows kept before the budget ran out survive");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("16 MiB result-size limit"), "{warnings:?}");
+    }
+
+    #[test]
+    fn result_reports_every_truncation_reason_together() {
+        let mut budget = ByteBudget::new(0);
+        budget.capped_cells = 3;
+        assert!(!budget.charge(1));
+        let (result, warnings) = fetched(budget, vec![text_row(1), text_row(1)]).into_result(1);
+
+        assert!(result.truncated);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("3 cell(s) exceeded the 1 MiB per-cell limit"));
+        assert!(warnings[1].contains("16 MiB result-size limit"));
+        assert!(warnings[2].contains("1 row limit"));
+    }
+
+    #[test]
+    fn an_untruncated_result_carries_no_warnings() {
+        let (result, warnings) = fetched(ByteBudget::new(1_000), vec![text_row(1), text_row(1)])
+            .into_result(10);
+        assert!(!result.truncated);
+        assert_eq!(result.total_rows, Some(2));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn byte_limits_are_the_documented_sizes() {
+        assert_eq!(MAX_RESULT_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_CELL_BYTES, 1024 * 1024);
+        assert_eq!(MAX_STAGED_EDITS, 500);
+    }
+
+    fn edit() -> StagedEdit {
+        StagedEdit {
+            id: uuid::Uuid::nil(),
+            namespace: "public".into(),
+            container: "users".into(),
+            primary_key: vec![("id".into(), DataValue::Int(1))],
+            column: "name".into(),
+            old_value: DataValue::Null,
+            new_value: DataValue::String("Ada".into()),
+        }
+    }
+
+    #[test]
+    fn staged_edits_up_to_the_limit_are_accepted() {
+        assert!(check_edit_count(&[]).is_ok());
+        let edits: Vec<StagedEdit> = (0..MAX_STAGED_EDITS).map(|_| edit()).collect();
+        assert!(check_edit_count(&edits).is_ok());
+    }
+
+    #[test]
+    fn staged_edits_above_the_limit_are_rejected() {
+        let edits: Vec<StagedEdit> = (0..=MAX_STAGED_EDITS).map(|_| edit()).collect();
+        let err = check_edit_count(&edits).expect_err("one edit too many must be rejected");
+        let too_many = MAX_STAGED_EDITS + 1;
+        let expected_tail = format!("exceeds the limit of {MAX_STAGED_EDITS}");
+        assert_eq!(
+            err.to_string(),
+            format!("query error: too many staged edits: {too_many} {expected_tail} per transaction")
+        );
     }
 }

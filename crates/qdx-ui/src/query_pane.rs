@@ -20,11 +20,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative,
 };
 use qdx_core::{
-    DataValue, DriverKind, EnvironmentTag, ForeignKeyInfo, QueryClassification, QueryResultKind,
-    QueryRiskLevel, SchemaTree, classify_query, extract_named_params, format_query,
+    DataValue, DriverKind, EnvironmentTag, ForeignKeyInfo, ObjectSchema, QueryClassification,
+    QueryResultKind, QueryRiskLevel, SchemaTree, classify_query, extract_named_params,
+    format_query,
 };
 
-use crate::model::{ResultSubTab, TabKind, ViewMode, WorkspaceTab, query_templates};
+use crate::model::{
+    ResultSubTab, TabKind, ViewMode, WorkspaceTab, query_templates, quote_pg_ident,
+};
 use crate::results_grid::{
     MAX_JSON_CARDS, QueryTableDelegate, prepare_json_documents, render_cached_json_documents,
     render_empty_state, render_explain_plan, render_results_loading,
@@ -646,46 +649,11 @@ impl QueryPaneView {
         tab: &WorkspaceTab,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let mut chips: Vec<(String, String)> = Vec::new();
-        match tab.driver {
-            DriverKind::Postgres => {
-                if let Some(schema) = &tab.object_schema {
-                    for fk in &schema.foreign_keys {
-                        let label =
-                            format!("+ JOIN {}.{}", fk.referenced_table, fk.referenced_column);
-                        let snippet = format!(
-                            "JOIN \"{}\".\"{}\" ON \"{}\".\"{}\" = \"{}\".\"{}\"",
-                            fk.referenced_schema,
-                            fk.referenced_table,
-                            schema.name,
-                            fk.column,
-                            fk.referenced_table,
-                            fk.referenced_column
-                        );
-                        chips.push((label, snippet));
-                    }
-                }
-            }
-            DriverKind::Mongo => {
-                if let Some(tree) = &self.schema_tree {
-                    for ns in &tree.namespaces {
-                        for cont in &ns.containers {
-                            if chips.len() >= 4 {
-                                break;
-                            }
-                            let label = format!("+ $lookup {}", cont.name);
-                            let snippet = format!(
-                                "{{\n  \"$lookup\": {{\n    \"from\": \"{}\",\n    \"localField\": \"{}_id\",\n    \"foreignField\": \"_id\",\n    \"as\": \"{}\"\n  }}\n}}",
-                                cont.name,
-                                cont.name.trim_end_matches('s'),
-                                cont.name
-                            );
-                            chips.push((label, snippet));
-                        }
-                    }
-                }
-            }
-        }
+        let chips = build_join_hints(
+            tab.driver,
+            tab.object_schema.as_deref(),
+            self.schema_tree.as_deref(),
+        );
 
         if chips.is_empty() {
             return None;
@@ -1007,6 +975,62 @@ impl QueryPaneView {
             )
             .into_any_element()
     }
+}
+
+/// Join-hint chips offered for the active tab: `(chip label, inserted snippet)`.
+///
+/// Every server-supplied name is quoted before it reaches the editor: PostgreSQL identifiers
+/// double any embedded `"` and MongoDB names are JSON-serialized, so a crafted catalog name can
+/// never terminate the identifier/string literal and inject statements or pipeline stages.
+#[must_use]
+fn build_join_hints(
+    driver: DriverKind,
+    object_schema: Option<&ObjectSchema>,
+    schema_tree: Option<&SchemaTree>,
+) -> Vec<(String, String)> {
+    let mut chips: Vec<(String, String)> = Vec::new();
+    match driver {
+        DriverKind::Postgres => {
+            if let Some(schema) = object_schema {
+                for fk in &schema.foreign_keys {
+                    let label = format!("+ JOIN {}.{}", fk.referenced_table, fk.referenced_column);
+                    let snippet = format!(
+                        "JOIN {}.{} ON {}.{} = {}.{}",
+                        quote_pg_ident(&fk.referenced_schema),
+                        quote_pg_ident(&fk.referenced_table),
+                        quote_pg_ident(&schema.name),
+                        quote_pg_ident(&fk.column),
+                        quote_pg_ident(&fk.referenced_table),
+                        quote_pg_ident(&fk.referenced_column)
+                    );
+                    chips.push((label, snippet));
+                }
+            }
+        }
+        DriverKind::Mongo => {
+            if let Some(tree) = schema_tree {
+                for ns in &tree.namespaces {
+                    for cont in &ns.containers {
+                        if chips.len() >= 4 {
+                            break;
+                        }
+                        let label = format!("+ $lookup {}", cont.name);
+                        let snippet = serde_json::to_string_pretty(&serde_json::json!({
+                            "$lookup": {
+                                "from": &cont.name,
+                                "localField": format!("{}_id", cont.name.trim_end_matches('s')),
+                                "foreignField": "_id",
+                                "as": &cont.name
+                            }
+                        }))
+                        .unwrap_or_default();
+                        chips.push((label, snippet));
+                    }
+                }
+            }
+        }
+    }
+    chips
 }
 
 impl Render for QueryPaneView {
@@ -1492,3 +1516,99 @@ impl Render for QueryPaneView {
 
 #[allow(dead_code)]
 fn _fk_check(_: &ForeignKeyInfo) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qdx_core::{ContainerKind, ContainerNode, NamespaceKind, NamespaceNode};
+
+    #[test]
+    fn postgres_join_hints_double_embedded_quotes() {
+        let schema = ObjectSchema {
+            namespace: "public".into(),
+            name: "orders".into(),
+            kind: ContainerKind::Table,
+            fields: Vec::new(),
+            primary_key: Vec::new(),
+            foreign_keys: vec![
+                ForeignKeyInfo {
+                    name: "orders_user_fk".into(),
+                    column: "user_id".into(),
+                    referenced_schema: "public".into(),
+                    referenced_table: "users".into(),
+                    referenced_column: "id".into(),
+                },
+                ForeignKeyInfo {
+                    name: "crafted".into(),
+                    column: "user_id".into(),
+                    referenced_schema: "pub\"lic".into(),
+                    referenced_table: "users\"; DROP TABLE orders; --".into(),
+                    referenced_column: "id".into(),
+                },
+            ],
+            indexes: Vec::new(),
+            estimated_rows: None,
+            sampled_docs: None,
+        };
+
+        let hints = build_join_hints(DriverKind::Postgres, Some(&schema), None);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].0, "+ JOIN users.id");
+        assert_eq!(
+            hints[0].1,
+            "JOIN \"public\".\"users\" ON \"orders\".\"user_id\" = \"users\".\"id\""
+        );
+        // The crafted name is still one quoted identifier: its `"` is doubled, so it cannot
+        // close the identifier and append `; DROP TABLE orders; --` as a statement.
+        assert_eq!(
+            hints[1].1,
+            "JOIN \"pub\"\"lic\".\"users\"\"; DROP TABLE orders; --\" ON \"orders\".\"user_id\" = \"users\"\"; DROP TABLE orders; --\".\"id\""
+        );
+        // Every `"` in the snippet is part of a pair, so no identifier is left unclosed.
+        assert_eq!(hints[1].1.matches('"').count() % 2, 0);
+
+        // Without a loaded schema (query tabs) no hint is offered.
+        assert!(build_join_hints(DriverKind::Postgres, None, None).is_empty());
+    }
+
+    #[test]
+    fn mongo_lookup_hints_serialize_collection_names_as_json_strings() {
+        let tree = SchemaTree {
+            namespaces: vec![NamespaceNode {
+                name: "app".into(),
+                kind: NamespaceKind::Database,
+                containers: vec![
+                    ContainerNode {
+                        name: "users".into(),
+                        kind: ContainerKind::Collection,
+                        estimated_rows: Some(3),
+                    },
+                    ContainerNode {
+                        name: "orders\", \"foreignField\": \"x".into(),
+                        kind: ContainerKind::Collection,
+                        estimated_rows: Some(4),
+                    },
+                ],
+            }],
+        };
+
+        let hints = build_join_hints(DriverKind::Mongo, None, Some(&tree));
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].0, "+ $lookup users");
+        let clean: serde_json::Value = serde_json::from_str(&hints[0].1).unwrap();
+        assert_eq!(clean["$lookup"]["from"], "users");
+        assert_eq!(clean["$lookup"]["localField"], "user_id");
+        assert_eq!(clean["$lookup"]["foreignField"], "_id");
+        assert_eq!(clean["$lookup"]["as"], "users");
+
+        // A collection name carrying quotes stays a single JSON string: the document still
+        // parses and `foreignField` keeps its intended value instead of being overridden.
+        let crafted: serde_json::Value = serde_json::from_str(&hints[1].1).unwrap();
+        assert_eq!(
+            crafted["$lookup"]["from"],
+            "orders\", \"foreignField\": \"x"
+        );
+        assert_eq!(crafted["$lookup"]["foreignField"], "_id");
+        assert_eq!(crafted["$lookup"]["as"], "orders\", \"foreignField\": \"x");
+    }
+}

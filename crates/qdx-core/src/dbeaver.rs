@@ -43,6 +43,9 @@ pub struct DbeaverConnectionCandidate {
     pub has_saved_password: bool,
     pub show_all_databases: bool,
     pub tls_mode: TlsMode,
+    /// `false` when data-sources.json carried no SSL setting and `tls_mode` is the fail-closed
+    /// default for `env` (reported as a warning when the connection is imported).
+    pub tls_mode_explicit: bool,
     pub selected: bool,
 }
 
@@ -209,7 +212,7 @@ pub fn discover_dbeaver_workspace(path_override: Option<&Path>) -> Result<Dbeave
             })
             .unwrap_or(false);
         let suggested_profile_name = slugify_profile_name(&name, conn_id);
-        let tls_mode = detect_dbeaver_tls_mode(cfg);
+        let (tls_mode, tls_mode_explicit) = detect_dbeaver_tls_mode(cfg, env);
 
         let uri_template = if let Some(kind) = driver_kind {
             if port.is_none() {
@@ -246,6 +249,7 @@ pub fn discover_dbeaver_workspace(path_override: Option<&Path>) -> Result<Dbeave
             has_saved_password,
             show_all_databases,
             tls_mode,
+            tls_mode_explicit,
             selected: driver_kind.is_some(),
         });
     }
@@ -336,7 +340,15 @@ pub fn import_dbeaver_candidates(
             tls_mode: Some(tls_mode),
             replace,
         }) {
-            Ok(_) => report.imported.push(profile_name),
+            Ok(_) => {
+                if !candidate.tls_mode_explicit {
+                    report.warnings.push(format!(
+                        "{profile_name}: no TLS setting found in DBeaver; imported with tls_mode '{}' (edit the profile if this server does not support TLS)",
+                        tls_mode
+                    ));
+                }
+                report.imported.push(profile_name);
+            }
             Err(err) => report.skipped.push((profile_name, err.to_string())),
         }
     }
@@ -374,13 +386,17 @@ fn parse_ssl_mode_str(raw: &str) -> Option<TlsMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "disable" => Some(TlsMode::Disable),
         "prefer" | "allow" => Some(TlsMode::Prefer),
-        "require" | "verify-ca" => Some(TlsMode::Require),
-        "verify-full" | "verify_full" => Some(TlsMode::VerifyFull),
+        "require" => Some(TlsMode::Require),
+        // qdx has no CA-only level: never downgrade a verifying mode to the unauthenticated
+        // `Require`, always take the stricter `VerifyFull`.
+        "verify-ca" | "verify_ca" | "verify-full" | "verify_full" => Some(TlsMode::VerifyFull),
         _ => None,
     }
 }
 
-fn detect_dbeaver_tls_mode(cfg: &Value) -> TlsMode {
+/// TLS mode explicitly configured on a DBeaver connection, or `None` when data-sources.json
+/// carries no SSL setting for it.
+fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
     if let Some(handlers) = cfg.get("handlers").and_then(Value::as_object) {
         for key in [
             "ssl",
@@ -399,11 +415,11 @@ fn detect_dbeaver_tls_mode(cfg: &Value) -> TlsMode {
                             .and_then(Value::as_str)
                             .and_then(parse_ssl_mode_str)
                         {
-                            return mode;
+                            return Some(mode);
                         }
                     }
                 }
-                return TlsMode::Require;
+                return Some(TlsMode::Require);
             }
         }
     }
@@ -415,26 +431,39 @@ fn detect_dbeaver_tls_mode(cfg: &Value) -> TlsMode {
                 .and_then(Value::as_str)
                 .and_then(parse_ssl_mode_str)
             {
-                return mode;
+                return Some(mode);
             }
         }
         if let Some(ssl) = props.get("ssl") {
             if ssl.as_bool() == Some(true)
                 || ssl.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
             {
-                return TlsMode::Require;
+                return Some(TlsMode::Require);
             }
             if ssl.as_bool() == Some(false)
                 || ssl
                     .as_str()
                     .is_some_and(|s| s.eq_ignore_ascii_case("false"))
             {
-                return TlsMode::Disable;
+                return Some(TlsMode::Disable);
             }
         }
     }
 
-    TlsMode::Prefer
+    None
+}
+
+/// TLS mode an imported DBeaver connection is saved with, plus whether DBeaver configured it
+/// explicitly. A connection without any SSL setting takes the fail-closed default for `env`
+/// (`VerifyFull` for prod, `Require` otherwise) instead of the opportunistic `Prefer`, which
+/// is only imported when DBeaver explicitly says so.
+fn detect_dbeaver_tls_mode(cfg: &Value, env: EnvironmentTag) -> (TlsMode, bool) {
+    let explicit = explicit_dbeaver_tls_mode(cfg);
+    let is_explicit = explicit.is_some();
+    (
+        explicit.unwrap_or_else(|| TlsMode::default_for_env(env)),
+        is_explicit,
+    )
 }
 
 fn detect_environment(conn_type: &str, name: &str, host: &str) -> EnvironmentTag {
@@ -760,9 +789,21 @@ mod tests {
         .unwrap();
         assert_eq!(report.imported, vec!["app-stg"]);
         assert_eq!(report.skipped.len(), 1);
+        // The DBeaver connection has no SSL setting: it is imported fail-closed and reported.
+        assert_eq!(
+            report.warnings,
+            vec![
+                "app-stg: no TLS setting found in DBeaver; imported with tls_mode 'require' (edit the profile if this server does not support TLS)".to_string()
+            ]
+        );
 
         let resolved = store.resolve_secret("app-stg").unwrap();
         assert!(resolved.expose().contains("postgres:db_secret_pw@"));
+        assert_eq!(
+            store.get_profile("app-stg").unwrap().tls_mode,
+            TlsMode::Require
+        );
+        assert!(resolved.expose().ends_with("?sslmode=require"));
 
         let on_disk = fs::read_to_string(store.manifest_path()).unwrap();
         assert!(!on_disk.contains("db_secret_pw"));
@@ -804,7 +845,17 @@ mod tests {
         assert!(!discovery.credentials_readable);
         assert!(discovery.credentials_note.is_some());
         assert_eq!(discovery.candidates[0].env, EnvironmentTag::Prod);
-        assert_eq!(discovery.candidates[0].tls_mode, TlsMode::Prefer);
+        // No SSL setting in DBeaver: a prod-tagged import fails closed instead of `prefer`.
+        assert_eq!(discovery.candidates[0].tls_mode, TlsMode::VerifyFull);
+        assert!(!discovery.candidates[0].tls_mode_explicit);
+        assert!(
+            discovery.candidates[0]
+                .uri_template
+                .as_deref()
+                .is_some_and(|u| u.ends_with("?tls=true")),
+            "{:?}",
+            discovery.candidates[0].uri_template
+        );
     }
 
     #[test]
@@ -847,6 +898,50 @@ mod tests {
                         "database": "app",
                         "handlers": { "ssl": { "enabled": true } }
                     }
+                },
+                "prod-ssl-verify-ca": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-ssl-verify-ca",
+                    "configuration": {
+                        "type": "prod",
+                        "host": "db.internal",
+                        "database": "app",
+                        "handlers": {
+                            "postgre_ssl": {
+                                "enabled": true,
+                                "properties": { "ssl.mode": "verify-ca" }
+                            }
+                        }
+                    }
+                },
+                "prod-ssl-prefer": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-ssl-prefer",
+                    "configuration": {
+                        "type": "prod",
+                        "host": "db.internal",
+                        "database": "app",
+                        "properties": { "sslmode": "prefer" }
+                    }
+                },
+                "dev-default": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "dev-default",
+                    "configuration": { "type": "dev", "host": "db.internal", "database": "app" }
+                },
+                "dev-ssl-disabled": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "dev-ssl-disabled",
+                    "configuration": {
+                        "type": "dev",
+                        "host": "db.internal",
+                        "database": "app",
+                        "properties": { "ssl": false }
+                    }
                 }
             }
         });
@@ -858,16 +953,149 @@ mod tests {
 
         let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
         let find = |name: &str| {
-            discovery
+            let candidate = discovery
                 .candidates
                 .iter()
                 .find(|c| c.name == name)
-                .unwrap()
-                .tls_mode
+                .unwrap();
+            (
+                candidate.env,
+                candidate.tls_mode,
+                candidate.tls_mode_explicit,
+            )
         };
-        assert_eq!(find("prod-default"), TlsMode::Prefer);
-        assert_eq!(find("prod-ssl-verify"), TlsMode::VerifyFull);
-        assert_eq!(find("prod-ssl-enabled"), TlsMode::Require);
+        // No SSL setting: fail closed with the environment default instead of `prefer`.
+        assert_eq!(find("prod-default"), (EnvironmentTag::Prod, TlsMode::VerifyFull, false));
+        assert_eq!(find("dev-default"), (EnvironmentTag::Development, TlsMode::Require, false));
+
+        // Explicit DBeaver settings are reproduced, never downgraded.
+        assert_eq!(find("prod-ssl-verify"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
+        assert_eq!(find("prod-ssl-verify-ca"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
+        assert_eq!(find("prod-ssl-enabled"), (EnvironmentTag::Prod, TlsMode::Require, true));
+        assert_eq!(find("prod-ssl-prefer"), (EnvironmentTag::Prod, TlsMode::Prefer, true));
+        assert_eq!(find("dev-ssl-disabled"), (EnvironmentTag::Development, TlsMode::Disable, true));
+    }
+
+    #[test]
+    fn dbeaver_ssl_mode_strings_never_downgrade_verify_ca_to_require() {
+        assert_eq!(parse_ssl_mode_str("verify-ca"), Some(TlsMode::VerifyFull));
+        assert_eq!(parse_ssl_mode_str("verify_ca"), Some(TlsMode::VerifyFull));
+        assert_eq!(parse_ssl_mode_str(" Verify-Full "), Some(TlsMode::VerifyFull));
+        assert_eq!(parse_ssl_mode_str("verify_full"), Some(TlsMode::VerifyFull));
+        assert_eq!(parse_ssl_mode_str("require"), Some(TlsMode::Require));
+        assert_eq!(parse_ssl_mode_str("prefer"), Some(TlsMode::Prefer));
+        assert_eq!(parse_ssl_mode_str("allow"), Some(TlsMode::Prefer));
+        assert_eq!(parse_ssl_mode_str("disable"), Some(TlsMode::Disable));
+        assert_eq!(parse_ssl_mode_str("whatever"), None);
+
+        // The same mapping applies when the value comes from a connection configuration.
+        let cfg = serde_json::json!({ "properties": { "sslmode": "verify-ca" } });
+        assert_eq!(
+            detect_dbeaver_tls_mode(&cfg, EnvironmentTag::Local),
+            (TlsMode::VerifyFull, true)
+        );
+    }
+
+    #[test]
+    fn dbeaver_connections_without_ssl_setting_fail_closed_per_environment() {
+        let no_ssl = serde_json::json!({ "host": "db.internal", "database": "app" });
+        assert_eq!(
+            detect_dbeaver_tls_mode(&no_ssl, EnvironmentTag::Prod),
+            (TlsMode::VerifyFull, false)
+        );
+        assert_eq!(
+            detect_dbeaver_tls_mode(&no_ssl, EnvironmentTag::Staging),
+            (TlsMode::Require, false)
+        );
+        assert_eq!(
+            detect_dbeaver_tls_mode(&no_ssl, EnvironmentTag::Development),
+            (TlsMode::Require, false)
+        );
+        assert_eq!(
+            detect_dbeaver_tls_mode(&no_ssl, EnvironmentTag::Local),
+            (TlsMode::Require, false)
+        );
+
+        // A disabled SSL handler is not an explicit setting either.
+        let disabled_handler =
+            serde_json::json!({ "handlers": { "ssl": { "enabled": false, "properties": { "sslmode": "verify-full" } } } });
+        assert_eq!(
+            detect_dbeaver_tls_mode(&disabled_handler, EnvironmentTag::Prod),
+            (TlsMode::VerifyFull, false)
+        );
+
+        let explicit_prefer =
+            serde_json::json!({ "properties": { "sslmode": "prefer" } });
+        assert_eq!(
+            detect_dbeaver_tls_mode(&explicit_prefer, EnvironmentTag::Prod),
+            (TlsMode::Prefer, true)
+        );
+    }
+
+    #[test]
+    fn import_warns_only_for_connections_without_explicit_tls() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+
+        let data_sources = serde_json::json!({
+            "connections": {
+                "pg-plain": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "plain-pg",
+                    "configuration": { "host": "localhost", "database": "app", "user": "app" }
+                },
+                "pg-secure": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "secure-pg",
+                    "configuration": {
+                        "host": "localhost",
+                        "database": "app",
+                        "user": "app",
+                        "properties": { "sslmode": "verify-full" }
+                    }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        let store = ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+
+        let report = import_dbeaver_candidates(
+            &store,
+            &discovery,
+            &["pg-plain".into(), "pg-secure".into()],
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(report.imported.len(), 2);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].starts_with("plain-pg: no TLS setting found in DBeaver"));
+        assert!(report.warnings[0].contains("tls_mode 'require'"));
+        assert_eq!(
+            store.resolve_secret("plain-pg").unwrap().expose(),
+            "postgres://app@localhost:5432/app?sslmode=require"
+        );
+        assert_eq!(
+            store.get_profile("secure-pg").unwrap().tls_mode,
+            TlsMode::VerifyFull
+        );
+        assert_eq!(
+            store.resolve_secret("secure-pg").unwrap().expose(),
+            "postgres://app@localhost:5432/app?sslmode=verify-full"
+        );
     }
 
     #[test]

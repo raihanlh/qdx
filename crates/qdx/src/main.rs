@@ -73,7 +73,11 @@ fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
                     insecure_skip_verify,
                     timeout_ms,
                 ))?;
-                println!("ok ({})", health.version);
+                // `version` is reported by whichever host answered the probe.
+                println!(
+                    "ok ({})",
+                    qdx_cli::format::sanitize_terminal_text(&health.version)
+                );
                 return Ok(());
             }
         }
@@ -134,7 +138,9 @@ fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
                 bind: args.bind,
                 tls,
                 allow_insecure_http: args.allow_insecure_http,
-                allow_port_fallback: true,
+                // Opt-in: a busy port is an error unless the operator explicitly accepts the
+                // daemon moving (clients keep the configured URL and its bearer API key).
+                allow_port_fallback: args.allow_port_fallback,
                 exposed_connections: args.connections,
                 default_max_rows: args.max_rows.max(1),
                 default_timeout_ms: args.timeout_ms.max(100),
@@ -192,32 +198,43 @@ fn map_client(c: McpClientArg) -> McpClientTarget {
     }
 }
 
+/// Formats a fatal error for stderr with terminal control characters escaped, so text chosen
+/// by a remote host or database server (embedded in the error message) cannot smuggle escape
+/// sequences into the operator's terminal. Line breaks are kept.
+fn error_message(err: impl std::fmt::Display) -> String {
+    format!(
+        "error: {}",
+        qdx_cli::format::sanitize_terminal_text(&err.to_string())
+    )
+}
+
+/// Prints `err` through [`error_message`] and exits the process with `code`.
+fn exit_with_error(err: impl std::fmt::Display, code: i32) -> ! {
+    eprintln!("{}", error_message(err));
+    std::process::exit(code);
+}
+
 fn main() {
     let cli = Cli::parse();
 
     if let Some(Commands::Serve(args)) = cli.command {
         if let Err(err) = run_serve(args) {
             let code = err.exit_code();
-            eprintln!("error: {err}");
-            std::process::exit(code);
+            exit_with_error(err, code);
         }
         return;
     }
 
     let (store, manager) = match build_core() {
         Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(2);
-        }
+        Err(err) => exit_with_error(err, 2),
     };
 
     match cli.command {
         None => {
             #[cfg(feature = "desktop")]
             if let Err(err) = qdx_ui::run_desktop(store, manager) {
-                eprintln!("error: {err}");
-                std::process::exit(1);
+                exit_with_error(err, 1);
             }
             #[cfg(not(feature = "desktop"))]
             {
@@ -248,8 +265,8 @@ fn main() {
                             println!("qdx MCP was not configured in {}.", target.display_name())
                         }
                         Err(err) => {
-                            eprintln!("error: {err}");
-                            std::process::exit(err.exit_code());
+                            let code = err.exit_code();
+                            exit_with_error(err, code);
                         }
                     }
                 } else {
@@ -269,14 +286,21 @@ fn main() {
                         }
                     };
                     match install_client(target, &endpoint) {
-                        Ok(path) => println!(
-                            "Installed qdx MCP configuration for {} at {}",
-                            target.display_name(),
-                            path.display()
-                        ),
+                        Ok(outcome) => {
+                            println!(
+                                "Installed qdx MCP configuration for {} at {}",
+                                target.display_name(),
+                                outcome.path.display()
+                            );
+                            // Warnings (e.g. a plaintext bearer token copy in the client
+                            // config) go to stderr so stdout stays parseable.
+                            for notice in &outcome.notices {
+                                eprintln!("warning: {notice}");
+                            }
+                        }
                         Err(err) => {
-                            eprintln!("error: {err}");
-                            std::process::exit(err.exit_code());
+                            let code = err.exit_code();
+                            exit_with_error(err, code);
                         }
                     }
                 }
@@ -304,7 +328,9 @@ fn main() {
                 default_max_rows: args.max_rows,
                 default_timeout_ms: args.timeout_ms,
                 auto_generate_token: !args.no_auto_token,
-                allow_port_fallback: true,
+                // Opt-in: installed client configs carry the configured port plus the bearer
+                // token, so a busy port is an error instead of silently moving the daemon.
+                allow_port_fallback: args.allow_port_fallback,
                 transport,
             };
 
@@ -317,8 +343,7 @@ fn main() {
             };
             if let Err(err) = rt.block_on(run_mcp_server(config, store, manager)) {
                 let code = err.exit_code();
-                eprintln!("error: {err}");
-                std::process::exit(code);
+                exit_with_error(err, code);
             }
         }
         Some(other) => {
@@ -334,9 +359,27 @@ fn main() {
             };
             if let Err(err) = rt.block_on(qdx_cli::run_cli(other, &store, &manager)) {
                 let code = err.exit_code();
-                eprintln!("error: {err}");
-                std::process::exit(code);
+                exit_with_error(err, code);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_message_escapes_terminal_control_sequences_from_remote_text() {
+        // A remote host or database server can choose the text embedded in an error.
+        let err = QdxError::Query(
+            "remote said: \x1b[2Kforged\x1b]52;c;ZXZpbA==\x07 next\rline".to_string(),
+        );
+        assert_eq!(
+            error_message(err),
+            r"error: query error: remote said: \x1b[2Kforged\x1b]52;c;ZXZpbA==\x07 next\x0dline"
+        );
+        // Benign text, including line breaks, is unchanged.
+        assert_eq!(error_message("plain\nmulti-line"), "error: plain\nmulti-line");
     }
 }

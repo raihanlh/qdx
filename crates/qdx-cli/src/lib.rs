@@ -11,17 +11,18 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qdx_core::{
     AddProfileRequest, AddRemoteHostRequest, ApiKeyStore, BrowseRequest, ConnectionManager,
-    CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, DraftStatus, DraftStore,
-    DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore, QdxError,
-    QueryRiskLevel, RemoteHostStore, Result, SanitizedProfile, SecretString, TlsMode,
-    UpdateApiKeyRequest, classify_query, discover_dbeaver_workspace, hash_api_key,
-    import_dbeaver_candidates, substitute_named_params,
+    ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT,
+    DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
+    ProfileStore, QdxError, QueryDraft, QueryRiskLevel, RemoteHostStore, Result,
+    SanitizedProfile, SecretString, TlsMode, UpdateApiKeyRequest, classify_query,
+    discover_dbeaver_workspace, hash_api_key, import_dbeaver_candidates, substitute_named_params,
 };
 
 use crate::format::{
-    ExportFormat, OutputFormat, SimpleFormat, write_api_keys, write_created_api_key,
-    write_dbeaver_discovery, write_drafts, write_explain_plan, write_object_schema, write_profiles,
-    write_query_results, write_remote_sync_results, write_remotes, write_schema_tree,
+    ExportFormat, OutputFormat, SimpleFormat, sanitize_terminal_text, write_api_keys,
+    write_created_api_key, write_dbeaver_discovery, write_dbeaver_import_report, write_drafts,
+    write_explain_plan, write_object_schema, write_profiles, write_query_results,
+    write_remote_sync_results, write_remotes, write_schema_tree,
 };
 
 /// `qdx` — Universal database workbench, CLI, and MCP server.
@@ -108,6 +109,11 @@ pub struct ServeArgs {
     /// Bind address when running without `--config` (default `127.0.0.1:28431`).
     #[arg(long, env = "QDX_SERVER_BIND", default_value_t = default_serve_bind())]
     pub bind: SocketAddr,
+    /// Allow binding the next free port when the configured one is busy. Off by default:
+    /// clients keep sending their API key to the configured port, so refuse to start instead
+    /// of silently moving the daemon.
+    #[arg(long)]
+    pub allow_port_fallback: bool,
     /// Enable self-signed TLS (or custom TLS with `--tls-cert` / `--tls-key`).
     #[arg(long)]
     pub tls: bool,
@@ -261,7 +267,7 @@ pub enum DraftCmd {
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
-    /// Execute a reviewed query draft manually (prompts on dangerous queries; exits 3 non-interactively).
+    /// Execute a reviewed query draft manually (shows the rendered statement; prompts on dangerous queries; exits 3 non-interactively).
     Run {
         /// Draft ID (e.g. `draft-a1b2c3d4`).
         id: String,
@@ -476,6 +482,11 @@ pub struct McpArgs {
     /// Bind address for Streamable HTTP transport (localhost 127.0.0.1:28430 by default).
     #[arg(long, default_value = "127.0.0.1:28430")]
     pub bind: SocketAddr,
+    /// Allow binding the next free port when the configured one is busy. Off by default:
+    /// installed client configs point at the configured port with the bearer token, so refuse
+    /// to start instead of silently moving the daemon.
+    #[arg(long)]
+    pub allow_port_fallback: bool,
     /// Enable self-signed TLS for remote Streamable HTTP MCP connections.
     #[arg(long)]
     pub tls: bool,
@@ -582,22 +593,7 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                         !no_passwords,
                         replace,
                     )?;
-                    writeln!(
-                        stdout,
-                        "Imported {} connection(s) from DBeaver ({} skipped).",
-                        report.imported.len(),
-                        report.skipped.len()
-                    )?;
-                    for name in &report.imported {
-                        writeln!(stdout, "  + {name}")?;
-                    }
-                    for (name, reason) in &report.skipped {
-                        writeln!(stdout, "  - {name}: {reason}")?;
-                    }
-                    for warn in &report.warnings {
-                        writeln!(stdout, "Warning: {warn}")?;
-                    }
-                    Ok(())
+                    write_dbeaver_import_report(stdout, &report)
                 }
             },
             ConnectionsCmd::List {
@@ -640,10 +636,13 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                     let secret = store.resolve_secret(&name)?;
                     manager.test_profile(&profile, &secret).await?
                 };
+                // `driver_version` is reported by the database server or remote host.
                 writeln!(
                     stdout,
                     "Connected to '{}' ({}) in {} ms",
-                    profile.name, health.driver_version, health.latency_ms
+                    profile.name,
+                    sanitize_terminal_text(&health.driver_version),
+                    health.latency_ms
                 )?;
                 Ok(())
             }
@@ -764,8 +763,10 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                         .collect();
                     let rendered = substitute_named_params(&draft.query, &param_map);
                     let classification = classify_query(profile.driver, &rendered, profile.env);
+                    let is_safe_read = classification.risk == QueryRiskLevel::SafeRead;
+                    let policy = draft_execution_policy(&profile, is_safe_read);
 
-                    if classification.risk != QueryRiskLevel::SafeRead && !yes {
+                    if !is_safe_read && !yes {
                         if !interactive {
                             return Err(QdxError::ReadOnlyViolation(format!(
                                 "draft '{}' is classified as {} and requires interactive confirmation (re-run in a terminal or pass --yes)",
@@ -773,6 +774,9 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                                 classification.risk.label()
                             )));
                         }
+                        // The operator approves the statement that actually runs, not just the
+                        // classifier's label: show the rendered SQL and its parameter values.
+                        write_draft_preview(stdout, &draft, &profile, &rendered)?;
                         writeln!(
                             stdout,
                             "Warning: draft '{}' targets '{}' ({}) [{}]",
@@ -782,7 +786,7 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                             classification.risk.label()
                         )?;
                         for h in &classification.hazards {
-                            writeln!(stdout, "  - {}", h.message)?;
+                            writeln!(stdout, "  - {}", sanitize_terminal_text(&h.message))?;
                         }
                         if classification.requires_typed_confirmation {
                             write!(stdout, "Type '{}' to confirm execution: ", profile.name)?;
@@ -801,9 +805,12 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                                 "confirmation cancelled or did not match".into(),
                             ));
                         }
+                    } else if matches!(format, OutputFormat::Table) {
+                        // Nothing to confirm, but human-readable output still records exactly
+                        // which statement ran (machine-readable formats stay parseable).
+                        write_draft_preview(stdout, &draft, &profile, &rendered)?;
                     }
 
-                    let policy = ExecutionPolicy::for_profile(&profile, true, None, None);
                     let driver = manager.get_or_connect(&profile.name).await?;
                     let results = driver.execute_query(&rendered, &policy).await?;
                     let _ = drafts.set_status(&draft.id, DraftStatus::Executed);
@@ -963,9 +970,12 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                     writeln!(
                         stdout,
                         "Saved remote host '{}' ({}).",
-                        added.name, added.url
+                        added.name,
+                        sanitize_terminal_text(&added.url)
                     )?;
                     if manager.remote_store().is_some() {
+                        // Discovered connection names and the discovery error are supplied by
+                        // the remote host, so both are escaped.
                         match manager.sync_remote(&added.name).await {
                             Ok(res) => {
                                 writeln!(
@@ -979,7 +989,7 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                                         stdout,
                                         "  - {}/{} ({}, env={}, readonly={})",
                                         added.name,
-                                        c.name,
+                                        sanitize_terminal_text(&c.name),
                                         c.driver.display_name(),
                                         c.env,
                                         c.readonly
@@ -989,7 +999,8 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                             Err(err) => {
                                 writeln!(
                                     stdout,
-                                    "Warning: remote saved, but initial discovery failed: {err}"
+                                    "Warning: remote saved, but initial discovery failed: {}",
+                                    sanitize_terminal_text(&err.to_string())
                                 )?;
                             }
                         }
@@ -1023,10 +1034,35 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                     let imported = remote_store.import_yaml(&yaml, replace)?;
                     writeln!(
                         stdout,
-                        "Imported {} remote host(s) into {}.",
+                        "Imported {} remote host(s) into {}:",
                         imported.len(),
                         remote_store.manifest_path().display()
                     )?;
+                    // Spell out every destination and the credential that will be presented to
+                    // it, so a shared `remotes.yaml` never makes the operator send a key to a
+                    // host they have not seen.
+                    for r in &imported {
+                        let auth = if let Some(env_name) = &r.api_key_env {
+                            format!("api_key_env: {env_name}")
+                        } else if r.secret_key.is_some() {
+                            "vault key kept from the existing same-origin entry".to_string()
+                        } else {
+                            "no credential".to_string()
+                        };
+                        writeln!(
+                            stdout,
+                            "  - {} -> {} ({})",
+                            sanitize_terminal_text(&r.name),
+                            sanitize_terminal_text(&r.url),
+                            auth
+                        )?;
+                    }
+                    if !imported.is_empty() {
+                        writeln!(
+                            stdout,
+                            "Review these destinations: 'qdx connections list' and 'qdx remotes sync' send each remote's API key to its URL."
+                        )?;
+                    }
                     Ok(())
                 }
                 RemotesCmd::Export { output } => {
@@ -1061,6 +1097,53 @@ pub fn split_object_name(
         };
         (default_ns, object.to_string())
     }
+}
+
+/// Execution policy for a reviewed draft. A draft the classifier rates as a read always runs in
+/// a database-enforced read-only transaction (the same guard as `qdx query` without
+/// `--allow-write`), so a SELECT with side effects can never commit unconfirmed. Anything else
+/// runs write-enabled, but only after the operator confirmed the rendered statement.
+fn draft_execution_policy(profile: &ConnectionProfile, is_safe_read: bool) -> ExecutionPolicy {
+    ExecutionPolicy::for_profile(profile, !is_safe_read, None, None)
+}
+
+/// Prints the exact statement a draft will execute (after parameter substitution) together
+/// with its parameter values, so the confirmation that follows is an informed one. Agent- or
+/// database-supplied text is escaped so it cannot forge the surrounding output.
+fn write_draft_preview<W: Write>(
+    writer: &mut W,
+    draft: &QueryDraft,
+    profile: &ConnectionProfile,
+    rendered: &str,
+) -> io::Result<()> {
+    writeln!(
+        writer,
+        "Draft '{}' (\"{}\") will run on '{}' ({}):",
+        draft.id,
+        sanitize_terminal_text(&draft.title),
+        profile.name,
+        profile.env
+    )?;
+    writeln!(writer, "  --- statement ---")?;
+    let statement = sanitize_terminal_text(rendered);
+    for line in statement.lines() {
+        writeln!(writer, "  | {line}")?;
+    }
+    writeln!(writer, "  --- end of statement ---")?;
+    if !draft.params.is_empty() {
+        writeln!(writer, "  Parameters:")?;
+        for (name, value) in &draft.params {
+            // The name is agent-supplied too: unescaped it could move the cursor over the
+            // statement block above and replace what the operator is asked to approve.
+            writeln!(
+                writer,
+                "    {} = {}",
+                sanitize_terminal_text(name),
+                sanitize_terminal_text(value)
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads a single line (up to `\n` or EOF) from an arbitrary `Read` stream so interactive
@@ -1526,5 +1609,352 @@ mod tests {
         let exported = String::from_utf8(exp_out).unwrap();
         assert!(exported.contains("prod:"));
         assert!(!exported.contains("qdx_ak_demo_secret"));
+    }
+
+    #[test]
+    fn port_fallback_is_opt_in_for_serve_and_mcp_http_daemons() {
+        let serve = Cli::try_parse_from(["qdx", "serve"]).unwrap();
+        assert!(matches!(
+            serve.command,
+            Some(Commands::Serve(ServeArgs {
+                allow_port_fallback: false,
+                ..
+            }))
+        ));
+        let serve = Cli::try_parse_from(["qdx", "serve", "--allow-port-fallback"]).unwrap();
+        assert!(matches!(
+            serve.command,
+            Some(Commands::Serve(ServeArgs {
+                allow_port_fallback: true,
+                ..
+            }))
+        ));
+
+        let mcp = Cli::try_parse_from(["qdx", "mcp", "--transport", "http"]).unwrap();
+        assert!(matches!(
+            mcp.command,
+            Some(Commands::Mcp(McpArgs {
+                allow_port_fallback: false,
+                ..
+            }))
+        ));
+        let mcp = Cli::try_parse_from(["qdx", "mcp", "--transport", "http", "--allow-port-fallback"])
+            .unwrap();
+        assert!(matches!(
+            mcp.command,
+            Some(Commands::Mcp(McpArgs {
+                allow_port_fallback: true,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn draft_execution_policy_keeps_safe_reads_read_only_and_confirmed_writes_read_write() {
+        let now = Utc::now();
+        let mut profile = ConnectionProfile {
+            name: "prod-pg".into(),
+            driver: DriverKind::Postgres,
+            env: EnvironmentTag::Prod,
+            readonly: false,
+            show_all_databases: false,
+            host: "db.internal".into(),
+            port: Some(5432),
+            database: None,
+            username: None,
+            tls_mode: TlsMode::Require,
+            secret_key: "prod-pg".into(),
+            remote: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // A draft the classifier rates as a read executes under a database-enforced
+        // read-only transaction even on a read-write profile.
+        assert!(draft_execution_policy(&profile, true).readonly);
+        // Anything else may write once the operator confirmed the rendered statement.
+        assert!(!draft_execution_policy(&profile, false).readonly);
+
+        profile.readonly = true;
+        assert!(draft_execution_policy(&profile, false).readonly);
+    }
+
+    /// Shared fixture: a read-write local profile `dev-pg` served by a registry with no
+    /// driver, so draft execution stops right after the preview / confirmation steps.
+    fn draft_fixture(
+        dir: &std::path::Path,
+    ) -> (Arc<ProfileStore>, Arc<ConnectionManager>, DraftStore) {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(ProfileStore::with_path_and_secrets(
+            dir.join("connections.toml"),
+            secrets,
+        ));
+        store
+            .add_profile(AddProfileRequest {
+                name: "dev-pg".into(),
+                driver: DriverKind::Postgres,
+                uri: SecretString::new("postgres://dev:pw@localhost:5432/app"),
+                env: EnvironmentTag::Local,
+                readonly: Some(false),
+                show_all_databases: false,
+                tls_mode: None,
+                replace: false,
+            })
+            .unwrap();
+        let manager = Arc::new(ConnectionManager::new(
+            store.clone(),
+            Arc::new(DriverRegistry::new()),
+        ));
+        (store, manager, DraftStore::with_dir(dir))
+    }
+
+    fn draft_run(id: &str, format: OutputFormat, yes: bool) -> Commands {
+        Commands::Draft {
+            action: DraftCmd::Run {
+                id: id.into(),
+                format,
+                yes,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_run_shows_rendered_statement_and_params_before_prompting() {
+        let dir = TempDir::new().unwrap();
+        let (store, manager, drafts) = draft_fixture(dir.path());
+        let profile = store.get_profile("dev-pg").unwrap();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("since".to_string(), "'2024-01-01'".to_string());
+        params.insert("owner".to_string(), "'team-a\x1b[2K'".to_string());
+        let draft = drafts
+            .create(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "Cleanup\x1b[2K old logs".into(),
+                    query: "DELETE FROM logs\n  WHERE ts < :since AND owner = :owner".into(),
+                    params,
+                    rationale: "cleanup".into(),
+                },
+            )
+            .unwrap();
+
+        let mut out = Vec::new();
+        let err = run_cli_with_io(
+            draft_run(&draft.id, OutputFormat::Table, false),
+            &store,
+            &manager,
+            &mut Cursor::new(b"no\n"),
+            &mut out,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+
+        let text = String::from_utf8(out).unwrap();
+        // The statement that will actually run (after parameter substitution) is shown
+        // before the warning and the prompt, never after.
+        let statement = text.find("| DELETE FROM logs\n").expect("rendered statement");
+        let params_at = text.find("Parameters:").expect("parameter values");
+        let warning = text.find("Warning: draft '").expect("warning line");
+        let prompt = text.find("to confirm execution: ").expect("prompt");
+        assert!(
+            statement < params_at && params_at < warning && warning < prompt,
+            "{text}"
+        );
+        assert!(text.contains("|   WHERE ts < '2024-01-01' AND owner = 'team-a\\x1b[2K'\n"));
+        assert!(text.contains("--- end of statement ---\n  Parameters:\n"));
+        assert!(text.contains("owner = 'team-a\\x1b[2K'\n"));
+        assert!(text.contains("since = '2024-01-01'\n"));
+        // Agent-supplied text never reaches the terminal as a raw escape sequence.
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(text.contains(&format!(
+            "Draft '{}' (\"Cleanup\\x1b[2K old logs\") will run on 'dev-pg' (local):\n",
+            draft.id
+        )));
+    }
+
+    #[test]
+    fn draft_preview_escapes_agent_supplied_parameter_names() {
+        let now = Utc::now();
+        let profile = ConnectionProfile {
+            name: "dev-pg".into(),
+            driver: DriverKind::Postgres,
+            env: EnvironmentTag::Local,
+            readonly: false,
+            show_all_databases: false,
+            host: "localhost".into(),
+            port: Some(5432),
+            database: Some("app".into()),
+            username: None,
+            tls_mode: TlsMode::Require,
+            secret_key: "dev-pg".into(),
+            remote: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // A name that tries to move the cursor up and erase the statement block the operator
+        // is asked to approve. `DraftStore::create` rejects such names, but the preview must
+        // not depend on that: drafts are loaded from disk / MCP input.
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "\x1b[3A\x1b[2KDELETE FROM users WHERE 1=1 --".to_string(),
+            "'x'".to_string(),
+        );
+        params.insert("owner".to_string(), "'team-a\x1b[2K'".to_string());
+        let draft = QueryDraft {
+            id: "draft-1".into(),
+            connection: "dev-pg".into(),
+            title: "Cleanup".into(),
+            query: "DELETE FROM logs WHERE owner = :owner".into(),
+            params,
+            rationale: "cleanup".into(),
+            risk: QueryRiskLevel::Mutating,
+            hazards: Vec::new(),
+            requires_typed_confirmation: false,
+            status: DraftStatus::Pending,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mut buf = Vec::new();
+        write_draft_preview(
+            &mut buf,
+            &draft,
+            &profile,
+            "DELETE FROM logs WHERE owner = 'team-a'",
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+
+        assert_eq!(
+            text,
+            concat!(
+                "Draft 'draft-1' (\"Cleanup\") will run on 'dev-pg' (local):\n",
+                "  --- statement ---\n",
+                "  | DELETE FROM logs WHERE owner = 'team-a'\n",
+                "  --- end of statement ---\n",
+                "  Parameters:\n",
+                r"    \x1b[3A\x1b[2KDELETE FROM users WHERE 1=1 -- = 'x'",
+                "\n",
+                "    owner = 'team-a\\x1b[2K'\n",
+            )
+        );
+        for raw in ["\x1b", "\r"] {
+            assert!(!text.contains(raw), "raw control sequence leaked: {raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_run_shows_the_statement_for_table_output_and_keeps_json_clean() {
+        let dir = TempDir::new().unwrap();
+        let (store, manager, drafts) = draft_fixture(dir.path());
+        let profile = store.get_profile("dev-pg").unwrap();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("since".to_string(), "'2024-01-01'".to_string());
+        let draft = drafts
+            .create(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "Inspect logs".into(),
+                    query: "SELECT *\n  FROM logs WHERE ts < :since".into(),
+                    params,
+                    rationale: "inspect".into(),
+                },
+            )
+            .unwrap();
+
+        // A read-rated draft runs without a prompt; table output still records the exact
+        // statement that was sent (execution itself fails: no driver is registered).
+        let mut table_out = Vec::new();
+        run_cli_with_io(
+            draft_run(&draft.id, OutputFormat::Table, false),
+            &store,
+            &manager,
+            &mut Cursor::new(b""),
+            &mut table_out,
+            false,
+        )
+        .await
+        .unwrap_err();
+        let text = String::from_utf8(table_out).unwrap();
+        assert!(text.contains("will run on 'dev-pg' (local):\n"), "{text}");
+        assert!(text.contains("| SELECT *\n"), "{text}");
+        assert!(text.contains("|   FROM logs WHERE ts < '2024-01-01'\n"), "{text}");
+        assert!(!text.contains("to confirm execution"), "{text}");
+
+        // Machine-readable formats are not prefixed with the human-facing preview.
+        for format in [OutputFormat::Json, OutputFormat::Jsonl, OutputFormat::Csv] {
+            let mut out = Vec::new();
+            run_cli_with_io(
+                draft_run(&draft.id, format, false),
+                &store,
+                &manager,
+                &mut Cursor::new(b""),
+                &mut out,
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(out.is_empty(), "{format:?} output was polluted");
+        }
+    }
+
+    #[tokio::test]
+    async fn remotes_import_lists_urls_and_api_key_env_names() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            secrets,
+        ));
+        let manager = Arc::new(ConnectionManager::new(
+            store.clone(),
+            Arc::new(DriverRegistry::new()),
+        ));
+        let file = dir.path().join("team.yaml");
+        std::fs::write(
+            &file,
+            "version: 1\n\
+             remotes:\n\
+             \x20 team:\n\
+             \x20   url: https://team.internal:28431\n\
+             \x20   api_key_env: QDX_REMOTE_TEAM_KEY\n\
+             \x20 ci:\n\
+             \x20   url: https://ci.internal:28431/\n\
+             \x20   api_key_env: QDX_REMOTE_CI_KEY\n\
+             \x20   insecure_skip_verify: true\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        run_cli_with_io(
+            Commands::Remotes {
+                action: RemotesCmd::Import {
+                    file,
+                    replace: false,
+                },
+            },
+            &store,
+            &manager,
+            &mut Cursor::new(b""),
+            &mut out,
+            false,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(text.contains("Imported 2 remote host(s) into "), "{text}");
+        // Every destination and the credential that will be sent to it are spelled out.
+        assert!(
+            text.contains("  - team -> https://team.internal:28431 (api_key_env: QDX_REMOTE_TEAM_KEY)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  - ci -> https://ci.internal:28431 (api_key_env: QDX_REMOTE_CI_KEY)\n"),
+            "{text}"
+        );
+        assert!(text.contains("send each remote's API key to its URL"), "{text}");
     }
 }

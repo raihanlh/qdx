@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -318,6 +319,96 @@ fn format_cell_text(value: &DataValue, null_repr: NullRepresentation) -> String 
     }
 }
 
+/// Returns `true` when a spreadsheet would evaluate `value` as a formula: it starts with a
+/// tab or carriage return, or its first non-whitespace character is `=`, `+`, `-` or `@`.
+fn leads_with_formula_trigger(value: &str) -> bool {
+    match value.chars().next() {
+        Some('\t' | '\r') => true,
+        _ => value
+            .chars()
+            .find(|ch| !ch.is_ascii_whitespace())
+            .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@')),
+    }
+}
+
+/// Returns `true` when `value` contains a carriage return that is not part of a `\r\n` pair.
+fn has_bare_carriage_return(value: &str) -> bool {
+    value
+        .match_indices('\r')
+        .any(|(idx, _)| !value[idx + 1..].starts_with('\n'))
+}
+
+/// Neutralises spreadsheet formula injection and row smuggling in a CSV/TSV cell.
+///
+/// Cells whose first non-whitespace character is `=`, `+`, `-` or `@` (or that start with a
+/// tab or carriage return) are prefixed with an apostrophe so Excel, Sheets and LibreOffice
+/// treat them as literal text. Bare carriage returns, which the delimited writer does not
+/// quote, are replaced with a space so a cell cannot smuggle in an extra spreadsheet row;
+/// `\r\n` pairs are kept. The input is returned unchanged (borrowed) when nothing needs
+/// neutralising.
+#[must_use]
+pub fn neutralize_spreadsheet_cell(value: &str) -> Cow<'_, str> {
+    let needs_prefix = leads_with_formula_trigger(value);
+    if !needs_prefix && !has_bare_carriage_return(value) {
+        return Cow::Borrowed(value);
+    }
+
+    let mut out = String::with_capacity(value.len() + 1);
+    if needs_prefix {
+        out.push('\'');
+    }
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() != Some(&'\n') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Returns `true` when `s` is a strict plain decimal number: an optional leading `-`, one or
+/// more ASCII digits, and an optional `.` followed by one or more ASCII digits, nothing else.
+fn is_plain_decimal(s: &str) -> bool {
+    fn all_ascii_digits(part: &str) -> bool {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    let body = s.strip_prefix('-').unwrap_or(s);
+    match body.split_once('.') {
+        Some((int_part, frac_part)) => all_ascii_digits(int_part) && all_ascii_digits(frac_part),
+        None => all_ascii_digits(body),
+    }
+}
+
+/// Renders a CSV/TSV data cell. Text-like values are neutralised against spreadsheet
+/// formulas; NULLs, booleans, numbers, binary blobs and JSON are rendered verbatim because
+/// their display form is fixed (so negative numbers and the `-` NULL marker stay numeric).
+/// A `Decimal` carries a driver-supplied string, so it is only rendered verbatim when it is
+/// a strict plain decimal number; anything else is neutralised like text.
+fn format_delimited_cell(value: &DataValue, null_repr: NullRepresentation) -> Cow<'_, str> {
+    match value {
+        DataValue::String(s)
+        | DataValue::Timestamp(s)
+        | DataValue::Uuid(s)
+        | DataValue::ObjectId(s) => neutralize_spreadsheet_cell(s),
+        DataValue::Decimal(s) if !is_plain_decimal(s) => neutralize_spreadsheet_cell(s),
+        _ => Cow::Owned(format_cell_text(value, null_repr)),
+    }
+}
+
+/// Writes one CSV/TSV record, neutralising every cell against spreadsheet formula injection.
+fn write_delimited_record<W: std::io::Write>(
+    writer: &mut csv::Writer<W>,
+    cells: &[Cow<'_, str>],
+) -> Result<()> {
+    let record: Vec<&str> = cells.iter().map(|cell| cell.as_ref()).collect();
+    writer
+        .write_record(&record)
+        .map_err(|e| QdxError::Io(std::io::Error::other(e.to_string())))
+}
+
 fn format_delimited(
     projected: &ProjectedTabular<'_>,
     delimiter: u8,
@@ -339,18 +430,19 @@ fn format_delimited(
             .terminator(terminator)
             .from_writer(&mut buf);
         if options.include_headers {
-            writer
-                .write_record(projected.columns.iter().map(|c| c.name.as_str()))
-                .map_err(|e| QdxError::Io(std::io::Error::other(e.to_string())))?;
+            let headers: Vec<Cow<'_, str>> = projected
+                .columns
+                .iter()
+                .map(|c| neutralize_spreadsheet_cell(&c.name))
+                .collect();
+            write_delimited_record(&mut writer, &headers)?;
         }
         for row in &projected.rows {
-            let record: Vec<String> = row
+            let cells: Vec<Cow<'_, str>> = row
                 .iter()
-                .map(|cell| format_cell_text(cell, options.null_repr))
+                .map(|cell| format_delimited_cell(cell, options.null_repr))
                 .collect();
-            writer
-                .write_record(&record)
-                .map_err(|e| QdxError::Io(std::io::Error::other(e.to_string())))?;
+            write_delimited_record(&mut writer, &cells)?;
         }
         writer.flush()?;
     }
@@ -481,10 +573,25 @@ fn format_html(projected: &ProjectedTabular<'_>, options: &ExportOptions) -> Str
     .join(le)
 }
 
+/// Escapes a Markdown table cell so database text renders as literal content instead of
+/// markup. `&` is escaped first so the entities introduced for `<` and `>` are not
+/// double-escaped; backslashes are escaped before any backslash escape is introduced; a lone
+/// carriage return becomes `<br>` once `\r\n` pairs are handled. The link and image characters
+/// (`!`, `[`, `]`, `(`, `)`) are escaped so database text can never form a `[text](url)` link
+/// or an `![alt](url)` image that a viewer's renderer would follow or fetch.
 fn escape_markdown_cell(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\\', "\\\\")
         .replace('|', "\\|")
+        .replace('!', "\\!")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
         .replace("\r\n", "<br>")
+        .replace('\r', "<br>")
         .replace('\n', "<br>")
 }
 
@@ -862,5 +969,229 @@ mod tests {
             }),
         };
         assert!(export_result_to_string(&mutation, &ExportOptions::default()).is_err());
+    }
+
+    /// Builds a single-row result whose columns are named `c0..cN`.
+    fn cells_result(cells: Vec<DataValue>) -> QueryResult {
+        let columns = (0..cells.len())
+            .map(|i| ColumnMeta {
+                name: format!("c{i}"),
+                data_type: "text".into(),
+                nullable: true,
+                is_primary_key: false,
+            })
+            .collect();
+        QueryResult {
+            statement_index: 0,
+            elapsed_ms: 1,
+            warnings: Vec::new(),
+            result: QueryResultKind::Tabular(TabularResult {
+                columns,
+                rows: vec![cells],
+                total_rows: Some(1),
+                truncated: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn neutralize_spreadsheet_cell_prefixes_formula_triggers_and_flattens_bare_cr() {
+        assert_eq!(neutralize_spreadsheet_cell("=1+1"), "'=1+1");
+        assert_eq!(neutralize_spreadsheet_cell(" =cmd"), "' =cmd");
+        assert_eq!(neutralize_spreadsheet_cell("+1"), "'+1");
+        assert_eq!(neutralize_spreadsheet_cell("-1"), "'-1");
+        assert_eq!(neutralize_spreadsheet_cell("@sum(A1)"), "'@sum(A1)");
+        assert_eq!(neutralize_spreadsheet_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(neutralize_spreadsheet_cell("\r=1+1"), "' =1+1");
+
+        // A bare CR is replaced by a space; a CRLF pair is kept as is.
+        assert_eq!(neutralize_spreadsheet_cell("a\rb"), "a b");
+        assert_eq!(neutralize_spreadsheet_cell("a\r\nb"), "a\r\nb");
+
+        // Harmless values are returned borrowed and untouched.
+        assert!(matches!(
+            neutralize_spreadsheet_cell("Tom & Jerry"),
+            Cow::Borrowed("Tom & Jerry")
+        ));
+        assert!(matches!(
+            neutralize_spreadsheet_cell("a - b"),
+            Cow::Borrowed("a - b")
+        ));
+        assert!(matches!(neutralize_spreadsheet_cell(""), Cow::Borrowed("")));
+    }
+
+    #[test]
+    fn csv_and_tsv_exports_neutralize_text_cells_but_keep_numbers_numeric() {
+        let csv = export_result_to_string(
+            &cells_result(vec![
+                DataValue::String("=1+1".into()),
+                DataValue::String(" =cmd".into()),
+                DataValue::String("+1".into()),
+                DataValue::String("@sum(A1)".into()),
+                DataValue::String("a\rb".into()),
+                DataValue::Int(-42),
+                DataValue::Float(-1.5),
+                DataValue::Decimal("-3.25".into()),
+            ]),
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            csv,
+            "c0,c1,c2,c3,c4,c5,c6,c7\n\
+             '=1+1,' =cmd,'+1,'@sum(A1),a b,-42,-1.5,-3.25\n"
+        );
+
+        // A leading tab is quoted by the TSV writer, and the `-` NULL marker stays numeric.
+        let tsv = export_result_to_string(
+            &cells_result(vec![DataValue::String("\t=1+1".into()), DataValue::Null]),
+            &ExportOptions {
+                format: ExportFormat::Tsv,
+                null_repr: NullRepresentation::Dash,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tsv, "c0\tc1\n\"'\t=1+1\"\t-\n");
+
+        // Column names are spreadsheet cells too.
+        let header = QueryResult {
+            statement_index: 0,
+            elapsed_ms: 1,
+            warnings: Vec::new(),
+            result: QueryResultKind::Tabular(TabularResult {
+                columns: vec![ColumnMeta {
+                    name: "=HYPERLINK(\"http://evil.example\")".into(),
+                    data_type: "text".into(),
+                    nullable: true,
+                    is_primary_key: false,
+                }],
+                rows: vec![vec![DataValue::Int(1)]],
+                total_rows: Some(1),
+                truncated: false,
+            }),
+        };
+        let csv = export_result_to_string(&header, &ExportOptions::default()).unwrap();
+        assert_eq!(csv, "\"'=HYPERLINK(\"\"http://evil.example\"\")\"\n1\n");
+    }
+
+    #[test]
+    fn is_plain_decimal_accepts_only_strict_decimal_numbers() {
+        for plain in ["0", "42", "-42", "-42.5", "0.5", "12345678901234567890.0001"] {
+            assert!(is_plain_decimal(plain), "{plain}");
+        }
+        for other in [
+            "", "-", "-0.", ".5", "+1", "1e5", "1.2.3", "--1", "1 ", " 1", "0x1F", "１２",
+        ] {
+            assert!(!is_plain_decimal(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn csv_and_tsv_exports_neutralize_decimal_cells_unless_plain_numbers() {
+        let opts = ExportOptions::default();
+        let null_repr = opts.null_repr;
+
+        // Formula-like driver-supplied decimals are prefixed; plain negative numbers stay numeric.
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal("=1+1".into()), null_repr),
+            "'=1+1"
+        );
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal("-42.5".into()), null_repr),
+            "-42.5"
+        );
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal(" +1".into()), null_repr),
+            "' +1"
+        );
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal("@sum(A1)".into()), null_repr),
+            "'@sum(A1)"
+        );
+        // Bare carriage returns are flattened like any other cell; `\r\n` pairs are kept.
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal("1\r2".into()), null_repr),
+            "1 2"
+        );
+        assert_eq!(
+            format_delimited_cell(&DataValue::Decimal("1\r\n2".into()), null_repr),
+            "1\r\n2"
+        );
+
+        let csv = export_result_to_string(
+            &cells_result(vec![
+                DataValue::Decimal("=1+1".into()),
+                DataValue::Decimal("-42.5".into()),
+            ]),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(csv, "c0,c1\n'=1+1,-42.5\n");
+    }
+
+    #[test]
+    fn markdown_export_escapes_html_entities_and_bare_carriage_returns() {
+        assert_eq!(
+            escape_markdown_cell("<b>&|x</b>\ry"),
+            "&lt;b&gt;&amp;\\|x&lt;/b&gt;<br>y"
+        );
+
+        let md = export_result_to_string(
+            &cells_result(vec![
+                DataValue::String("<script>alert(1)</script>".into()),
+                DataValue::String("Tom & Jerry".into()),
+                DataValue::String("a\rb".into()),
+                DataValue::String("c\r\nd".into()),
+            ]),
+            &ExportOptions {
+                format: ExportFormat::Markdown,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            md,
+            "| c0 | c1 | c2 | c3 |\n\
+             | --- | --- | --- | --- |\n\
+             | &lt;script&gt;alert\\(1\\)&lt;/script&gt; | Tom &amp; Jerry | a<br>b | c<br>d |"
+        );
+    }
+
+    #[test]
+    fn markdown_export_neutralises_links_and_images() {
+        // An image makes every viewer's renderer fetch the attacker's URL; a link shows
+        // attacker-chosen text over it. Neither markup can survive the cell escaping.
+        assert_eq!(
+            escape_markdown_cell("![x](https://evil.example/t.png)"),
+            r"\!\[x\]\(https://evil.example/t.png\)"
+        );
+        assert_eq!(
+            escape_markdown_cell("[docs](javascript:alert(1))"),
+            r"\[docs\]\(javascript:alert\(1\)\)"
+        );
+        // Backslashes already present in the text are escaped first, so they cannot undo
+        // the escaping that follows them.
+        assert_eq!(escape_markdown_cell(r"\[x](y)"), r"\\\[x\]\(y\)");
+
+        let md = export_result_to_string(
+            &cells_result(vec![
+                DataValue::String("![x](https://evil.example/t.png)".into()),
+                DataValue::String("See [docs](https://evil.example)".into()),
+                DataValue::String("Tom & Jerry (2000) [HD]!".into()),
+            ]),
+            &ExportOptions {
+                format: ExportFormat::Markdown,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = [
+            "| c0 | c1 | c2 |",
+            "| --- | --- | --- |",
+            r"| \!\[x\]\(https://evil.example/t.png\) | See \[docs\]\(https://evil.example\) | Tom &amp; Jerry \(2000\) \[HD\]\! |",
+        ]
+        .join("\n");
+        assert_eq!(md, expected);
     }
 }

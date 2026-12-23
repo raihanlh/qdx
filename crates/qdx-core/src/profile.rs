@@ -222,13 +222,18 @@ impl FromStr for EnvironmentTag {
 }
 
 /// TLS verification mode for database connections.
+///
+/// [`TlsMode::default`] is `Require`, so a profile saved without an explicit choice never
+/// falls back to plaintext. `Prefer` (opportunistic TLS with a plaintext fallback) and
+/// `Disable` are explicit opt-ins only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsMode {
-    #[default]
     Prefer,
+    #[default]
     Require,
     Disable,
+    /// Encrypts and additionally verifies the server certificate chain and host name.
     VerifyFull,
 }
 
@@ -240,6 +245,17 @@ impl TlsMode {
             Self::Require => "require",
             Self::Disable => "disable",
             Self::VerifyFull => "verify-full",
+        }
+    }
+
+    /// Fail-closed TLS mode for a profile saved without an explicit TLS choice: production
+    /// connections verify the server certificate and host name, every other environment at
+    /// least requires encryption.
+    #[must_use]
+    pub fn default_for_env(env: EnvironmentTag) -> Self {
+        match env {
+            EnvironmentTag::Prod => Self::VerifyFull,
+            _ => Self::default(),
         }
     }
 }
@@ -423,12 +439,16 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
     for (k, v) in parsed.query_pairs() {
         let key = k.to_ascii_lowercase();
         let val = v.to_ascii_lowercase();
-        if key == "sslmode" {
+        if key == "sslmode" || key == "ssl-mode" || key == "ssl_mode" {
             tls_mode = match val.as_str() {
                 "disable" => Some(TlsMode::Disable),
                 "prefer" | "allow" => Some(TlsMode::Prefer),
-                "require" | "verify-ca" => Some(TlsMode::Require),
-                "verify-full" => Some(TlsMode::VerifyFull),
+                "require" => Some(TlsMode::Require),
+                // qdx has no CA-only level: never downgrade a verifying mode to the
+                // unauthenticated `Require`, always take the stricter `VerifyFull`.
+                "verify-ca" | "verify_ca" | "verify-full" | "verify_full" => {
+                    Some(TlsMode::VerifyFull)
+                }
                 _ => None,
             };
         } else if (key == "tls" || key == "ssl") && val == "true" {
@@ -449,6 +469,80 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
         username,
         tls_mode,
     })
+}
+
+/// Canonical query pair that makes a connection URI carry `tls_mode` for `driver`:
+/// `sslmode=<mode>` for PostgreSQL and `tls=true|false` for MongoDB. MongoDB `Prefer` has no
+/// canonical pair (returns `None`), so existing `tls`/`ssl` pairs are kept as saved.
+fn tls_query_pair(driver: DriverKind, tls_mode: TlsMode) -> Option<(&'static str, &'static str)> {
+    match (driver, tls_mode) {
+        (DriverKind::Postgres, mode) => Some(("sslmode", mode.as_str())),
+        (DriverKind::Mongo, TlsMode::Disable) => Some(("tls", "false")),
+        (DriverKind::Mongo, TlsMode::Require | TlsMode::VerifyFull) => Some(("tls", "true")),
+        (DriverKind::Mongo, TlsMode::Prefer) => None,
+    }
+}
+
+/// Returns `true` for the query keys that select the TLS mode for `driver` and are therefore
+/// owned by [`TlsMode`] instead of being preserved. Certificate parameters such as
+/// `sslrootcert`, `sslcert`, `sslkey` or `tlsCAFile` are never matched.
+fn is_tls_mode_query_key(driver: DriverKind, key: &str) -> bool {
+    match driver {
+        DriverKind::Postgres => ["sslmode", "ssl-mode", "ssl_mode"]
+            .iter()
+            .any(|known| key.eq_ignore_ascii_case(known)),
+        DriverKind::Mongo => key.eq_ignore_ascii_case("tls") || key.eq_ignore_ascii_case("ssl"),
+    }
+}
+
+/// Rewrites the query of `parsed` so the URI carries `tls_mode` for `driver`: every non-TLS
+/// pair is kept in order, existing TLS mode pairs are dropped and the canonical pair from
+/// [`tls_query_pair`] is appended. `(MongoDB, Prefer)` has no canonical pair, so its existing
+/// `tls`/`ssl` pairs are kept rather than silently adding or removing TLS.
+fn rewrite_tls_query(driver: DriverKind, parsed: &mut Url, tls_mode: TlsMode) {
+    let keep_tls_pairs = matches!((driver, tls_mode), (DriverKind::Mongo, TlsMode::Prefer));
+    let preserved_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| keep_tls_pairs || !is_tls_mode_query_key(driver, k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let tls_pair = tls_query_pair(driver, tls_mode);
+
+    parsed.set_query(None);
+    if preserved_pairs.is_empty() && tls_pair.is_none() {
+        return;
+    }
+
+    let mut qp = parsed.query_pairs_mut();
+    for (k, v) in preserved_pairs {
+        qp.append_pair(&k, &v);
+    }
+    if let Some((key, value)) = tls_pair {
+        qp.append_pair(key, value);
+    }
+}
+
+/// Normalizes a connection URI so the driver's own URI parsing always agrees with `tls_mode`
+/// (`sslmode=<mode>` for PostgreSQL, `tls=true|false` for MongoDB) while every other query
+/// parameter (certificate paths, `channel_binding`, `authSource`, `replicaSet`, ...) is
+/// preserved. A URI that cannot be parsed is returned unchanged (trimmed).
+fn apply_tls_mode_to_uri(driver: DriverKind, uri: &str, tls_mode: TlsMode) -> SecretString {
+    let trimmed = uri.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return SecretString::new(trimmed.to_string());
+    };
+
+    // Nothing to append and no TLS pair present: the URI is already normalized, keep it verbatim.
+    if tls_query_pair(driver, tls_mode).is_none()
+        && !parsed
+            .query_pairs()
+            .any(|(k, _)| is_tls_mode_query_key(driver, &k))
+    {
+        return SecretString::new(trimmed.to_string());
+    }
+
+    rewrite_tls_query(driver, &mut parsed, tls_mode);
+    SecretString::new(parsed.to_string())
 }
 
 /// Builds a connection URI from individual form fields for local testing or keychain storage.
@@ -492,20 +586,8 @@ pub fn build_uri_from_fields(
         url.set_path(&format!("/{db}"));
     }
 
-    match driver {
-        DriverKind::Postgres => {
-            url.query_pairs_mut()
-                .append_pair("sslmode", tls_mode.as_str());
-        }
-        DriverKind::Mongo => match tls_mode {
-            TlsMode::Disable => {
-                url.query_pairs_mut().append_pair("tls", "false");
-            }
-            TlsMode::Require | TlsMode::VerifyFull => {
-                url.query_pairs_mut().append_pair("tls", "true");
-            }
-            TlsMode::Prefer => {}
-        },
+    if let Some((key, value)) = tls_query_pair(driver, tls_mode) {
+        url.query_pairs_mut().append_pair(key, value);
     }
 
     Ok(SecretString::new(url.to_string()))
@@ -556,9 +638,11 @@ pub fn with_uri_database(
     Ok(SecretString::new(parsed.to_string()))
 }
 
-/// Rebuilds a connection URI from edited form fields while preserving the existing saved
-/// password (and extra query parameters such as MongoDB `authSource`) when `new_password`
-/// is omitted or blank.
+/// Rebuilds a connection URI from edited form fields by editing the saved URI in place, so
+/// every non-TLS query parameter (certificate paths, `channel_binding`, MongoDB `authSource` /
+/// `replicaSet`, ...) survives and `tls_mode` is re-applied. The saved password is kept when
+/// `new_password` is omitted or blank. Only when no usable URI exists for `driver` is the
+/// URI rebuilt from the fields alone.
 #[expect(
     clippy::too_many_arguments,
     reason = "reconstructs connection URI from individual form fields while preserving saved secret"
@@ -573,43 +657,31 @@ pub fn update_uri_preserving_password(
     new_password: Option<&str>,
     tls_mode: TlsMode,
 ) -> Result<SecretString> {
-    if let Some(pw) = new_password.filter(|p| !p.is_empty()) {
-        return build_uri_from_fields(driver, host, port, database, username, Some(pw), tls_mode);
-    }
-
     let trimmed_host = host.trim();
     if trimmed_host.is_empty() {
         return Err(QdxError::InvalidUri("host must not be empty".into()));
     }
+    let new_password = new_password.filter(|p| !p.is_empty());
 
-    let Ok(mut parsed) = Url::parse(existing_uri.trim()) else {
-        return build_uri_from_fields(
-            driver,
-            trimmed_host,
-            port,
-            database,
-            username,
-            None,
-            tls_mode,
-        );
-    };
-
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let scheme_matches = match driver {
+    let scheme_matches = |scheme: &str| match driver {
         DriverKind::Postgres => scheme == "postgres" || scheme == "postgresql",
         DriverKind::Mongo => scheme == "mongodb" || scheme == "mongodb+srv",
     };
-    if !scheme_matches {
+    let Some(mut parsed) = Url::parse(existing_uri.trim())
+        .ok()
+        .filter(|parsed| scheme_matches(&parsed.scheme().to_ascii_lowercase()))
+    else {
         return build_uri_from_fields(
             driver,
             trimmed_host,
             port,
             database,
             username,
-            None,
+            new_password,
             tls_mode,
         );
-    }
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
 
     parsed
         .set_host(Some(trimmed_host))
@@ -621,13 +693,21 @@ pub fn update_uri_preserving_password(
             .map_err(|()| QdxError::InvalidUri("invalid port".into()))?;
     }
 
-    if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
-        parsed
-            .set_username(user)
-            .map_err(|()| QdxError::InvalidUri("invalid username".into()))?;
-    } else {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
+    match username.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(user) => {
+            parsed
+                .set_username(user)
+                .map_err(|()| QdxError::InvalidUri("invalid username".into()))?;
+            if let Some(pw) = new_password {
+                parsed
+                    .set_password(Some(pw))
+                    .map_err(|()| QdxError::InvalidUri("invalid password".into()))?;
+            }
+        }
+        None => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
     }
 
     if let Some(db) = database.map(str::trim).filter(|d| !d.is_empty()) {
@@ -640,38 +720,7 @@ pub fn update_uri_preserving_password(
         parsed.set_path("");
     }
 
-    let preserved_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| match driver {
-            DriverKind::Postgres => !k.eq_ignore_ascii_case("sslmode"),
-            DriverKind::Mongo => !k.eq_ignore_ascii_case("tls") && !k.eq_ignore_ascii_case("ssl"),
-        })
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-
-    parsed.set_query(None);
-    let append_mongo_tls = match (driver, tls_mode) {
-        (DriverKind::Mongo, TlsMode::Disable) => Some("false"),
-        (DriverKind::Mongo, TlsMode::Require | TlsMode::VerifyFull) => Some("true"),
-        _ => None,
-    };
-
-    if !preserved_pairs.is_empty() || driver == DriverKind::Postgres || append_mongo_tls.is_some() {
-        let mut qp = parsed.query_pairs_mut();
-        for (k, v) in preserved_pairs {
-            qp.append_pair(&k, &v);
-        }
-        match driver {
-            DriverKind::Postgres => {
-                qp.append_pair("sslmode", tls_mode.as_str());
-            }
-            DriverKind::Mongo => {
-                if let Some(flag) = append_mongo_tls {
-                    qp.append_pair("tls", flag);
-                }
-            }
-        }
-    }
+    rewrite_tls_query(driver, &mut parsed, tls_mode);
 
     Ok(SecretString::new(parsed.to_string()))
 }
@@ -691,16 +740,34 @@ pub struct AddProfileRequest {
     pub replace: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ProfileManifest {
-    #[serde(default = "manifest_version")]
+    #[serde(default = "current_manifest_version")]
     version: u32,
+    /// Schema version of the profile table. The field is absent (`0`) in every manifest written
+    /// before the fail-closed TLS default existed, which marks the manifest for the one-time
+    /// [`ProfileStore::migrate_legacy_tls_defaults`] upgrade on first load.
+    #[serde(default)]
+    pub manifest_version: u32,
     #[serde(default)]
     profiles: BTreeMap<String, ConnectionProfile>,
 }
 
-fn manifest_version() -> u32 {
-    1
+impl Default for ProfileManifest {
+    fn default() -> Self {
+        Self {
+            version: CURRENT_MANIFEST_VERSION,
+            manifest_version: CURRENT_MANIFEST_VERSION,
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+/// Current schema version of `connections.toml`.
+const CURRENT_MANIFEST_VERSION: u32 = 1;
+
+fn current_manifest_version() -> u32 {
+    CURRENT_MANIFEST_VERSION
 }
 
 /// Returns the local `qdx` config directory (`$QDX_CONFIG_DIR` or platform config dir + `qdx`).
@@ -725,7 +792,8 @@ pub struct ProfileStore {
 impl ProfileStore {
     /// Creates a store rooted at `$QDX_CONFIG_DIR/connections.toml` (or
     /// `dirs::config_dir()/qdx/connections.toml`, reading legacy `profiles.toml` if present)
-    /// backed by the OS keychain.
+    /// backed by the OS keychain. A legacy manifest is upgraded to the fail-closed TLS default
+    /// the first time it is loaded.
     pub fn default_store() -> Result<Self> {
         let dir = default_config_dir()?;
         let primary = dir.join("connections.toml");
@@ -779,8 +847,8 @@ impl ProfileStore {
             manifest_path: PathBuf::from("in-memory-connections.toml"),
             secrets,
             in_memory: Some(std::sync::RwLock::new(ProfileManifest {
-                version: manifest_version(),
                 profiles,
+                ..ProfileManifest::default()
             })),
         }
     }
@@ -838,16 +906,22 @@ impl ProfileStore {
             .clone()
             .unwrap_or_else(|| format!("profile:{}:{}", req.name, Uuid::new_v4()));
 
-        // Store secret strictly in the keychain before persisting non-secret TOML metadata.
-        self.secrets.set_secret(&secret_key, &req.uri)?;
-
         let now = Utc::now();
         let created_at = manifest
             .profiles
             .get(&req.name)
             .map_or(now, |existing| existing.created_at);
         let readonly = req.readonly.unwrap_or(req.env == EnvironmentTag::Prod);
-        let tls_mode = req.tls_mode.or(parsed.tls_mode).unwrap_or(TlsMode::Prefer);
+        // Explicit request flag > URI parameter > fail-closed environment default.
+        let tls_mode = req
+            .tls_mode
+            .or(parsed.tls_mode)
+            .unwrap_or_else(|| TlsMode::default_for_env(req.env));
+        // The drivers take the TLS decision from the URI, so make it carry the effective mode.
+        let secret_uri = apply_tls_mode_to_uri(req.driver, req.uri.expose(), tls_mode);
+
+        // Store secret strictly in the keychain before persisting non-secret TOML metadata.
+        self.secrets.set_secret(&secret_key, &secret_uri)?;
 
         let profile = ConnectionProfile {
             name: req.name.clone(),
@@ -909,9 +983,16 @@ impl ProfileStore {
             return Err(QdxError::ProfileAlreadyExists(req.name));
         }
 
-        self.secrets.set_secret(&existing.secret_key, &req.uri)?;
+        // Explicit request flag > URI parameter > fail-closed environment default.
+        let tls_mode = req
+            .tls_mode
+            .or(parsed.tls_mode)
+            .unwrap_or_else(|| TlsMode::default_for_env(req.env));
+        // The drivers take the TLS decision from the URI, so make it carry the effective mode.
+        let secret_uri = apply_tls_mode_to_uri(req.driver, req.uri.expose(), tls_mode);
 
-        let tls_mode = req.tls_mode.or(parsed.tls_mode).unwrap_or(TlsMode::Prefer);
+        self.secrets.set_secret(&existing.secret_key, &secret_uri)?;
+
         let profile = ConnectionProfile {
             name: req.name.clone(),
             driver: req.driver,
@@ -1023,6 +1104,7 @@ impl ProfileStore {
                 .map_err(|_| QdxError::Config("in-memory profile store lock poisoned".into()))?;
             return Ok(ProfileManifest {
                 version: guard.version,
+                manifest_version: guard.manifest_version,
                 profiles: guard.profiles.clone(),
             });
         }
@@ -1030,7 +1112,40 @@ impl ProfileStore {
             return Ok(ProfileManifest::default());
         }
         let raw = fs::read_to_string(&self.manifest_path)?;
-        toml::from_str(&raw).map_err(|err| QdxError::Config(err.to_string()))
+        let mut manifest: ProfileManifest =
+            toml::from_str(&raw).map_err(|err| QdxError::Config(err.to_string()))?;
+        if manifest.manifest_version < CURRENT_MANIFEST_VERSION {
+            self.migrate_legacy_tls_defaults(&mut manifest)?;
+            // Persisted together with the upgrade, so it runs exactly once and an explicit
+            // `prefer` chosen afterwards is left alone.
+            manifest.manifest_version = CURRENT_MANIFEST_VERSION;
+            self.save_manifest(&manifest)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Moves every profile that still carries the old implicit `prefer` default to
+    /// [`TlsMode::default_for_env`] and makes its vaulted URI carry that mode, so the
+    /// fail-closed rule of `add_profile` also reaches profiles saved before it existed
+    /// (including a `profiles.toml` copied verbatim by [`Self::default_store`]).
+    ///
+    /// A profile whose credential is missing from the secret store (it cannot connect anyway)
+    /// only has its metadata moved; `update_profile` writes the mode into the URI once one is.
+    fn migrate_legacy_tls_defaults(&self, manifest: &mut ProfileManifest) -> Result<()> {
+        for profile in manifest.profiles.values_mut() {
+            if profile.tls_mode != TlsMode::Prefer {
+                continue;
+            }
+            let tls_mode = TlsMode::default_for_env(profile.env);
+            if !profile.secret_key.is_empty()
+                && let Some(uri) = self.secrets.get_secret(&profile.secret_key)?
+            {
+                let migrated = apply_tls_mode_to_uri(profile.driver, uri.expose(), tls_mode);
+                self.secrets.set_secret(&profile.secret_key, &migrated)?;
+            }
+            profile.tls_mode = tls_mode;
+        }
+        Ok(())
     }
 
     fn save_manifest(&self, manifest: &ProfileManifest) -> Result<()> {
@@ -1039,6 +1154,7 @@ impl ProfileStore {
                 .write()
                 .map_err(|_| QdxError::Config("in-memory profile store lock poisoned".into()))?;
             guard.version = manifest.version;
+            guard.manifest_version = manifest.manifest_version;
             guard.profiles = manifest.profiles.clone();
             return Ok(());
         }
@@ -1094,9 +1210,10 @@ mod tests {
         }
 
         let resolved = store.resolve_secret("prod-pg").unwrap();
+        assert_eq!(profile.tls_mode, TlsMode::VerifyFull);
         assert_eq!(
             resolved.expose(),
-            "postgres://readonly:super_secret_pw@db.internal:5432/app"
+            "postgres://readonly:super_secret_pw@db.internal:5432/app?sslmode=verify-full"
         );
     }
 
@@ -1174,6 +1291,8 @@ updated_at = "2026-01-01T00:00:00Z"
             ProfileStore::with_path_and_secrets(manifest_path, Arc::new(MemorySecretStore::new()));
         let loaded = store.get_profile("legacy-pg").unwrap();
         assert!(!loaded.show_all_databases);
+        // The legacy `prefer` moves to the fail-closed default even without a vaulted credential.
+        assert_eq!(loaded.tls_mode, TlsMode::Require);
 
         let updated = store.set_show_all_databases("legacy-pg", true).unwrap();
         assert!(updated.show_all_databases);
@@ -1209,9 +1328,11 @@ updated_at = "2026-01-01T00:00:00Z"
             TlsMode::Prefer,
         )
         .unwrap();
+        // `Prefer` owns no canonical MongoDB `tls` pair, so the saved `tls=false` is kept
+        // instead of silently being stripped.
         assert_eq!(
             updated_mongo.expose(),
-            "mongodb://root:p%40ss@127.0.0.1:27018/analytics?authSource=admin"
+            "mongodb://root:p%40ss@127.0.0.1:27018/analytics?authSource=admin&tls=false"
         );
     }
 
@@ -1237,10 +1358,12 @@ updated_at = "2026-01-01T00:00:00Z"
 
         let copy = store.duplicate_profile("dev-pg").unwrap();
         assert_eq!(copy.name, "dev-pg-copy");
+        assert_eq!(copy.tls_mode, TlsMode::Prefer);
         assert!(copy.show_all_databases);
+        // Explicit `Prefer` stays an opt-in and is carried by the duplicated URI.
         assert_eq!(
             store.resolve_secret("dev-pg-copy").unwrap().expose(),
-            "postgres://dev:secret_pw@localhost:5432/app"
+            "postgres://dev:secret_pw@localhost:5432/app?sslmode=prefer"
         );
 
         let edited = store
@@ -1262,14 +1385,19 @@ updated_at = "2026-01-01T00:00:00Z"
         assert_eq!(edited.name, "dev-pg-renamed");
         assert_eq!(edited.port, Some(5433));
         assert_eq!(edited.database.as_deref(), Some("app_v2"));
+        assert_eq!(edited.tls_mode, TlsMode::Require);
         assert!(edited.readonly);
         assert!(!edited.show_all_databases);
         assert!(store.get_profile("dev-pg-copy").is_err());
+        assert_eq!(
+            store.resolve_secret("dev-pg-renamed").unwrap().expose(),
+            "postgres://dev:secret_pw@localhost:5433/app_v2?sslmode=require"
+        );
 
         store.remove_profile("dev-pg-renamed").unwrap();
         assert_eq!(
             store.resolve_secret("dev-pg").unwrap().expose(),
-            "postgres://dev:secret_pw@localhost:5432/app"
+            "postgres://dev:secret_pw@localhost:5432/app?sslmode=prefer"
         );
     }
 
@@ -1345,5 +1473,700 @@ updated_at = "2026-01-01T00:00:00Z"
         assert_eq!(legacy.env, EnvironmentTag::Development);
         let canonical: Wrap = toml::from_str("env = \"development\"\n").unwrap();
         assert_eq!(canonical.env, EnvironmentTag::Development);
+    }
+
+    fn memory_store() -> (TempDir, ProfileStore) {
+        let dir = TempDir::new().unwrap();
+        let store = ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        (dir, store)
+    }
+
+    fn add_request(
+        name: &str,
+        driver: DriverKind,
+        uri: &str,
+        env: EnvironmentTag,
+        tls_mode: Option<TlsMode>,
+    ) -> AddProfileRequest {
+        AddProfileRequest {
+            name: name.into(),
+            driver,
+            uri: SecretString::new(uri),
+            env,
+            readonly: None,
+            show_all_databases: false,
+            tls_mode,
+            replace: false,
+        }
+    }
+
+    fn stored_uri(store: &ProfileStore, name: &str) -> String {
+        store.resolve_secret(name).unwrap().expose().to_string()
+    }
+
+    #[test]
+    fn tls_mode_defaults_fail_closed_require_or_verify_full_for_prod() {
+        assert_eq!(TlsMode::default(), TlsMode::Require);
+        assert_eq!(TlsMode::default_for_env(EnvironmentTag::Prod), TlsMode::VerifyFull);
+        for env in [
+            EnvironmentTag::Local,
+            EnvironmentTag::Development,
+            EnvironmentTag::Staging,
+        ] {
+            assert_eq!(TlsMode::default_for_env(env), TlsMode::Require);
+        }
+
+        let (_dir, store) = memory_store();
+
+        // No flag and no URI parameter: PostgreSQL requires TLS, MongoDB gets `tls=true`.
+        let local_pg = store
+            .add_profile(add_request(
+                "local-pg",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(local_pg.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "local-pg"),
+            "postgres://dev:pw@localhost:5432/app?sslmode=require"
+        );
+
+        let dev_mongo = store
+            .add_profile(add_request(
+                "dev-mongo",
+                DriverKind::Mongo,
+                "mongodb://dev:pw@127.0.0.1:27017/app",
+                EnvironmentTag::Development,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(dev_mongo.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "dev-mongo"),
+            "mongodb://dev:pw@127.0.0.1:27017/app?tls=true"
+        );
+
+        // Production profiles go straight to certificate + host name verification.
+        let prod_pg = store
+            .add_profile(add_request(
+                "prod-pg",
+                DriverKind::Postgres,
+                "postgres://ro:pw@db.internal:5432/app",
+                EnvironmentTag::Prod,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(prod_pg.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "prod-pg"),
+            "postgres://ro:pw@db.internal:5432/app?sslmode=verify-full"
+        );
+
+        let prod_mongo = store
+            .add_profile(add_request(
+                "prod-mongo",
+                DriverKind::Mongo,
+                "mongodb://ro:pw@mongo.internal:27017/app",
+                EnvironmentTag::Prod,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(prod_mongo.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "prod-mongo"),
+            "mongodb://ro:pw@mongo.internal:27017/app?tls=true"
+        );
+
+        // `update_profile` applies the same environment default.
+        let updated = store
+            .update_profile(
+                "local-pg",
+                add_request(
+                    "local-pg",
+                    DriverKind::Postgres,
+                    "postgres://dev:pw@localhost:5433/app_v2",
+                    EnvironmentTag::Prod,
+                    None,
+                ),
+            )
+            .unwrap();
+        assert_eq!(updated.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "local-pg"),
+            "postgres://dev:pw@localhost:5433/app_v2?sslmode=verify-full"
+        );
+
+        // `prefer` and `disable` stay available as explicit opt-ins.
+        let prefer = store
+            .add_profile(add_request(
+                "legacy-pg",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app",
+                EnvironmentTag::Local,
+                Some(TlsMode::Prefer),
+            ))
+            .unwrap();
+        assert_eq!(prefer.tls_mode, TlsMode::Prefer);
+        assert_eq!(
+            stored_uri(&store, "legacy-pg"),
+            "postgres://dev:pw@localhost:5432/app?sslmode=prefer"
+        );
+
+        let disabled = store
+            .add_profile(add_request(
+                "plain-mongo",
+                DriverKind::Mongo,
+                "mongodb://dev:pw@127.0.0.1:27017/app",
+                EnvironmentTag::Local,
+                Some(TlsMode::Disable),
+            ))
+            .unwrap();
+        assert_eq!(disabled.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "plain-mongo"),
+            "mongodb://dev:pw@127.0.0.1:27017/app?tls=false"
+        );
+
+        // `build_uri_from_fields` still emits no `tls` pair for an explicit MongoDB `prefer`.
+        let mongo_prefer = build_uri_from_fields(
+            DriverKind::Mongo,
+            "127.0.0.1",
+            Some(27017),
+            Some("app"),
+            Some("dev"),
+            Some("pw"),
+            TlsMode::Prefer,
+        )
+        .unwrap();
+        assert_eq!(mongo_prefer.expose(), "mongodb://dev:pw@127.0.0.1:27017/app");
+    }
+
+    #[test]
+    fn parse_connection_uri_never_downgrades_verify_ca_to_require() {
+        for uri in [
+            "postgres://u@db.internal:5432/app?sslmode=verify-ca",
+            "postgres://u@db.internal:5432/app?sslmode=verify_ca",
+            "postgres://u@db.internal:5432/app?sslmode=VERIFY-CA",
+            "postgres://u@db.internal:5432/app?ssl_mode=verify-ca",
+            "postgres://u@db.internal:5432/app?sslmode=verify-full",
+        ] {
+            assert_eq!(
+                parse_connection_uri(DriverKind::Postgres, uri)
+                    .unwrap()
+                    .tls_mode,
+                Some(TlsMode::VerifyFull),
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            parse_connection_uri(DriverKind::Postgres, "postgres://u@h:5432/app?sslmode=require")
+                .unwrap()
+                .tls_mode,
+            Some(TlsMode::Require)
+        );
+        assert_eq!(
+            parse_connection_uri(DriverKind::Postgres, "postgres://u@h:5432/app?sslmode=disable")
+                .unwrap()
+                .tls_mode,
+            Some(TlsMode::Disable)
+        );
+        assert_eq!(
+            parse_connection_uri(DriverKind::Postgres, "postgres://u@h:5432/app?sslmode=bogus")
+                .unwrap()
+                .tls_mode,
+            None
+        );
+
+        // `qdx connections add --uri '...?sslmode=verify-ca'` without `--tls` saves a
+        // certificate-verifying profile whose URI carries the same mode.
+        let (_dir, store) = memory_store();
+        let profile = store
+            .add_profile(add_request(
+                "ca-pg",
+                DriverKind::Postgres,
+                "postgres://u:p@db.internal:5432/app?sslmode=verify-ca",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(profile.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "ca-pg"),
+            "postgres://u:p@db.internal:5432/app?sslmode=verify-full"
+        );
+    }
+
+    #[test]
+    fn editing_mongo_prefer_profile_keeps_saved_tls_true() {
+        let (_dir, store) = memory_store();
+
+        // Mirrors the desktop form: URI mode saves the form default `Prefer` next to a pasted
+        // `tls=true` URI.
+        store
+            .add_profile(add_request(
+                "mongo-tls",
+                DriverKind::Mongo,
+                "mongodb://root:p%40ss@127.0.0.1:27017/app?authSource=admin&tls=true",
+                EnvironmentTag::Local,
+                Some(TlsMode::Prefer),
+            ))
+            .unwrap();
+        assert_eq!(
+            stored_uri(&store, "mongo-tls"),
+            "mongodb://root:p%40ss@127.0.0.1:27017/app?authSource=admin&tls=true"
+        );
+
+        // Fields-mode edit with the password left blank must not strip `tls=true`.
+        let edited_uri = update_uri_preserving_password(
+            DriverKind::Mongo,
+            &stored_uri(&store, "mongo-tls"),
+            "127.0.0.1",
+            Some(27018),
+            Some("analytics"),
+            Some("root"),
+            Some(""),
+            TlsMode::Prefer,
+        )
+        .unwrap();
+        assert_eq!(
+            edited_uri.expose(),
+            "mongodb://root:p%40ss@127.0.0.1:27018/analytics?authSource=admin&tls=true"
+        );
+
+        store
+            .update_profile(
+                "mongo-tls",
+                AddProfileRequest {
+                    name: "mongo-tls".into(),
+                    driver: DriverKind::Mongo,
+                    uri: edited_uri,
+                    env: EnvironmentTag::Local,
+                    readonly: None,
+                    show_all_databases: false,
+                    tls_mode: Some(TlsMode::Prefer),
+                    replace: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            stored_uri(&store, "mongo-tls"),
+            "mongodb://root:p%40ss@127.0.0.1:27018/analytics?authSource=admin&tls=true"
+        );
+
+        // `Prefer` never invents a `tls` pair either, and an explicit mode still wins.
+        let untouched = apply_tls_mode_to_uri(
+            DriverKind::Mongo,
+            " mongodb://root:pw@127.0.0.1:27017/app?authSource=admin ",
+            TlsMode::Prefer,
+        );
+        assert_eq!(untouched.expose(), "mongodb://root:pw@127.0.0.1:27017/app?authSource=admin");
+        let forced = update_uri_preserving_password(
+            DriverKind::Mongo,
+            "mongodb://root:pw@127.0.0.1:27017/app?authSource=admin&tls=false",
+            "127.0.0.1",
+            Some(27017),
+            Some("app"),
+            Some("root"),
+            None,
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(
+            forced.expose(),
+            "mongodb://root:pw@127.0.0.1:27017/app?authSource=admin&tls=true"
+        );
+    }
+
+    #[test]
+    fn stored_uri_always_carries_the_effective_tls_mode() {
+        let (_dir, store) = memory_store();
+
+        // `--tls` / server-YAML `tls_mode` is written into the vaulted URI instead of being
+        // metadata only, so the driver's own URI parsing cannot weaken it.
+        for (mode, expected) in [
+            (TlsMode::Require, "postgres://dev:pw@localhost:5432/app?sslmode=require"),
+            (
+                TlsMode::VerifyFull,
+                "postgres://dev:pw@localhost:5432/app?sslmode=verify-full",
+            ),
+            (TlsMode::Prefer, "postgres://dev:pw@localhost:5432/app?sslmode=prefer"),
+            (TlsMode::Disable, "postgres://dev:pw@localhost:5432/app?sslmode=disable"),
+        ] {
+            let name = format!("pg-{}", mode.as_str());
+            let profile = store
+                .add_profile(add_request(
+                    &name,
+                    DriverKind::Postgres,
+                    "postgres://dev:pw@localhost:5432/app",
+                    EnvironmentTag::Local,
+                    Some(mode),
+                ))
+                .unwrap();
+            assert_eq!(profile.tls_mode, mode);
+            assert_eq!(stored_uri(&store, &name), expected);
+        }
+
+        for (mode, expected) in [
+            (TlsMode::Require, "mongodb://dev:pw@127.0.0.1:27017/app?tls=true"),
+            (TlsMode::VerifyFull, "mongodb://dev:pw@127.0.0.1:27017/app?tls=true"),
+            (TlsMode::Disable, "mongodb://dev:pw@127.0.0.1:27017/app?tls=false"),
+        ] {
+            let name = format!("mongo-{}", mode.as_str());
+            let profile = store
+                .add_profile(add_request(
+                    &name,
+                    DriverKind::Mongo,
+                    "mongodb://dev:pw@127.0.0.1:27017/app",
+                    EnvironmentTag::Local,
+                    Some(mode),
+                ))
+                .unwrap();
+            assert_eq!(profile.tls_mode, mode);
+            assert_eq!(stored_uri(&store, &name), expected);
+        }
+
+        // The flag wins over a conflicting URI parameter and leaves exactly one mode pair,
+        // while other security parameters survive.
+        let overridden = store
+            .add_profile(add_request(
+                "pg-override",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app?sslmode=disable&sslrootcert=/etc/ssl/ca.pem&channel_binding=require",
+                EnvironmentTag::Local,
+                Some(TlsMode::Require),
+            ))
+            .unwrap();
+        assert_eq!(overridden.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "pg-override"),
+            "postgres://dev:pw@localhost:5432/app?sslrootcert=%2Fetc%2Fssl%2Fca.pem&channel_binding=require&sslmode=require"
+        );
+
+        let mongo_overridden = store
+            .add_profile(add_request(
+                "mongo-override",
+                DriverKind::Mongo,
+                "mongodb://root:pw@127.0.0.1:27017/app?authSource=admin&replicaSet=rs0&tls=false",
+                EnvironmentTag::Prod,
+                Some(TlsMode::VerifyFull),
+            ))
+            .unwrap();
+        assert_eq!(mongo_overridden.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "mongo-override"),
+            "mongodb://root:pw@127.0.0.1:27017/app?authSource=admin&replicaSet=rs0&tls=true"
+        );
+
+        // `tls_mode: None` (qdx-remote / qdx-ui callers) lets the URI parameter win.
+        let uri_pg = store
+            .add_profile(add_request(
+                "pg-uri-wins",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app?sslmode=disable",
+                EnvironmentTag::Prod,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(uri_pg.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "pg-uri-wins"),
+            "postgres://dev:pw@localhost:5432/app?sslmode=disable"
+        );
+
+        let uri_mongo = store
+            .add_profile(add_request(
+                "mongo-uri-wins",
+                DriverKind::Mongo,
+                "mongodb://dev:pw@127.0.0.1:27017/app?tls=true",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(uri_mongo.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "mongo-uri-wins"),
+            "mongodb://dev:pw@127.0.0.1:27017/app?tls=true"
+        );
+
+        let uri_prefer = store
+            .add_profile(add_request(
+                "pg-uri-prefer",
+                DriverKind::Postgres,
+                "postgres://dev:pw@localhost:5432/app?sslmode=prefer",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(uri_prefer.tls_mode, TlsMode::Prefer);
+        assert_eq!(
+            stored_uri(&store, "pg-uri-prefer"),
+            "postgres://dev:pw@localhost:5432/app?sslmode=prefer"
+        );
+
+        // `update_profile` normalizes the same way (here to the environment default).
+        let updated = store
+            .update_profile(
+                "pg-uri-wins",
+                add_request(
+                    "pg-uri-wins",
+                    DriverKind::Postgres,
+                    "postgres://dev:pw@localhost:5433/app_v2",
+                    EnvironmentTag::Local,
+                    None,
+                ),
+            )
+            .unwrap();
+        assert_eq!(updated.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "pg-uri-wins"),
+            "postgres://dev:pw@localhost:5433/app_v2?sslmode=require"
+        );
+    }
+
+    #[test]
+    fn new_password_edit_keeps_security_query_parameters() {
+        // PostgreSQL: channel binding and client certificate parameters survive a password change.
+        let pg = update_uri_preserving_password(
+            DriverKind::Postgres,
+            "postgres://dev:old_pw@db.internal:5432/app?sslmode=require&channel_binding=require&sslrootcert=/etc/ssl/ca.pem&sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key",
+            "db.internal",
+            Some(5432),
+            Some("app"),
+            Some("dev"),
+            Some("n3w@pw"),
+            TlsMode::VerifyFull,
+        )
+        .unwrap();
+        assert_eq!(
+            pg.expose(),
+            "postgres://dev:n3w%40pw@db.internal:5432/app?channel_binding=require&sslrootcert=%2Fetc%2Fssl%2Fca.pem&sslcert=%2Fetc%2Fssl%2Fclient.crt&sslkey=%2Fetc%2Fssl%2Fclient.key&sslmode=verify-full"
+        );
+
+        // MongoDB: authSource / replicaSet / CA file survive and TLS follows the selected mode.
+        let mongo = update_uri_preserving_password(
+            DriverKind::Mongo,
+            "mongodb://root:old_pw@127.0.0.1:27017/app?authSource=admin&replicaSet=rs0&tlsCAFile=/etc/ssl/ca.pem&tls=false",
+            "127.0.0.1",
+            Some(27017),
+            Some("app"),
+            Some("root"),
+            Some("n3w_pw"),
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(
+            mongo.expose(),
+            "mongodb://root:n3w_pw@127.0.0.1:27017/app?authSource=admin&replicaSet=rs0&tlsCAFile=%2Fetc%2Fssl%2Fca.pem&tls=true"
+        );
+
+        // SRV URIs keep their scheme (and carry no port) when the password is rotated.
+        let srv = update_uri_preserving_password(
+            DriverKind::Mongo,
+            "mongodb+srv://root:old_pw@cluster.example.com/app?authSource=admin&replicaSet=rs0",
+            "cluster.example.com",
+            None,
+            Some("app"),
+            Some("root"),
+            Some("n3w_pw"),
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(
+            srv.expose(),
+            "mongodb+srv://root:n3w_pw@cluster.example.com/app?authSource=admin&replicaSet=rs0&tls=true"
+        );
+
+        // A blank password keeps the saved one together with the parameters.
+        let kept = update_uri_preserving_password(
+            DriverKind::Postgres,
+            "postgres://dev:old_pw@db.internal:5432/app?sslmode=require&channel_binding=require",
+            "db.internal",
+            Some(5432),
+            Some("app_v2"),
+            Some("dev"),
+            None,
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(
+            kept.expose(),
+            "postgres://dev:old_pw@db.internal:5432/app_v2?channel_binding=require&sslmode=require"
+        );
+
+        // Without a usable URI for the driver the fields alone are used (nothing to preserve).
+        let rebuilt = update_uri_preserving_password(
+            DriverKind::Postgres,
+            "mongodb://root:pw@h:27017/app?authSource=admin",
+            "h",
+            Some(5432),
+            Some("app"),
+            Some("root"),
+            Some("n3w"),
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.expose(), "postgres://root:n3w@h:5432/app?sslmode=require");
+
+        // An empty host is still rejected on every branch.
+        assert!(
+            update_uri_preserving_password(
+                DriverKind::Postgres,
+                "postgres://dev:pw@h/app",
+                "  ",
+                None,
+                None,
+                None,
+                Some("n3w"),
+                TlsMode::Require,
+            )
+            .is_err()
+        );
+    }
+
+    /// A `[profiles.<name>]` table exactly as the previous version wrote it.
+    fn legacy_profile_block(
+        name: &str,
+        driver: &str,
+        env: &str,
+        tls_mode: &str,
+        secret_key: &str,
+    ) -> String {
+        format!(
+            "[profiles.{name}]\n\
+             name = \"{name}\"\n\
+             driver = \"{driver}\"\n\
+             env = \"{env}\"\n\
+             readonly = false\n\
+             host = \"db.internal\"\n\
+             port = 5432\n\
+             database = \"app\"\n\
+             username = \"u\"\n\
+             tls_mode = \"{tls_mode}\"\n\
+             secret_key = \"{secret_key}\"\n\
+             created_at = \"2026-01-01T00:00:00Z\"\n\
+             updated_at = \"2026-01-01T00:00:00Z\"\n"
+        )
+    }
+
+    #[test]
+    fn legacy_manifest_migrates_prefer_to_the_fail_closed_default_exactly_once() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        for (key, uri) in [
+            (
+                "profile:dev-pg",
+                "postgres://dev:dev_pw@dev.internal:5432/app?sslmode=prefer",
+            ),
+            (
+                "profile:prod-pg",
+                "postgres://ro:prod_pw@db.internal:5432/app?sslmode=prefer",
+            ),
+            (
+                "profile:dev-mongo",
+                "mongodb://dev:dev_pw@dev.internal:27017/app?authSource=admin",
+            ),
+            (
+                "profile:prod-mongo",
+                "mongodb://ro:prod_pw@mongo.internal:27017/app",
+            ),
+            (
+                "profile:plain-pg",
+                "postgres://u:pw@localhost:5432/app?sslmode=disable",
+            ),
+            (
+                "profile:strict-pg",
+                "postgres://u:pw@localhost:5432/app?sslmode=verify-full",
+            ),
+        ] {
+            secrets
+                .set_secret(key, &SecretString::new(uri))
+                .unwrap();
+        }
+
+        // Written by the previous version: no `manifest_version`, and `prefer` wherever the
+        // user made no choice.
+        let mut legacy = String::from("version = 1\n");
+        for (name, driver, env, tls_mode, secret_key) in [
+            ("dev-pg", "postgres", "dev", "prefer", "profile:dev-pg"),
+            ("prod-pg", "postgres", "prod", "prefer", "profile:prod-pg"),
+            ("dev-mongo", "mongo", "dev", "prefer", "profile:dev-mongo"),
+            ("prod-mongo", "mongo", "prod", "prefer", "profile:prod-mongo"),
+            ("plain-pg", "postgres", "prod", "disable", "profile:plain-pg"),
+            ("strict-pg", "postgres", "dev", "verify-full", "profile:strict-pg"),
+        ] {
+            legacy.push_str(&legacy_profile_block(name, driver, env, tls_mode, secret_key));
+        }
+        let manifest_path = dir.path().join("connections.toml");
+        fs::write(&manifest_path, &legacy).unwrap();
+        let store = ProfileStore::with_path_and_secrets(manifest_path.clone(), secrets);
+        let tls_mode = |name: &str| store.get_profile(name).unwrap().tls_mode;
+
+        // The mode follows the environment default and the vaulted URI is made to carry it.
+        assert_eq!(tls_mode("prod-pg"), TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "prod-pg"),
+            "postgres://ro:prod_pw@db.internal:5432/app?sslmode=verify-full"
+        );
+        assert_eq!(tls_mode("dev-pg"), TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "dev-pg"),
+            "postgres://dev:dev_pw@dev.internal:5432/app?sslmode=require"
+        );
+        assert_eq!(tls_mode("prod-mongo"), TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "prod-mongo"),
+            "mongodb://ro:prod_pw@mongo.internal:27017/app?tls=true"
+        );
+        assert_eq!(tls_mode("dev-mongo"), TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "dev-mongo"),
+            "mongodb://dev:dev_pw@dev.internal:27017/app?authSource=admin&tls=true"
+        );
+
+        // Explicit opt-ins in either direction are left alone.
+        assert_eq!(tls_mode("plain-pg"), TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "plain-pg"),
+            "postgres://u:pw@localhost:5432/app?sslmode=disable"
+        );
+        assert_eq!(tls_mode("strict-pg"), TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "strict-pg"),
+            "postgres://u:pw@localhost:5432/app?sslmode=verify-full"
+        );
+
+        // The upgraded manifest is saved with the current version (and still without secrets) ...
+        let upgraded = fs::read_to_string(&manifest_path).unwrap();
+        assert!(upgraded.contains("manifest_version = 1"));
+        assert!(!upgraded.contains("prefer"));
+        assert!(!upgraded.contains("dev_pw"));
+        // ... so later reads do not run the migration again.
+        store.list_profiles().unwrap();
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), upgraded);
+
+        // An explicit `prefer` chosen after the upgrade is an opt-in that stays.
+        store
+            .update_profile(
+                "dev-pg",
+                add_request(
+                    "dev-pg",
+                    DriverKind::Postgres,
+                    "postgres://dev:dev_pw@dev.internal:5432/app",
+                    EnvironmentTag::Development,
+                    Some(TlsMode::Prefer),
+                ),
+            )
+            .unwrap();
+        assert_eq!(tls_mode("dev-pg"), TlsMode::Prefer);
+        assert_eq!(
+            stored_uri(&store, "dev-pg"),
+            "postgres://dev:dev_pw@dev.internal:5432/app?sslmode=prefer"
+        );
     }
 }
