@@ -14,7 +14,7 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 ## 2. MongoDB Query & Pipeline Enforcement (`qdx-core/src/policy.rs`, `qdx-mongo/src/query.rs`)
 
 1. **Enforce structural boundaries under *both* readonly and write policies.** `ensure_pipeline_supported` must run regardless of `policy.readonly`, recursively inspecting nested sub-pipelines (`$lookup`, `$unionWith`, `$facet`, etc.).
-2. **Block cross-database `$out`, `$merge`, `$lookup`, `$unionWith`, and `$graphLookup`.** Reject any stage targeting another database via a `"db"` field (including inside nested sub-pipelines) on both `/query` and `/explain` (including `analyze = true`), even when `allow_write` is enabled.
+2. **Block cross-database `$out`, `$merge`, `$bulkWrite`, `$lookup`, `$unionWith`, and `$graphLookup`, and refuse `$bulkWrite` in readonly mode.** Reject any stage targeting another database via a `"db"` (or `$bulkWrite` `"ns"`/`"nsInfo"`) field (including inside nested sub-pipelines) on both `/query` and `/explain` (including `analyze = true`), even when `allow_write` is enabled.
 3. **Fail closed in the MongoDB command classifier and cap input size.** Reject oversized MongoDB command JSON (`MAX_MONGO_INPUT_BYTES`) before `serde_json::from_str`, and never label unparsable JSON, non-object JSON, or unrecognized commands as `SafeRead`.
 3. **Validate `/explain` whenever `analyze = true`.** Do not gate validation on `policy.readonly` alone; `/explain` with `analyze = true` executes the query/pipeline.
 4. **Attach server-side `maxTimeMS`.** Client-side `tokio::time::timeout` alone lets MongoDB keep running writes. Pass `maxTimeMS` through `db.run_command` for write commands (`insert`, `update`, `delete`, etc.) alongside client timeouts.

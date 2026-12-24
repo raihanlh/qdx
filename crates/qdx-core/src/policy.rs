@@ -750,7 +750,11 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
         // Keyword evidence of a destructive operation still raises the risk; everything else
         // fails closed as a command that cannot be verified.
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("drop") || lower.contains("$out") || lower.contains("$merge") {
+        if lower.contains("drop")
+            || lower.contains("$out")
+            || lower.contains("$merge")
+            || lower.contains("$bulkwrite")
+        {
             push_hazard(
                 hazards,
                 "mongo_destructive",
@@ -881,7 +885,7 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
         push_hazard(
             hazards,
             "mongo_pipeline_write",
-            "Aggregation pipeline contains $out, $merge, $where, $function, or $accumulator",
+            "Aggregation pipeline contains $out, $merge, $bulkWrite, $where, $function, or $accumulator",
             QueryRiskLevel::Destructive,
         );
         return (QueryRiskLevel::Destructive, "aggregate".into());
@@ -3612,7 +3616,7 @@ fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
         ensure_mongo_js_free(stage)?;
     }
     walk_pipeline_stages(stages, &mut |op, _body| {
-        if op == "$out" || op == "$merge" {
+        if op == "$out" || op == "$merge" || op == "$bulkWrite" {
             Err(QdxError::ReadOnlyViolation(format!(
                 "aggregation stage '{op}' writes data and is not permitted in readonly mode"
             )))
@@ -3648,6 +3652,11 @@ fn targets_another_database(op: &str, body: &Value) -> bool {
             target_names_database("from") || document.contains_key("db")
         }
         "$unionWith" => target_names_database("coll") || document.contains_key("db"),
+        "$bulkWrite" => {
+            document.contains_key("db")
+                || document.contains_key("ns")
+                || document.contains_key("nsInfo")
+        }
         _ => false,
     }
 }
@@ -5636,5 +5645,61 @@ mod tests {
         // Surrounding whitespace is trimmed first, so only the command itself counts.
         let padded = format!(" \n{at_cap}\n ");
         assert!(parse_and_validate_mongo_command(&padded, &policy).is_ok());
+    }
+
+    #[test]
+    fn mongo_blocks_bulk_write_stage_in_readonly_and_cross_db_writes() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"ops": []}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$bulkWrite": {"ops": []}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"coll": "items", "pipeline": [{"$bulkWrite": {"ops": []}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$facet": {"a": [{"$bulkWrite": {"ops": []}}]}}]}"#,
+        ] {
+            let err = parse_and_validate_mongo_command(cmd, &ro).unwrap_err();
+            assert!(
+                matches!(err, QdxError::ReadOnlyViolation(ref msg) if msg.contains("$bulkWrite")),
+                "expected ReadOnlyViolation for {cmd}, got {err:?}"
+            );
+            let classified = classify_query(DriverKind::Mongo, cmd, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Destructive, "{cmd}");
+        }
+
+        // Non-JSON mentioning `$bulkWrite` fails closed as Destructive.
+        assert_eq!(
+            classify_query(
+                DriverKind::Mongo,
+                "db.orders.aggregate([{$bulkWrite: {}}])",
+                EnvironmentTag::Local
+            )
+            .risk,
+            QueryRiskLevel::Destructive
+        );
+
+        // Cross-database `$bulkWrite` (`db`, `ns`, `nsInfo`) is refused under both policies.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"db": "other", "ops": []}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"ns": "other.users", "ops": []}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$bulkWrite": {"nsInfo": [{"ns": "other.users"}], "ops": []}}]}"#,
+        ] {
+            for policy in [&ro, &rw] {
+                let err = parse_and_validate_mongo_command(cmd, policy).unwrap_err();
+                assert!(
+                    matches!(err, QdxError::Query(ref msg) if msg.contains("$bulkWrite")),
+                    "expected Query error for {cmd} (readonly={}), got {err:?}",
+                    policy.readonly
+                );
+            }
+        }
     }
 }
