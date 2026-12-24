@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlparser::ast::{
     AccessExpr, AlterTableOperation, ArrayElemTypeDef, ConnectByKind, Cte, DataType, Distinct,
-    EnumMember, Expr, ExprWithAlias, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    FunctionArgumentClause, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
-    JsonPath, JsonPathElem, LimitClause, NamedWindowExpr, ObjectName, ObjectNamePart,
-    OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SqlOption, Statement, StructField, Subscript,
-    TableFactor, TableSample, TableSampleKind, TableVersion, TableWithJoins, TopQuantity,
-    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType, XmlTableColumnOption,
+    DollarQuotedString, EnumMember, Expr, ExprWithAlias, Function, FunctionArg, FunctionArgExpr,
+    FunctionArguments, FunctionArgumentClause, GroupByExpr, Ident, InTarget, Join,
+    JoinConstraint, JoinOperator, JsonPath, JsonPathElem, LimitClause, NamedWindowExpr, ObjectName,
+    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PipeOperator, PivotValueSource, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SqlOption, Statement, StructField,
+    Subscript, TableFactor, TableSample, TableSampleKind, TableVersion, TableWithJoins, TopQuantity,
+    Value as SqlValue, WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
+    XmlTableColumnOption,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -45,6 +46,9 @@ pub const MAX_SQL_PAREN_DEPTH: usize = 64;
 /// `'a' RLIKE 'b' RLIKE 'b' ...`) opens no bracket, yet the parser builds a left-leaning tree
 /// one level per operator, so the chain is bounded before parsing.
 pub const MAX_SQL_OPERATOR_TOKENS: usize = 128;
+/// Hard ceiling on the size of a MongoDB command handed to the JSON parser, matching the SQL
+/// cap: the parse, the policy walk, and the cloned pipeline all scale with the document.
+pub const MAX_MONGO_INPUT_BYTES: usize = MAX_SQL_INPUT_BYTES;
 
 /// Hard ceiling on nesting depth accepted by the readonly SQL walker. Every descent into a
 /// subquery, set operation, table factor, or expression increments the depth, so adversarially
@@ -452,10 +456,12 @@ fn classify_sql(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel,
     }
 
     let dialect = PostgreSqlDialect {};
-    // A literal the two backslash readings lex differently cannot be trusted whichever way the
-    // parser reads it, so it is never classified from the parse: the fallback below fails closed.
+    // A literal the two backslash readings lex differently, or a dollar-quote tag two lexers
+    // could split differently, cannot be trusted whichever way the parser reads it, so it is
+    // never classified from the parse: the fallback below fails closed.
     let parsed = check_sql_input_limits(trimmed)
         .and_then(|()| ensure_no_backslash_quote_differential(trimmed))
+        .and_then(|()| ensure_no_dollar_quote_tag_differential(trimmed))
         .and_then(|()| {
             Parser::parse_sql(&dialect, trimmed).map_err(|err| QdxError::Query(err.to_string()))
         });
@@ -989,6 +995,7 @@ fn starts_with_full_query_keyword(s: &str) -> bool {
 fn parse_single_readonly_query(sql: &str) -> Result<(Query, String)> {
     check_sql_input_limits(sql)?;
     ensure_no_backslash_quote_differential(sql)?;
+    ensure_no_dollar_quote_tag_differential(sql)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, sql)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -1029,10 +1036,12 @@ pub fn normalize_sql_where_clause(filter: &str) -> &str {
 /// are refused because the browse builder appends `LIMIT` / `OFFSET` as raw text: a trailing
 /// `--` or `/*` would otherwise comment the appended clause out and run the query unbounded.
 /// A literal the two backslash readings lex differently is refused here too, on the raw caller
-/// text, before any clause is normalised or spliced into a statement.
+/// text, before any clause is normalised or spliced into a statement, and so is a dollar-quote
+/// tag that two lexers could split differently.
 fn ensure_clause_safe(label: &str, clause: &str) -> Result<()> {
     check_sql_input_limits(clause)?;
     ensure_no_backslash_quote_differential(clause)?;
+    ensure_no_dollar_quote_tag_differential(clause)?;
     if let Some(token) = find_sql_comment(clause) {
         return Err(QdxError::ReadOnlyViolation(format!(
             "SQL comments are not permitted in the {label} clause (found '{token}')"
@@ -1053,6 +1062,7 @@ pub fn validate_sql_where_clause(filter: &str) -> Result<()> {
     // Checked on the exact text handed to the parser, not only on the caller's clause.
     check_sql_input_limits(&synthetic)?;
     ensure_no_backslash_quote_differential(&synthetic)?;
+    ensure_no_dollar_quote_tag_differential(&synthetic)?;
     let dialect = PostgreSqlDialect {};
     let stmts = Parser::parse_sql(&dialect, &synthetic)
         .map_err(|err| QdxError::Query(format!("invalid SQL filter expression: {err}")))?;
@@ -1420,6 +1430,23 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
+/// How [`scan_sql_code`] reads the tag of a dollar-quoted string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DollarTagReading {
+    /// PostgreSQL: the tag ends at the first `$`, so it never contains one. `$a$b$` opens the
+    /// string `$a$b$ ... $a$`, whose content begins with `b$`.
+    Postgres,
+    /// A permissive lexer: the tag runs on through `$`, so `$a$b$` opens with the tag `a$b`
+    /// and the string ends only at a later `$a$b$`.
+    Permissive,
+}
+
+/// Byte that may make up a dollar-quote tag, or continue it through `$` under a permissive
+/// reading: letters, digits, `_`, and `$` itself.
+fn is_dollar_tag_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
 /// Walks `sql` and reports every byte outside string literals and comments as
 /// [`SqlCodeItem::Byte`], and every comment introducer as [`SqlCodeItem::Comment`].
 ///
@@ -1428,7 +1455,14 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// block comments (`/* ... */`). `backslash_escapes` makes a backslash escape the closing
 /// quote as well; see [`sql_paren_depth`] for why both settings are scanned and
 /// [`ensure_no_backslash_quote_differential`] for what happens when they disagree.
-fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCodeItem)) {
+/// `dollar_tag` decides which `$` closes the tag of a dollar-quoted string; every caller but
+/// [`ensure_no_dollar_quote_tag_differential`] reads tags the way PostgreSQL does.
+fn scan_sql_code(
+    sql: &str,
+    backslash_escapes: bool,
+    dollar_tag: DollarTagReading,
+    mut visit: impl FnMut(SqlCodeItem),
+) {
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1450,19 +1484,33 @@ fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCo
             }
             // A `$` that opens a token starts `$$...$$` / `$tag$...$tag$`; one that continues
             // an identifier (`a$b`) is an ordinary byte. Nothing inside a dollar-quoted string
-            // is escaped.
+            // is escaped. The tag is the run of tag bytes after the `$`, closed by a `$` within
+            // that run: the first one for PostgreSQL, the last one for a permissive lexer.
             b'$'
                 if !bytes
                     .get(i.wrapping_sub(1))
                     .is_some_and(|previous| is_identifier_byte(*previous)) =>
             {
-                let tag_end = bytes[i + 1..]
+                let run_end = bytes[i + 1..]
                     .iter()
-                    .position(|candidate| {
-                        !candidate.is_ascii_alphanumeric() && *candidate != b'_'
-                    })
+                    .position(|candidate| !is_dollar_tag_byte(*candidate))
                     .map_or(bytes.len(), |offset| i + 1 + offset);
-                if bytes.get(tag_end) == Some(&b'$') {
+                let run = &bytes[i + 1..run_end];
+                let tag_end = if run.first() == Some(&b'$') {
+                    // `$$`: the tag is empty, and never starts with `$`, under either reading.
+                    Some(i + 1)
+                } else {
+                    match dollar_tag {
+                        DollarTagReading::Postgres => {
+                            run.iter().position(|candidate| *candidate == b'$')
+                        }
+                        DollarTagReading::Permissive => {
+                            run.iter().rposition(|candidate| *candidate == b'$')
+                        }
+                    }
+                    .map(|offset| i + 1 + offset)
+                };
+                if let Some(tag_end) = tag_end {
                     let delimiter_len = tag_end - i + 1;
                     i = find_bytes(&bytes[tag_end + 1..], &bytes[i..=tag_end])
                         .map_or(bytes.len(), |offset| tag_end + 1 + offset + delimiter_len);
@@ -1497,11 +1545,16 @@ fn scan_sql_code(sql: &str, backslash_escapes: bool, mut visit: impl FnMut(SqlCo
     }
 }
 
-/// Code bytes [`scan_sql_code`] reports for `sql` under one backslash reading: everything
-/// outside string literals and comments, whitespace included.
-fn sql_code_bytes(sql: &str, backslash_escapes: bool) -> Vec<u8> {
+/// Code bytes [`scan_sql_code`] reports for `sql` under one backslash reading and one
+/// dollar-quote tag reading: everything outside string literals and comments, whitespace
+/// included.
+fn sql_code_bytes(
+    sql: &str,
+    backslash_escapes: bool,
+    dollar_tag: DollarTagReading,
+) -> Vec<u8> {
     let mut code = Vec::with_capacity(sql.len());
-    scan_sql_code(sql, backslash_escapes, |item| {
+    scan_sql_code(sql, backslash_escapes, dollar_tag, |item| {
         if let SqlCodeItem::Byte(byte) = item {
             code.push(byte);
         }
@@ -1526,7 +1579,9 @@ fn sql_code_bytes(sql: &str, backslash_escapes: bool) -> Vec<u8> {
 /// string prefix, so `E'a\'b'`, unambiguous to PostgreSQL, is refused here too: doubling the
 /// quote (`E'a''b'`) is accepted.
 fn ensure_no_backslash_quote_differential(sql: &str) -> Result<()> {
-    if sql_code_bytes(sql, true) == sql_code_bytes(sql, false) {
+    if sql_code_bytes(sql, true, DollarTagReading::Postgres)
+        == sql_code_bytes(sql, false, DollarTagReading::Postgres)
+    {
         return Ok(());
     }
     Err(QdxError::ReadOnlyViolation(
@@ -1535,6 +1590,37 @@ fn ensure_no_backslash_quote_differential(sql: &str) -> Result<()> {
          the quote by doubling it ('') instead"
             .into(),
     ))
+}
+
+/// Fails closed on a dollar-quoted string whose opening tag two lexers could read differently.
+///
+/// PostgreSQL ends a dollar-quote tag at the first `$`, so `$a$b$` opens the string
+/// `$a$b$ ... $a$` and its content begins with `b$`. A more permissive lexer may read the tag
+/// `a$b` instead and end the string only at a later `$a$b$`. For
+/// `SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$` the permissive reading is one harmless string
+/// literal, while PostgreSQL evaluates `pg_sleep(1)` as code. Whichever way the parser reads
+/// it, the policy checks and the server would not agree on which bytes are code, so, as with
+/// the backslash-quote differential, both readings are scanned and the text is refused under
+/// every policy, on input and on rendered SQL alike, whenever they disagree on the code bytes.
+///
+/// `$$...$$` is read the same way by both (a tag never starts with `$`), and so is a tagged
+/// string whose content does not open with tag bytes followed by `$`. A tagged string that
+/// does (`$tag$hello$tag$, 1`) is refused as well, since the readings disagree on where the
+/// string ends: leading its content with any other character, or using `$$`, is unambiguous.
+fn ensure_no_dollar_quote_tag_differential(sql: &str) -> Result<()> {
+    for backslash_escapes in [true, false] {
+        let postgres = sql_code_bytes(sql, backslash_escapes, DollarTagReading::Postgres);
+        if postgres != sql_code_bytes(sql, backslash_escapes, DollarTagReading::Permissive) {
+            return Err(QdxError::ReadOnlyViolation(
+                "SQL contains a dollar-quoted string whose tag the SQL parser and PostgreSQL \
+                 could lex differently: a `$` right after the opening `$tag$` may read as part \
+                 of the tag; write the string as `$$...$$` or start its content with a \
+                 non-identifier character such as a space"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Deepest `(`/`[` nesting in `sql`, ignoring brackets inside strings and comments.
@@ -1547,7 +1633,7 @@ fn sql_paren_depth(sql: &str) -> usize {
     let mut deepest = 0;
     for backslash_escapes in [true, false] {
         let mut depth = 0usize;
-        scan_sql_code(sql, backslash_escapes, |item| match item {
+        scan_sql_code(sql, backslash_escapes, DollarTagReading::Postgres, |item| match item {
             SqlCodeItem::Byte(b'(' | b'[') => {
                 depth += 1;
                 deepest = deepest.max(depth);
@@ -1582,7 +1668,11 @@ const SQL_KEYWORD_OPERATORS: &[&str] = &[
 fn count_sql_operator_tokens(sql: &str) -> usize {
     let mut most = 0;
     for backslash_escapes in [true, false] {
-        most = most.max(count_operator_tokens(&sql_code_bytes(sql, backslash_escapes)));
+        most = most.max(count_operator_tokens(&sql_code_bytes(
+            sql,
+            backslash_escapes,
+            DollarTagReading::Postgres,
+        )));
     }
     most
 }
@@ -1672,7 +1762,7 @@ fn count_operator_tokens(code: &[u8]) -> usize {
 fn find_sql_comment(sql: &str) -> Option<&'static str> {
     let mut comment = None;
     for backslash_escapes in [true, false] {
-        scan_sql_code(sql, backslash_escapes, |item| {
+        scan_sql_code(sql, backslash_escapes, DollarTagReading::Postgres, |item| {
             if let SqlCodeItem::Comment(token) = item {
                 comment = comment.or(Some(token));
             }
@@ -1714,12 +1804,14 @@ pub fn check_sql_input_limits(sql: &str) -> Result<()> {
 /// rendering of the validated AST, re-verified by parsing it back: the rendered text, not the
 /// input, is what runs, so it must re-parse to exactly the validated statement. Both the input
 /// and every rendering are additionally refused when the two backslash readings of a string
-/// literal disagree (see [`ensure_no_backslash_quote_differential`]).
+/// literal disagree (see [`ensure_no_backslash_quote_differential`]) and when a dollar-quote
+/// tag could be read two ways (see [`ensure_no_dollar_quote_tag_differential`]).
 pub fn validate_sql_statements(sql: &str, policy: &ExecutionPolicy) -> Result<Vec<String>> {
     // Checked on the raw input: whitespace is trimmed only afterwards, so padding cannot keep an
     // oversized query under the byte cap.
     check_sql_input_limits(sql)?;
     ensure_no_backslash_quote_differential(sql)?;
+    ensure_no_dollar_quote_tag_differential(sql)?;
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err(QdxError::Query("SQL query must not be empty".into()));
@@ -1771,14 +1863,15 @@ fn rendered_statement_error(detail: impl std::fmt::Display) -> QdxError {
 /// statement that re-validates under the readonly rules (when `readonly`) and is the very same
 /// AST. The policy checks ran on the parsed tree, so they cover the executed text only if the
 /// rendering cannot change its meaning: a form that re-parses differently, into a batch, or not
-/// at all is refused under every policy, and so is a rendering whose string literals the two
-/// backslash readings lex differently.
+/// at all is refused under every policy, and so are a rendering whose string literals the two
+/// backslash readings lex differently and one whose dollar-quote tags admit two readings.
 fn ensure_rendered_statement_matches(
     stmt: &Statement,
     rendered: &str,
     readonly: bool,
 ) -> Result<()> {
     ensure_no_backslash_quote_differential(rendered)?;
+    ensure_no_dollar_quote_tag_differential(rendered)?;
     let dialect = PostgreSqlDialect {};
     let mut reparsed = Parser::parse_sql(&dialect, rendered)
         .map_err(|err| rendered_statement_error(format!("re-parsing failed: {err}")))?;
@@ -2047,14 +2140,22 @@ fn ensure_query_functions_safe(query: &Query) -> Result<()> {
     walk_query_functions(query, 0)
 }
 
+/// The walker's own depth error starts with this, by which [`ensure_query_depth_bounded`] tells
+/// it apart from the dollar-quote tag refusal, which passes through unchanged.
+const WALK_DEPTH_ERROR_PREFIX: &str = "query nesting exceeds";
+
 /// Bounds the nesting of `query` to [`MAX_READONLY_WALK_DEPTH`] without applying the readonly
-/// rules. The depth error is reported as a `Query` error because no readonly policy is in play.
+/// rules. The depth error is reported as a `Query` error because no readonly policy is in
+/// play; a dollar-quote tag refusal holds under every policy and keeps its own form.
 fn ensure_query_depth_bounded(query: &Query) -> Result<()> {
     let _previous = WalkRulesGuard::enter(WalkRules::Unrestricted);
-    walk_query_functions(query, 0).map_err(|_| {
-        QdxError::Query(format!(
-            "SQL query nesting exceeds the limit of {MAX_READONLY_WALK_DEPTH} levels"
-        ))
+    walk_query_functions(query, 0).map_err(|err| match err {
+        QdxError::ReadOnlyViolation(message) if message.starts_with(WALK_DEPTH_ERROR_PREFIX) => {
+            QdxError::Query(format!(
+                "SQL query nesting exceeds the limit of {MAX_READONLY_WALK_DEPTH} levels"
+            ))
+        }
+        other => other,
     })
 }
 
@@ -2869,17 +2970,50 @@ fn walk_sql_option_functions(option: &SqlOption, depth: u32) -> Result<()> {
     }
 }
 
+/// True for a tag PostgreSQL accepts on a dollar-quoted string: empty, or a letter or
+/// underscore followed by letters, digits, and underscores.
+fn is_valid_dollar_quote_tag(tag: &str) -> bool {
+    let Some((first, rest)) = tag.as_bytes().split_first() else {
+        return true;
+    };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
+/// Fails closed on a parsed dollar-quoted literal whose tag is not one PostgreSQL can read
+/// back the same way. PostgreSQL ends the tag at the first `$`, so a tag containing `$` (or
+/// any other character outside [`is_valid_dollar_quote_tag`]) was produced by a more
+/// permissive lexer and describes a different string than the server will see. Judged in every
+/// walk, so it holds under read-write policies too; the pre-parse guard
+/// [`ensure_no_dollar_quote_tag_differential`] refuses such text before it is ever parsed,
+/// which makes this the second line behind it.
+fn ensure_dollar_quoted_tags_valid(value: &SqlValue) -> Result<()> {
+    if let SqlValue::DollarQuotedString(DollarQuotedString { tag: Some(tag), .. }) = value
+        && !is_valid_dollar_quote_tag(tag)
+    {
+        return Err(QdxError::ReadOnlyViolation(format!(
+            "dollar-quoted string has a tag PostgreSQL could lex differently ({tag:?}); the \
+             tag must be empty or contain only letters, digits, and underscores"
+        )));
+    }
+    Ok(())
+}
+
 fn walk_expr_functions(expr: &Expr, depth: u32) -> Result<()> {
     let depth = enter_walk_depth(depth)?;
     match expr {
         // Leaves without nested expressions.
         Expr::Identifier(_)
         | Expr::CompoundIdentifier(_)
-        | Expr::Value(_)
         | Expr::TypedString(_)
         | Expr::Wildcard(_)
         | Expr::QualifiedWildcard(_, _)
         | Expr::MatchAgainst { .. } => Ok(()),
+        // A literal holds no nested expression, but its dollar-quote tag is judged here, in
+        // every walk: see [`ensure_dollar_quoted_tags_valid`].
+        Expr::Value(value) => ensure_dollar_quoted_tags_valid(value),
 
         Expr::IsFalse(inner)
         | Expr::IsNotFalse(inner)
@@ -3173,11 +3307,18 @@ impl MongoCommand {
 
 /// Parses a JSON-encoded MongoDB command (`{"find": "...", "filter": {...}}`,
 /// `{"aggregate": "...", "pipeline": [...]}`, etc.) and enforces [`ExecutionPolicy::readonly`].
+/// Text longer than [`MAX_MONGO_INPUT_BYTES`] is refused before the JSON parser sees it.
 pub fn parse_and_validate_mongo_command(
     input: &str,
     policy: &ExecutionPolicy,
 ) -> Result<MongoCommand> {
     let trimmed = input.trim();
+    if trimmed.len() > MAX_MONGO_INPUT_BYTES {
+        return Err(QdxError::Query(format!(
+            "MongoDB command exceeds the input limit of {MAX_MONGO_INPUT_BYTES} bytes (found {})",
+            trimmed.len()
+        )));
+    }
     if trimmed.is_empty() {
         return Err(QdxError::Query("MongoDB command must not be empty".into()));
     }
@@ -4627,8 +4768,14 @@ mod tests {
         // the literal at `\'` and evaluates `pg_sleep(1)`. The escape reading emits no code after
         // `SELECT `, the standard reading emits the call, and the guard refuses the text.
         let injected = "SELECT 'a\\' OR pg_sleep(1) --'";
-        assert_eq!(sql_code_bytes(injected, true), b"SELECT ");
-        assert_eq!(sql_code_bytes(injected, false), b"SELECT  OR pg_sleep(1) ");
+        assert_eq!(
+            sql_code_bytes(injected, true, DollarTagReading::Postgres),
+            b"SELECT "
+        );
+        assert_eq!(
+            sql_code_bytes(injected, false, DollarTagReading::Postgres),
+            b"SELECT  OR pg_sleep(1) "
+        );
         assert!(matches!(
             ensure_no_backslash_quote_differential(injected),
             Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("backslash")
@@ -4688,7 +4835,11 @@ mod tests {
         // its two-byte skip running past the end of the text must not panic), so the guard stays
         // out of the way.
         for sql in ["SELECT '\\'", "SELECT '\\\\'", "SELECT 'C:\\\\Users'"] {
-            assert_eq!(sql_code_bytes(sql, true), sql_code_bytes(sql, false), "{sql:?}");
+            assert_eq!(
+                sql_code_bytes(sql, true, DollarTagReading::Postgres),
+                sql_code_bytes(sql, false, DollarTagReading::Postgres),
+                "{sql:?}"
+            );
             assert!(ensure_no_backslash_quote_differential(sql).is_ok(), "{sql:?}");
         }
         // For `SELECT '\'` the outcome is therefore the parser's alone: it either accepts the
@@ -4742,8 +4893,14 @@ mod tests {
         // the backslash. The guard does not bet on which reading the parser applies, so the text
         // is refused under both.
         let escaped = "SELECT E'a\\'b'";
-        assert_eq!(sql_code_bytes(escaped, true), b"SELECT E");
-        assert_eq!(sql_code_bytes(escaped, false), b"SELECT Eb");
+        assert_eq!(
+            sql_code_bytes(escaped, true, DollarTagReading::Postgres),
+            b"SELECT E"
+        );
+        assert_eq!(
+            sql_code_bytes(escaped, false, DollarTagReading::Postgres),
+            b"SELECT Eb"
+        );
         assert!(matches!(
             ensure_no_backslash_quote_differential(escaped),
             Err(QdxError::ReadOnlyViolation(_))
@@ -5206,5 +5363,278 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    /// A `SELECT 1` query whose single projection item is `value`.
+    fn query_with_literal(value: SqlValue) -> Query {
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 1").unwrap();
+        let Some(Statement::Query(mut query)) = statements.into_iter().next() else {
+            unreachable!("SELECT 1 parses as a single query");
+        };
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            unreachable!("SELECT 1 has a SELECT body");
+        };
+        select.projection[0] = SelectItem::UnnamedExpr(Expr::Value(value.with_empty_span()));
+        *query
+    }
+
+    #[test]
+    fn dollar_quote_tag_differentials_are_refused_on_input_and_rendering() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+        let target = "\"public\".\"users\"";
+
+        // `SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$`: PostgreSQL ends the tag at the first
+        // `$`, so the tag is `a`, the first string is `$a$b$ $a$`, and `pg_sleep(1)` is code.
+        // A permissive lexer reads the tag `a$b` and takes everything after `SELECT ` as one
+        // string literal. Whatever the parser makes of it, the two readings disagree on which
+        // bytes are code, so the text is refused before it is parsed.
+        let injected = "SELECT $a$b$ $a$ , pg_sleep(1), $a$ $a$b$";
+        assert_eq!(
+            sql_code_bytes(injected, false, DollarTagReading::Postgres),
+            b"SELECT  , pg_sleep(1), b$"
+        );
+        assert_eq!(
+            sql_code_bytes(injected, false, DollarTagReading::Permissive),
+            b"SELECT "
+        );
+        assert!(matches!(
+            ensure_no_dollar_quote_tag_differential(injected),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+        ));
+        for policy in [&ro, &rw] {
+            assert!(
+                matches!(
+                    validate_sql_statements(injected, policy),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "readonly = {}",
+                policy.readonly
+            );
+        }
+        assert!(matches!(
+            parse_single_readonly_query(injected),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+        ));
+
+        // The clause entry points refuse it on the raw caller text, before a statement is
+        // assembled around it.
+        let clause = "note = $a$b$ $a$ OR note = $a$ $a$b$";
+        assert!(matches!(
+            validate_sql_where_clause(clause),
+            Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+        ));
+        for (filter, order_by) in [
+            (Some(clause), None),
+            (None, Some(clause)),
+            (Some("id = 1"), Some(clause)),
+        ] {
+            assert!(
+                matches!(
+                    build_sql_browse_query(target, filter, order_by, 50, 0),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "filter = {filter:?}, order_by = {order_by:?}"
+            );
+        }
+
+        // Classification parses arbitrary text; it is never labelled a safe read.
+        let classified = classify_query(DriverKind::Postgres, injected, EnvironmentTag::Local);
+        assert_eq!(classified.risk, QueryRiskLevel::Mutating);
+        assert!(
+            classified
+                .hazards
+                .iter()
+                .any(|hazard| hazard.code == "unparsable_sql")
+        );
+
+        // Rendered SQL is held to the same rule, under both policies.
+        let select_one = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT 1")
+            .unwrap()
+            .remove(0);
+        for readonly in [true, false] {
+            assert!(
+                matches!(
+                    ensure_rendered_statement_matches(&select_one, injected, readonly),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "readonly = {readonly}"
+            );
+        }
+
+        // Valid PostgreSQL dollar-quoted strings pass: `$$` is read the same way by both
+        // lexers (a tag never starts with `$`), and so is a tagged string whose content does
+        // not open with tag bytes followed by `$`.
+        for sql in [
+            "SELECT $$hello$$",
+            "SELECT $tag$hello$tag$",
+            "SELECT $tag$ $b$ $tag$, $$, 1$$",
+            "SELECT $tag$/*x*/$tag$::text",
+            "SELECT $tag$$1$tag$",
+        ] {
+            assert!(ensure_no_dollar_quote_tag_differential(sql).is_ok(), "{sql}");
+            for policy in [&ro, &rw] {
+                assert!(
+                    validate_sql_statements(sql, policy).is_ok(),
+                    "{sql}, readonly = {}",
+                    policy.readonly
+                );
+            }
+        }
+        for sql in [
+            "SELECT a$b$c FROM t WHERE id = $1",
+            "SELECT $tag$a\\'b$tag$",
+            "note = $$--$$",
+        ] {
+            assert!(ensure_no_dollar_quote_tag_differential(sql).is_ok(), "{sql}");
+        }
+        assert_eq!(
+            validate_sql_statements("SELECT $tag$hello$tag$", &ro).unwrap(),
+            vec!["SELECT $tag$hello$tag$".to_string()]
+        );
+        for sql in ["SELECT $$hello$$", "SELECT $tag$hello$tag$"] {
+            assert_eq!(
+                classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local).risk,
+                QueryRiskLevel::SafeRead,
+                "{sql}"
+            );
+        }
+        assert!(
+            build_sql_browse_query(target, Some("note = $tag$/*x*/$tag$"), None, 50, 0).is_ok()
+        );
+
+        // A tagged string whose content opens with tag bytes and then a `$` is ambiguous even
+        // when PostgreSQL alone would read it as intended: as soon as anything follows the
+        // string, the readings disagree on where it ends, so it is refused rather than betting
+        // on the parser. Leading the content with any other character, or using `$$`, is
+        // unambiguous.
+        for sql in [
+            "SELECT $tag$hello$tag$, 1",
+            "SELECT $tag$$tag$::text",
+            "SELECT COALESCE(name, $tag$abc$def$tag$) FROM users",
+        ] {
+            assert!(
+                matches!(
+                    validate_sql_statements(sql, &rw),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT $tag$ hello$tag$, 1",
+            "SELECT $$hello$tag$$, 1",
+            "SELECT $tag$'hello'$tag$::text",
+        ] {
+            assert!(validate_sql_statements(sql, &rw).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn dollar_quoted_tags_are_judged_again_in_the_parsed_tree() {
+        // A tag is valid when empty, or a letter or underscore followed by letters, digits,
+        // and underscores; `$` or anything else in it means a more permissive lexer read it.
+        for tag in [
+            None,
+            Some(String::new()),
+            Some("_".to_string()),
+            Some("a1_B".to_string()),
+        ] {
+            let literal = SqlValue::DollarQuotedString(DollarQuotedString {
+                value: "x".to_string(),
+                tag,
+            });
+            assert!(ensure_dollar_quoted_tags_valid(&literal).is_ok());
+        }
+        for tag in ["a$b", "$", "$a", "1abc", "a-b", "tag ", "é"] {
+            let literal = SqlValue::DollarQuotedString(DollarQuotedString {
+                value: "x".to_string(),
+                tag: Some(tag.to_string()),
+            });
+            assert!(
+                matches!(
+                    ensure_dollar_quoted_tags_valid(&literal),
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "{tag:?}"
+            );
+        }
+
+        // Every walk of a query reaches its literals, so a parsed tag containing `$` is refused
+        // under a readonly policy and, with its own message rather than the nesting error,
+        // under a read-write one. In practice neither walk sees one: the pre-parse guard
+        // refuses the text first.
+        let injected = query_with_literal(SqlValue::DollarQuotedString(DollarQuotedString {
+            value: " $a$ , pg_sleep(1), $a$ ".to_string(),
+            tag: Some("a$b".to_string()),
+        }));
+        for result in [
+            ensure_query_readonly(&injected),
+            ensure_query_functions_safe(&injected),
+            ensure_query_depth_bounded(&injected),
+        ] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(QdxError::ReadOnlyViolation(msg)) if msg.contains("dollar")
+                ),
+                "{result:?}"
+            );
+        }
+
+        // Parsed from text, a valid tag passes the same walks.
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, "SELECT $tag$hello$tag$").unwrap();
+        let Statement::Query(parsed) = &statements[0] else {
+            unreachable!("parses as a single query");
+        };
+        assert!(ensure_query_readonly(parsed).is_ok());
+        assert!(ensure_query_depth_bounded(parsed).is_ok());
+    }
+
+    #[test]
+    fn mongo_input_limit_rejects_oversized_commands_before_json_parsing() {
+        let policy = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        assert_eq!(MAX_MONGO_INPUT_BYTES, MAX_SQL_INPUT_BYTES);
+        let command = |padding: usize| {
+            format!(
+                r#"{{"find": "orders", "filter": {{"pad": "{}"}}}}"#,
+                "x".repeat(padding)
+            )
+        };
+        let fixed = command(0).len();
+
+        // The cap is inclusive: a command exactly at it is parsed and validated as usual.
+        let at_cap = command(MAX_MONGO_INPUT_BYTES - fixed);
+        assert_eq!(at_cap.len(), MAX_MONGO_INPUT_BYTES);
+        assert!(parse_and_validate_mongo_command(&at_cap, &policy).is_ok());
+
+        // One byte past it is refused with the size message, whether or not it is valid JSON:
+        // the check runs before the JSON parser, which would otherwise report a syntax error.
+        let over_cap = command(MAX_MONGO_INPUT_BYTES - fixed + 1);
+        assert_eq!(over_cap.len(), MAX_MONGO_INPUT_BYTES + 1);
+        assert!(matches!(
+            parse_and_validate_mongo_command(&over_cap, &policy),
+            Err(QdxError::Query(msg)) if msg.contains("input limit")
+        ));
+        let not_json = "x".repeat(MAX_MONGO_INPUT_BYTES + 1);
+        assert!(matches!(
+            parse_and_validate_mongo_command(&not_json, &policy),
+            Err(QdxError::Query(msg)) if msg.contains("input limit")
+        ));
+
+        // Surrounding whitespace is trimmed first, so only the command itself counts.
+        let padded = format!(" \n{at_cap}\n ");
+        assert!(parse_and_validate_mongo_command(&padded, &policy).is_ok());
     }
 }

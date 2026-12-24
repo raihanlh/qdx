@@ -8,9 +8,10 @@ use qdx_core::history::redact_sql_literals;
 use qdx_core::{
     ActivityLogStore, BrowseRequest, ConnectionManager, ConnectionProfile, CreateDraftRequest,
     DataValue, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
-    MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS, ProfileStore, QdxError,
-    QueryHistoryRecord, QueryResult, QueryRiskLevel, SanitizedProfile, SavedQueryStore,
-    classify_query, format_query as core_format_query, substitute_named_params,
+    MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS,
+    ProfileStore, QdxError, QueryHistoryRecord, QueryResult, QueryRiskLevel, SanitizedProfile,
+    SavedQueryStore, classify_query, format_query as core_format_query,
+    substitute_named_params_bounded,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -439,7 +440,7 @@ impl QdxMcpServer {
             let policy =
                 ExecutionPolicy::for_mcp(&profile, Some(requested_rows), requested_timeout);
 
-            let rendered_query = apply_params(&params.query, params.params.as_ref());
+            let rendered_query = apply_params(&params.query, params.params.as_ref())?;
 
             let driver = self
                 .manager
@@ -484,7 +485,7 @@ impl QdxMcpServer {
         self.tracked("explain_query", Some(target), || async {
             let profile = self.ensure_allowed(&params.connection)?;
             let policy = ExecutionPolicy::for_mcp(&profile, None, self.config.default_timeout_ms);
-            let rendered_query = apply_params(&params.query, params.params.as_ref());
+            let rendered_query = apply_params(&params.query, params.params.as_ref())?;
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -627,7 +628,7 @@ impl QdxMcpServer {
                 Some(requested_rows),
                 self.config.default_timeout_ms,
             );
-            let rendered_query = apply_params(&params.query, params.params.as_ref());
+            let rendered_query = apply_params(&params.query, params.params.as_ref())?;
 
             let driver = self
                 .manager
@@ -863,17 +864,70 @@ impl ServerHandler for QdxMcpServer {
     }
 }
 
-fn apply_params(query: &str, params: Option<&BTreeMap<String, String>>) -> String {
-    match params {
-        Some(bindings) if !bindings.is_empty() => {
-            let map: HashMap<String, String> = bindings
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            substitute_named_params(query, &map)
-        }
-        _ => query.to_string(),
+/// Most named `:param` bindings one MCP query may carry.
+const MAX_MCP_QUERY_PARAMS: usize = 64;
+
+/// Longest a single parameter name or value may be, in bytes.
+const MAX_MCP_PARAM_VALUE_BYTES: usize = 16 * 1024;
+
+/// Renders a client's query with its named `:param` bindings for `run_query`, `explain_query`
+/// and `export_query_result`. Every input is bounded before anything is rendered (the query by
+/// [`MAX_SQL_INPUT_BYTES`], the bindings by [`MAX_MCP_QUERY_PARAMS`] and
+/// [`MAX_MCP_PARAM_VALUE_BYTES`]) and the rendering is itself capped at [`MAX_SQL_INPUT_BYTES`]:
+/// a value is written once per placeholder that names it, so a short query repeating one
+/// placeholder could otherwise expand into a statement far beyond what a client may send.
+fn apply_params(query: &str, params: Option<&BTreeMap<String, String>>) -> Result<String, McpError> {
+    if query.len() > MAX_SQL_INPUT_BYTES {
+        return Err(McpError::invalid_params(
+            format!(
+                "query is {} bytes; the maximum is {MAX_SQL_INPUT_BYTES}",
+                query.len()
+            ),
+            None,
+        ));
     }
+    let Some(bindings) = params.filter(|bindings| !bindings.is_empty()) else {
+        return Ok(query.to_string());
+    };
+    if bindings.len() > MAX_MCP_QUERY_PARAMS {
+        return Err(McpError::invalid_params(
+            format!(
+                "query has {} parameters; the maximum is {MAX_MCP_QUERY_PARAMS}",
+                bindings.len()
+            ),
+            None,
+        ));
+    }
+    if let Some(name) = bindings
+        .keys()
+        .find(|name| name.len() > MAX_MCP_PARAM_VALUE_BYTES)
+    {
+        return Err(McpError::invalid_params(
+            format!(
+                "parameter name is {} bytes; the maximum is {MAX_MCP_PARAM_VALUE_BYTES}",
+                name.len()
+            ),
+            None,
+        ));
+    }
+    if let Some((name, value)) = bindings
+        .iter()
+        .find(|(_, value)| value.len() > MAX_MCP_PARAM_VALUE_BYTES)
+    {
+        return Err(McpError::invalid_params(
+            format!(
+                "value of parameter '{name}' is {} bytes; the maximum is {MAX_MCP_PARAM_VALUE_BYTES}",
+                value.len()
+            ),
+            None,
+        ));
+    }
+
+    let map: HashMap<String, String> = bindings
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    substitute_named_params_bounded(query, &map, MAX_SQL_INPUT_BYTES).map_err(map_qdx_error)
 }
 
 fn format_result_in_memory(result: &QueryResult, format: &str) -> Result<String, McpError> {
@@ -1804,6 +1858,193 @@ mod tests {
                 .list(true)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// `count` bindings named `p0`, `p1`, ... that all carry `value`.
+    fn numbered_params(count: usize, value: &str) -> BTreeMap<String, String> {
+        (0..count)
+            .map(|i| (format!("p{i}"), value.to_string()))
+            .collect()
+    }
+
+    /// Asserts `err` is an invalid-params rejection whose message names the broken bound, so a
+    /// failure caused by a missing driver cannot be mistaken for the bound being enforced.
+    fn assert_invalid_params(err: McpError, expected_fragment: &str) {
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        let message = err.message.to_string();
+        assert!(message.contains(expected_fragment), "{message}");
+    }
+
+    #[test]
+    fn apply_params_renders_bounded_bindings() {
+        // With no bindings to apply the query passes through unchanged.
+        assert_eq!(apply_params("SELECT 1", None).unwrap(), "SELECT 1");
+        assert_eq!(
+            apply_params("SELECT 1", Some(&BTreeMap::new())).unwrap(),
+            "SELECT 1"
+        );
+
+        // Every `:param` outside quotes, comments and `::` casts takes its value.
+        let params = BTreeMap::from([
+            ("org_id".to_string(), "42".to_string()),
+            ("role".to_string(), "'admin'".to_string()),
+        ]);
+        assert_eq!(
+            apply_params(
+                "SELECT id::text, ':role' FROM users WHERE org_id = :org_id AND role = :role -- :role",
+                Some(&params),
+            )
+            .unwrap(),
+            "SELECT id::text, ':role' FROM users WHERE org_id = 42 AND role = 'admin' -- :role"
+        );
+
+        // A binding may be referenced more than once while the rendering stays under the cap.
+        let org_id = numbered_params(1, "42");
+        assert_eq!(
+            apply_params(
+                "SELECT * FROM users WHERE org_id = :p0 OR parent_id = :p0",
+                Some(&org_id),
+            )
+            .unwrap(),
+            "SELECT * FROM users WHERE org_id = 42 OR parent_id = 42"
+        );
+    }
+
+    #[test]
+    fn apply_params_rejects_quadratic_placeholder_expansion() {
+        // Each input is small on its own: a 1500-byte query and one 10 KiB value, both within
+        // their bounds. Rendered, the value is written once per placeholder, to about 5 MiB.
+        let query = ":p0 ".repeat(500);
+        let params = numbered_params(1, &"x".repeat(10 * 1024));
+        let value_bytes = params["p0"].len();
+        assert!(query.len() <= MAX_SQL_INPUT_BYTES);
+        assert!(value_bytes <= MAX_MCP_PARAM_VALUE_BYTES);
+        assert!(
+            500 * value_bytes > MAX_SQL_INPUT_BYTES,
+            "the case must expand past the rendering cap"
+        );
+
+        assert!(
+            apply_params(&query, Some(&params)).is_err(),
+            "a 5 MiB rendering must be refused"
+        );
+
+        // The placeholders themselves are fine: with a small value the same query renders.
+        let small = numbered_params(1, "1");
+        assert_eq!(
+            apply_params(&query, Some(&small)).unwrap(),
+            "1 ".repeat(500)
+        );
+    }
+
+    #[test]
+    fn apply_params_rejects_oversized_queries_and_parameter_maps() {
+        // A query past the SQL input cap is refused before anything is rendered, with or
+        // without bindings; one exactly at the cap passes through.
+        let oversized = "x".repeat(MAX_SQL_INPUT_BYTES + 1);
+        let one = numbered_params(1, "1");
+        for params in [None, Some(&one)] {
+            let err = apply_params(&oversized, params).unwrap_err();
+            assert_invalid_params(err, "query is");
+        }
+        assert_eq!(
+            apply_params(&"x".repeat(MAX_SQL_INPUT_BYTES), None)
+                .unwrap()
+                .len(),
+            MAX_SQL_INPUT_BYTES
+        );
+
+        // One binding more than the cap is refused ...
+        let err = apply_params(
+            "SELECT 1",
+            Some(&numbered_params(MAX_MCP_QUERY_PARAMS + 1, "1")),
+        )
+        .unwrap_err();
+        assert_invalid_params(err, "parameters; the maximum is");
+
+        // ... while the cap itself renders in full.
+        let placeholders: Vec<String> = (0..MAX_MCP_QUERY_PARAMS)
+            .map(|i| format!(":p{i}"))
+            .collect();
+        let rendered = apply_params(
+            &format!("SELECT {}", placeholders.join(", ")),
+            Some(&numbered_params(MAX_MCP_QUERY_PARAMS, "1")),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            format!("SELECT {}", vec!["1"; MAX_MCP_QUERY_PARAMS].join(", "))
+        );
+
+        // A name past 16 KiB is refused whether or not the query refers to it.
+        let oversized_name = "n".repeat(MAX_MCP_PARAM_VALUE_BYTES + 1);
+        let long_name = BTreeMap::from([(oversized_name, "1".to_string())]);
+        let err = apply_params("SELECT 1", Some(&long_name)).unwrap_err();
+        assert_invalid_params(err, "parameter name is");
+
+        // So is a value past 16 KiB, while one exactly at 16 KiB renders.
+        let oversized_value = numbered_params(1, &"v".repeat(MAX_MCP_PARAM_VALUE_BYTES + 1));
+        let err = apply_params("SELECT :p0", Some(&oversized_value)).unwrap_err();
+        assert_invalid_params(err, "value of parameter 'p0'");
+
+        let at_cap = "v".repeat(MAX_MCP_PARAM_VALUE_BYTES);
+        let rendered = apply_params("SELECT :p0", Some(&numbered_params(1, &at_cap))).unwrap();
+        assert_eq!(rendered, format!("SELECT {at_cap}"));
+    }
+
+    #[tokio::test]
+    async fn query_tools_refuse_oversized_input_before_touching_a_driver() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        let server = server(Arc::clone(&store));
+
+        assert_invalid_params(
+            server
+                .run_query(Parameters(RunQueryParams {
+                    connection: "local-pg".into(),
+                    query: "SELECT 1".into(),
+                    params: Some(numbered_params(MAX_MCP_QUERY_PARAMS + 1, "1")),
+                    max_rows: None,
+                    timeout_ms: None,
+                }))
+                .await
+                .unwrap_err(),
+            "parameters; the maximum is",
+        );
+
+        let oversized_value = numbered_params(1, &"v".repeat(MAX_MCP_PARAM_VALUE_BYTES + 1));
+        assert_invalid_params(
+            server
+                .explain_query(Parameters(ExplainQueryParams {
+                    connection: "local-pg".into(),
+                    query: "SELECT :p0".into(),
+                    params: Some(oversized_value),
+                }))
+                .await
+                .unwrap_err(),
+            "value of parameter 'p0'",
+        );
+
+        assert_invalid_params(
+            server
+                .export_query_result(Parameters(ExportQueryResultParams {
+                    connection: "local-pg".into(),
+                    query: "x".repeat(MAX_SQL_INPUT_BYTES + 1),
+                    format: "json".into(),
+                    params: None,
+                    max_rows: None,
+                }))
+                .await
+                .unwrap_err(),
+            "query is",
         );
     }
 }

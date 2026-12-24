@@ -42,13 +42,16 @@ pub use model::{
     IndexInfo, JoinSuggestion, MutationResult, NamespaceKind, NamespaceNode, ObjectSchema,
     ObjectStats, QueryResult, QueryResultKind, SchemaTree, TabularResult,
 };
-pub use params::{extract_named_params, substitute_named_params};
+pub use params::{
+    extract_named_params, substitute_named_params, substitute_named_params_bounded,
+};
 pub use policy::{
     BuiltSqlBrowseQuery, DEFAULT_MAX_ROWS, DEFAULT_TIMEOUT_MS, ExecutionPolicy,
-    MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS, MongoCommand,
-    QueryClassification, QueryHazard, QueryRiskLevel, build_sql_browse_query, classify_query,
-    normalize_sql_where_clause, parse_and_validate_mongo_command, parse_mongo_browse_filter,
-    validate_mongo_filter_readonly, validate_sql_statements, validate_sql_where_clause,
+    MAX_MONGO_INPUT_BYTES, MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS,
+    MCP_SAMPLE_HARD_MAX_ROWS, MongoCommand, QueryClassification, QueryHazard, QueryRiskLevel,
+    build_sql_browse_query, classify_query, normalize_sql_where_clause,
+    parse_and_validate_mongo_command, parse_mongo_browse_filter, validate_mongo_filter_readonly,
+    validate_sql_statements, validate_sql_where_clause,
 };
 pub use profile::{
     AddProfileRequest, ConnectionProfile, DriverCatalogEntry, DriverKind, EnvironmentTag,
