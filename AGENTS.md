@@ -9,11 +9,13 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 3. **Bound complexity *before* parsing.** Count all operator symbols and keyword operators (including `COLLATE`, `AT TIME ZONE`, `UNION`, `INTERSECT`, `EXCEPT`, `CASE`, `CAST`, `RLIKE`, `REGEXP`, `XOR`, `DIV`, `MOD`) and bound nesting depth before calling `Parser::parse_sql`. Bound recursive AST walks (`SetExpr::SetOperation` and expressions) with an explicit depth limit.
 4. **Match readonly function allow-lists strictly.** Allow only unqualified function names (`len == 1`) or `pg_catalog`-qualified names (`len == 2 && schema.eq_ignore_ascii_case("pg_catalog")`). Reject arbitrary schema-qualified calls (e.g. `public.lower(...)`, `evil.count(*)`).
 5. **Re-parse filter and browse clauses cleanly.** Pass constructed `count_rows` queries through `validate_sql_statements` under a readonly policy, and return re-verified rendered SQL from `build_sql_browse_query`.
+6. **Check every nested `Query` recursively.** `ensure_query_readonly` must walk every subquery (`Expr::Subquery`, `Expr::InSubquery`, `Expr::Exists`, `TableFactor::Derived`, `SetExpr::Query`, CTEs) up to `MAX_READONLY_WALK_DEPTH`, blocking nested data-modifying CTEs and `SELECT ... INTO`.
 
 ## 2. MongoDB Query & Pipeline Enforcement (`qdx-core/src/policy.rs`, `qdx-mongo/src/query.rs`)
 
 1. **Enforce structural boundaries under *both* readonly and write policies.** `ensure_pipeline_supported` must run regardless of `policy.readonly`, recursively inspecting nested sub-pipelines (`$lookup`, `$unionWith`, `$facet`, etc.).
-2. **Block cross-database `$out` and `$merge`.** Reject `$out` objects containing `"db"` and `$merge` stages whose `"into"` object contains `"db"` on both `/query` and `/explain` (including `analyze = true`), even when `allow_write` is enabled.
+2. **Block cross-database `$out`, `$merge`, `$lookup`, `$unionWith`, and `$graphLookup`.** Reject any stage targeting another database via a `"db"` field (including inside nested sub-pipelines) on both `/query` and `/explain` (including `analyze = true`), even when `allow_write` is enabled.
+3. **Fail closed in the MongoDB command classifier.** Never label unparsable JSON, non-object JSON, or unrecognized commands as `SafeRead`.
 3. **Validate `/explain` whenever `analyze = true`.** Do not gate validation on `policy.readonly` alone; `/explain` with `analyze = true` executes the query/pipeline.
 4. **Attach server-side `maxTimeMS`.** Client-side `tokio::time::timeout` alone lets MongoDB keep running writes. Pass `maxTimeMS` through `db.run_command` for write commands (`insert`, `update`, `delete`, etc.) alongside client timeouts.
 
@@ -22,7 +24,7 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 1. **Re-assert `SET LOCAL statement_timeout` before every write-batch statement.** A prior `SET statement_timeout = 0` or `RESET ALL` in a write batch can otherwise clear the timeout for later statements.
 2. **Never recycle timed-out pooled connections.** Use `RecyclingMethod::Clean` in `pool_config`. When a client-side `tokio::time::timeout` expires on a pooled connection, send a best-effort cancellation (`cancel_token`) and permanently evict the connection (`deadpool_postgres::Object::take`) so it is never returned with an open transaction.
 3. **Bound database error text before formatting.** Truncate every PostgreSQL error field (`message`, `detail`, `hint`, non-DB source) on valid UTF-8 char boundaries before assembling error strings, so a small query like `repeat(...)` cannot allocate huge errors.
-4. **Cap decoded cells and result budgets — and note the upstream limit.** `qdx-pg` caps each decoded cell (`MAX_CELL_BYTES = 1 MiB`) and total kept result bytes (`MAX_RESULT_BYTES = 16 MiB`). *Known upstream boundary:* `tokio-postgres` buffers a single wire `DataRow` frame before `FromSql` runs, so cell truncation applies immediately after that frame is received.
+4. **Cap decoded cells and aggregate batch budgets — and note the upstream limit.** `qdx-pg` caps each decoded cell (`MAX_CELL_BYTES = 1 MiB`), enforces a single aggregate result byte budget (`MAX_RESULT_BYTES = 16 MiB`) and wall-clock deadline across all statements in a batch, and wraps catalog calls in `CATALOG_TIMEOUT` read-only transactions with cancel-and-evict on timeout. *Known upstream boundary:* `tokio-postgres` buffers a single wire `DataRow` frame before `FromSql` runs, so cell truncation applies immediately after that frame is received.
 
 ## 4. Secrets, Vault, Manifests & Export (`qdx-core/src/`)
 
@@ -39,7 +41,7 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 3. **Normalize namespaces and pass only the normalized value downstream.** Never check `trimmed` and then pass the raw padded string to the database driver.
 4. **Never send bearer tokens over unauthenticated plaintext `http://` by default.** `HttpRemoteConnector` refuses plaintext `http://` (even on loopback) unless `insecure_skip_verify` is explicitly enabled; `qdx mcp install --transport http` requires explicit `--allow-insecure-http` for plaintext configs. Prefer `stdio` for local MCP clients and TLS for remote access.
 5. **Require matching SANs for non-loopback TLS.** Support configurable `tls_sans` for both Remote API and MCP self-signed certificates, regenerate certs when requested SANs are missing, and warn/refuse binding `0.0.0.0` with loopback-only SANs.
-6. **Verify daemon liveness before writing client configs.** Check `McpDaemonHandle::is_alive()` before trusting `mcp_running_addr` or installing HTTP MCP configs.
+6. **Verify daemon liveness and bound dynamic key cache staleness.** Check `McpDaemonHandle::is_alive()` before trusting `mcp_running_addr` or installing HTTP MCP configs, and stop serving cached dynamic API keys once `api_keys.yaml` remains unreadable/corrupt past `MAX_STALE_KEY_CACHE_AGE`.
 
 ## 6. Workspace & Toolchain Guardrails
 

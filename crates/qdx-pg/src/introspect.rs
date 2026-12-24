@@ -1,31 +1,75 @@
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::time::Duration;
 
 use qdx_core::{
     ContainerKind, ContainerNode, FieldInfo, ForeignKeyInfo, IndexInfo, JoinSuggestion,
     NamespaceKind, NamespaceNode, ObjectSchema, ObjectStats, QdxError, Result, SchemaTree,
 };
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Transaction};
 
 use crate::decode::truncate_utf8;
-use crate::query::quote_ident;
+use crate::query::{format_pg_error, quote_ident};
 
 /// Longest catalog `comment` / `default_expr` kept in a [`FieldInfo`], in bytes.
 pub const MAX_CATALOG_TEXT_BYTES: usize = 4096;
 
-/// Client-side deadline for one catalog introspection call.
-const CATALOG_TIMEOUT_MS: u64 = 15_000;
-const CATALOG_TIMEOUT: Duration = Duration::from_millis(CATALOG_TIMEOUT_MS);
+/// Deadline for one catalog call, in milliseconds. The server enforces it through
+/// [`catalog_timeout_sql`] in every transaction a catalog call opens, and the driver holds
+/// the call to the same deadline on the client side with [`CATALOG_TIMEOUT`].
+pub const CATALOG_TIMEOUT_MS: u64 = 15_000;
+/// [`CATALOG_TIMEOUT_MS`] as a duration, for the client-side deadline.
+pub const CATALOG_TIMEOUT: Duration = Duration::from_millis(CATALOG_TIMEOUT_MS);
 
-/// Bounds one catalog call by [`CATALOG_TIMEOUT`]. The pooled connection stays usable: the
-/// driver drains the abandoned response before it runs the next command.
-async fn within_catalog_timeout<T: Send>(
-    call: impl Future<Output = Result<T>> + Send,
-) -> Result<T> {
-    tokio::time::timeout(CATALOG_TIMEOUT, call)
+/// The statement every catalog transaction opens with. `LOCAL` keeps the timeout inside the
+/// transaction, so the pooled connection's session is handed back as it was, and the value
+/// is never `0`, which PostgreSQL reads as "no timeout".
+pub fn catalog_timeout_sql() -> String {
+    format!("SET LOCAL statement_timeout = '{CATALOG_TIMEOUT_MS}ms'")
+}
+
+/// The error a caller sees when a catalog call outlives [`CATALOG_TIMEOUT`] on the client.
+pub fn catalog_timeout_error() -> QdxError {
+    QdxError::Timeout(CATALOG_TIMEOUT_MS)
+}
+
+/// A failure to open, bound or close the catalog transaction itself, as distinct from a
+/// catalog query that failed.
+fn catalog_transaction_error(err: tokio_postgres::Error) -> QdxError {
+    QdxError::Query(format!(
+        "catalog transaction failed: {}",
+        format_pg_error(&err)
+    ))
+}
+
+/// Opens a read-only transaction bounded by [`CATALOG_TIMEOUT_MS`] on the server.
+///
+/// The server thus stops a catalog query that overruns on its own, whatever the client does.
+/// The client-side deadline and the fate of the pooled connection are the driver's concern.
+async fn start_catalog_transaction(client: &mut Client) -> Result<Transaction<'_>> {
+    let tx = client
+        .build_transaction()
+        .read_only(true)
+        .start()
         .await
-        .map_err(|_| QdxError::Timeout(CATALOG_TIMEOUT_MS))?
+        .map_err(catalog_transaction_error)?;
+    if let Err(err) = tx.batch_execute(&catalog_timeout_sql()).await {
+        let _ = tx.rollback().await;
+        return Err(catalog_transaction_error(err));
+    }
+    Ok(tx)
+}
+
+async fn finish_catalog_transaction<T>(tx: Transaction<'_>, outcome: Result<T>) -> Result<T> {
+    match outcome {
+        Ok(result) => {
+            tx.rollback().await.map_err(catalog_transaction_error)?;
+            Ok(result)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
 }
 
 /// Caps a catalog text field on a character boundary, so a planted oversized `COMMENT` or
@@ -34,12 +78,26 @@ fn catalog_text(value: Option<String>) -> Option<String> {
     value.map(|text| truncate_utf8(text, MAX_CATALOG_TEXT_BYTES, "…"))
 }
 
-pub async fn list_databases(client: &Client) -> Result<Vec<String>> {
-    within_catalog_timeout(list_databases_catalog(client)).await
+/// `SHOW server_version`, the driver's health probe, under the same catalog bounds as every
+/// other catalog call.
+pub async fn server_version(client: &mut Client) -> Result<String> {
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = tx
+        .query_one("SHOW server_version", &[])
+        .await
+        .map(|row| row.get::<_, String>(0))
+        .map_err(|err| QdxError::Query(format!("health check failed: {}", format_pg_error(&err))));
+    finish_catalog_transaction(tx, outcome).await
 }
 
-async fn list_databases_catalog(client: &Client) -> Result<Vec<String>> {
-    let rows = client
+pub async fn list_databases(client: &mut Client) -> Result<Vec<String>> {
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = list_databases_catalog(&tx).await;
+    finish_catalog_transaction(tx, outcome).await
+}
+
+async fn list_databases_catalog(tx: &Transaction<'_>) -> Result<Vec<String>> {
+    let rows = tx
         .query(
             r#"
             SELECT datname
@@ -53,19 +111,21 @@ async fn list_databases_catalog(client: &Client) -> Result<Vec<String>> {
         .map_err(|err| {
             QdxError::Query(format!(
                 "listing databases failed: {}",
-                crate::query::format_pg_error(&err)
+                format_pg_error(&err)
             ))
         })?;
 
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 
-pub async fn introspect_schema(client: &Client) -> Result<SchemaTree> {
-    within_catalog_timeout(introspect_schema_catalog(client)).await
+pub async fn introspect_schema(client: &mut Client) -> Result<SchemaTree> {
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = introspect_schema_catalog(&tx).await;
+    finish_catalog_transaction(tx, outcome).await
 }
 
-async fn introspect_schema_catalog(client: &Client) -> Result<SchemaTree> {
-    let rows = client
+async fn introspect_schema_catalog(tx: &Transaction<'_>) -> Result<SchemaTree> {
+    let rows = tx
         .query(
             r#"
             SELECT
@@ -90,7 +150,7 @@ async fn introspect_schema_catalog(client: &Client) -> Result<SchemaTree> {
         .map_err(|err| {
             QdxError::Query(format!(
                 "schema introspection failed: {}",
-                crate::query::format_pg_error(&err)
+                format_pg_error(&err)
             ))
         })?;
 
@@ -135,16 +195,18 @@ async fn introspect_schema_catalog(client: &Client) -> Result<SchemaTree> {
     Ok(SchemaTree { namespaces })
 }
 
-pub async fn describe_object(client: &Client, namespace: &str, name: &str) -> Result<ObjectSchema> {
-    within_catalog_timeout(describe_object_catalog(client, namespace, name)).await
+pub async fn describe_object(client: &mut Client, namespace: &str, name: &str) -> Result<ObjectSchema> {
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = describe_object_catalog(&tx, namespace, name).await;
+    finish_catalog_transaction(tx, outcome).await
 }
 
 async fn describe_object_catalog(
-    client: &Client,
+    tx: &Transaction<'_>,
     namespace: &str,
     name: &str,
 ) -> Result<ObjectSchema> {
-    let meta_row = client
+    let meta_row = tx
         .query_opt(
             r#"
             SELECT c.oid, c.relkind::text, GREATEST(c.reltuples::bigint, 0)
@@ -155,7 +217,7 @@ async fn describe_object_catalog(
             &[&namespace, &name],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?
         .ok_or_else(|| QdxError::Query(format!("object '{namespace}.{name}' not found")))?;
 
     let rel_oid: u32 = meta_row.get(0);
@@ -168,7 +230,7 @@ async fn describe_object_catalog(
     };
 
     // Primary key columns
-    let pk_rows = client
+    let pk_rows = tx
         .query(
             r#"
             SELECT a.attname
@@ -182,11 +244,11 @@ async fn describe_object_catalog(
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?;
     let primary_key: Vec<String> = pk_rows.into_iter().map(|r| r.get(0)).collect();
 
     // Columns
-    let col_rows = client
+    let col_rows = tx
         .query(
             r#"
             SELECT
@@ -206,7 +268,7 @@ async fn describe_object_catalog(
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?;
 
     let fields = col_rows
         .into_iter()
@@ -224,7 +286,7 @@ async fn describe_object_catalog(
         .collect();
 
     // Foreign keys
-    let fk_rows = client
+    let fk_rows = tx
         .query(
             r#"
             SELECT
@@ -246,7 +308,7 @@ async fn describe_object_catalog(
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?;
 
     let foreign_keys = fk_rows
         .into_iter()
@@ -260,7 +322,7 @@ async fn describe_object_catalog(
         .collect();
 
     // Indexes
-    let idx_rows = client
+    let idx_rows = tx
         .query(
             r#"
             SELECT
@@ -281,7 +343,7 @@ async fn describe_object_catalog(
             &[&rel_oid],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?;
 
     let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
     let mut idx_order: Vec<String> = Vec::new();
@@ -322,16 +384,18 @@ async fn describe_object_catalog(
     })
 }
 
-pub async fn object_stats(client: &Client, namespace: &str, name: &str) -> Result<ObjectStats> {
-    within_catalog_timeout(object_stats_catalog(client, namespace, name)).await
+pub async fn object_stats(client: &mut Client, namespace: &str, name: &str) -> Result<ObjectStats> {
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = object_stats_catalog(&tx, namespace, name).await;
+    finish_catalog_transaction(tx, outcome).await
 }
 
 async fn object_stats_catalog(
-    client: &Client,
+    tx: &Transaction<'_>,
     namespace: &str,
     name: &str,
 ) -> Result<ObjectStats> {
-    let row = client
+    let row = tx
         .query_opt(
             r#"
             SELECT
@@ -346,7 +410,7 @@ async fn object_stats_catalog(
             &[&namespace, &name],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?
         .ok_or_else(|| QdxError::Query(format!("object '{namespace}.{name}' not found")))?;
 
     let est_rows: Option<i64> = row.get(0);
@@ -365,19 +429,21 @@ async fn object_stats_catalog(
 }
 
 pub async fn suggest_joins(
-    client: &Client,
+    client: &mut Client,
     namespace: Option<&str>,
     object: Option<&str>,
 ) -> Result<Vec<JoinSuggestion>> {
-    within_catalog_timeout(suggest_joins_catalog(client, namespace, object)).await
+    let tx = start_catalog_transaction(client).await?;
+    let outcome = suggest_joins_catalog(&tx, namespace, object).await;
+    finish_catalog_transaction(tx, outcome).await
 }
 
 async fn suggest_joins_catalog(
-    client: &Client,
+    tx: &Transaction<'_>,
     namespace: Option<&str>,
     object: Option<&str>,
 ) -> Result<Vec<JoinSuggestion>> {
-    let rows = client
+    let rows = tx
         .query(
             r#"
             SELECT
@@ -406,7 +472,7 @@ async fn suggest_joins_catalog(
             &[&namespace, &object],
         )
         .await
-        .map_err(|err| QdxError::Query(crate::query::format_pg_error(&err)))?;
+        .map_err(|err| QdxError::Query(format_pg_error(&err)))?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

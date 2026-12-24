@@ -12,7 +12,9 @@ use tokio_postgres::{Client, Row, RowStream};
 use crate::decode::{RawPgValue, cap_cell_bytes, cell_bytes};
 use crate::explain::parse_pg_explain;
 
-/// Total decoded bytes one request may keep before the rest of its rows are dropped.
+/// Total decoded bytes one batch may keep before the rest of its rows are dropped. The
+/// budget covers every statement in the batch, so they keep at most this much between them
+/// rather than this much each.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// Longest `String`, `Bytes` or `Json` cell kept; anything larger is cut down to this size.
 pub const MAX_CELL_BYTES: usize = 1024 * 1024;
@@ -29,64 +31,90 @@ fn decoded_row_bytes(cells: &[DataValue]) -> usize {
     })
 }
 
-/// Running memory budget for the rows of one request.
+/// Memory budget shared by every statement of one batch.
+///
+/// Each kept row is charged against `remaining` as it arrives, so a batch of N statements
+/// keeps at most [`MAX_RESULT_BYTES`] of rows in total rather than N times that.
 #[derive(Debug)]
 struct ByteBudget {
     remaining: usize,
-    /// A row was dropped because keeping it would have exceeded the budget.
-    exhausted: bool,
-    /// Cells cut down to [`MAX_CELL_BYTES`].
-    capped_cells: usize,
 }
 
 impl ByteBudget {
     fn new(limit: usize) -> Self {
-        Self {
-            remaining: limit,
-            exhausted: false,
-            capped_cells: 0,
-        }
+        Self { remaining: limit }
     }
 
-    /// Charges `row_bytes`, or marks the budget exhausted (returning `false`) when the row
-    /// would not fit; the caller then stops fetching without keeping that row.
+    /// Charges `row_bytes`, or returns `false` when the row would not fit in what is left;
+    /// the caller then stops fetching without keeping that row, and nothing is charged.
     fn charge(&mut self, row_bytes: usize) -> bool {
         match self.remaining.checked_sub(row_bytes) {
             Some(left) => {
                 self.remaining = left;
                 true
             }
-            None => {
-                self.exhausted = true;
-                false
-            }
+            None => false,
         }
     }
 }
 
-/// Rows decoded from a running statement, measured as they arrived and before the row cap
-/// is applied.
+/// Rows decoded from one statement, measured as they arrived and before the row cap
+/// is applied. They were charged against the [`ByteBudget`] the whole batch shares.
 #[derive(Debug)]
 struct FetchedRows {
     columns: Vec<ColumnMeta>,
     rows: Vec<Vec<DataValue>>,
-    budget: ByteBudget,
+    /// Rows this statement keeps before the row cap is proven to be hit: `max_rows + 1`.
+    cap: usize,
+    /// A row of this statement was dropped because the batch's budget could not fit it.
+    exhausted: bool,
+    /// Cells of this statement cut down to [`MAX_CELL_BYTES`].
+    capped_cells: usize,
 }
 
 impl FetchedRows {
+    /// The empty result of a statement allowed to keep `max_rows` rows.
+    fn empty(max_rows: usize) -> Self {
+        let cap = max_rows.saturating_add(1);
+        Self {
+            columns: Vec::new(),
+            rows: Vec::with_capacity(cap.min(256)),
+            cap,
+            exhausted: false,
+            capped_cells: 0,
+        }
+    }
+
+    /// Charges one decoded row against the batch's `budget` and keeps it. Returns `false`
+    /// when the row would not fit: it is dropped, the statement is marked truncated at the
+    /// result-size limit, and the drain stops.
+    fn keep_row(&mut self, cells: Vec<DataValue>, budget: &mut ByteBudget) -> bool {
+        if !budget.charge(decoded_row_bytes(&cells)) {
+            self.exhausted = true;
+            return false;
+        }
+        self.rows.push(cells);
+        true
+    }
+
+    /// True once enough rows were kept to prove the row cap was hit.
+    fn row_cap_reached(&self) -> bool {
+        self.rows.len() >= self.cap
+    }
+
     /// Applies the row cap and spells out every reason the result is incomplete.
     fn into_result(self, max_rows: usize) -> (TabularResult, Vec<String>) {
         let mut warnings = Vec::new();
-        if self.budget.capped_cells > 0 {
+        if self.capped_cells > 0 {
             warnings.push(format!(
                 "{} cell(s) exceeded the {} MiB per-cell limit and were truncated",
-                self.budget.capped_cells,
+                self.capped_cells,
                 MAX_CELL_BYTES / (1024 * 1024)
             ));
         }
-        if self.budget.exhausted {
+        if self.exhausted {
             warnings.push(format!(
-                "Result truncated at the {} MiB result-size limit; narrow the query",
+                "Result truncated at the {} MiB result-size limit for the batch; narrow the queries",
                 MAX_RESULT_BYTES / (1024 * 1024)
             ));
         }
@@ -97,7 +125,7 @@ impl FetchedRows {
 
         let take_count = self.rows.len().min(max_rows);
         let rows = self.rows.into_iter().take(take_count).collect();
-        let truncated = self.budget.exhausted || row_truncated;
+        let truncated = self.exhausted || row_truncated;
         (
             TabularResult {
                 columns: self.columns,
@@ -175,7 +203,7 @@ pub fn scrub(err: tokio_postgres::Error, secret: &str) -> QdxError {
 }
 
 /// A caller batch that passed [`validate_sql_statements`], together with the wall-clock budget
-/// it may run for: `policy.timeout_ms` per statement.
+/// it may run for: `policy.timeout_ms` for the whole batch, however many statements it holds.
 ///
 /// Preparing is kept apart from running so the driver can reject a batch before a pooled
 /// connection is checked out, and still owns that connection when the budget runs out.
@@ -196,17 +224,51 @@ pub enum BatchFailure {
     TimedOut,
 }
 
+/// The wall-clock budget of one batch: when it started and how long it may run in total.
+///
+/// Every statement is handed whatever is left, so a batch of N statements still runs for at
+/// most `policy.timeout_ms` on the server, never N times that.
+#[derive(Debug, Clone, Copy)]
+struct TimeBudget {
+    started: Instant,
+    total: Duration,
+}
+
+impl TimeBudget {
+    fn start(total: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            total,
+        }
+    }
+
+    /// Milliseconds left at `now`, never less than one: `statement_timeout = 0` would
+    /// disable the server-side timeout instead of shortening it.
+    fn remaining_ms(&self, now: Instant) -> u64 {
+        let left = self.total.saturating_sub(now.saturating_duration_since(self.started));
+        u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
+    }
+}
+
+/// Bounds one statement, and only inside its transaction, to `timeout_ms` on the server.
+fn statement_timeout_sql(timeout_ms: u64) -> String {
+    format!("SET LOCAL statement_timeout = '{timeout_ms}ms'")
+}
+
 impl PreparedBatch {
-    /// Validates `sql` under `policy` and budgets `policy.timeout_ms` per statement.
+    /// Validates `sql` under `policy` and gives the whole batch `policy.timeout_ms` to run in.
     pub fn prepare(sql: &str, policy: &ExecutionPolicy) -> Result<Self> {
         let statements = validate_sql_statements(sql, policy)?;
-        let total_budget_ms = policy
-            .timeout_ms
-            .saturating_mul(u64::try_from(statements.len().max(1)).unwrap_or(1));
-        Ok(Self {
+        Ok(Self::within_budget(statements, policy.timeout_ms))
+    }
+
+    /// A batch of `statements` that may run for `timeout_ms` in total. The statement count
+    /// plays no part, so a longer batch never gets a longer budget.
+    fn within_budget(statements: Vec<String>, timeout_ms: u64) -> Self {
+        Self {
             statements,
-            total_budget_ms,
-        })
+            total_budget_ms: timeout_ms,
+        }
     }
 
     /// Wall-clock budget for the whole batch, never less than one millisecond.
@@ -230,9 +292,11 @@ impl PreparedBatch {
         policy: &ExecutionPolicy,
         secret_to_redact: &str,
     ) -> std::result::Result<Vec<QueryResult>, BatchFailure> {
+        // One start for the client-side stop and for every statement's server-side timeout.
+        let time_budget = TimeBudget::start(self.timeout());
         let run = tokio::time::timeout(
             self.timeout(),
-            self.run(client, policy, secret_to_redact),
+            self.run(client, time_budget, policy, secret_to_redact),
         )
         .await;
         match run {
@@ -246,10 +310,11 @@ impl PreparedBatch {
     async fn run(
         &self,
         client: &mut Client,
+        time_budget: TimeBudget,
         policy: &ExecutionPolicy,
         secret_to_redact: &str,
     ) -> Result<Vec<QueryResult>> {
-        execute_query_inner(client, &self.statements, policy, secret_to_redact).await
+        execute_query_inner(client, &self.statements, time_budget, policy, secret_to_redact).await
     }
 }
 
@@ -271,10 +336,14 @@ pub async fn execute_query(
 async fn execute_query_inner(
     client: &mut Client,
     statements: &[String],
+    time_budget: TimeBudget,
     policy: &ExecutionPolicy,
     secret_to_redact: &str,
 ) -> Result<Vec<QueryResult>> {
     let mut results = Vec::with_capacity(statements.len());
+    // One budget for the whole batch: every statement's kept rows are charged against it,
+    // so the batch keeps at most [`MAX_RESULT_BYTES`] in total.
+    let mut budget = ByteBudget::new(MAX_RESULT_BYTES);
 
     let tx_builder = client.build_transaction().read_only(policy.readonly);
     let tx = tx_builder
@@ -282,20 +351,15 @@ async fn execute_query_inner(
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
 
-    let timeout_stmt = format!("SET LOCAL statement_timeout = '{}ms'", policy.timeout_ms);
-    tx.batch_execute(&timeout_stmt)
-        .await
-        .map_err(|err| scrub(err, secret_to_redact))?;
-
     for (ix, stmt) in statements.iter().enumerate() {
-        // Re-assert `statement_timeout` before every caller statement so a prior
-        // `SET statement_timeout = 0` or `RESET ALL` in a write-mode batch cannot
-        // disable timeouts for subsequent statements.
-        if !policy.readonly && ix > 0 {
-            if let Err(err) = tx.batch_execute(&timeout_stmt).await {
-                let _ = tx.rollback().await;
-                return Err(scrub(err, secret_to_redact));
-            }
+        // Each statement gets whatever is left of the batch's time budget, so N statements
+        // still run for at most `policy.timeout_ms` on the server. Re-asserting before every
+        // statement also undoes a `SET statement_timeout = 0` or `RESET ALL` run by an
+        // earlier statement in a write-mode batch.
+        let timeout_stmt = statement_timeout_sql(time_budget.remaining_ms(Instant::now()));
+        if let Err(err) = tx.batch_execute(&timeout_stmt).await {
+            let _ = tx.rollback().await;
+            return Err(scrub(err, secret_to_redact));
         }
         let start = Instant::now();
         if !looks_like_row_returning(stmt) {
@@ -320,9 +384,9 @@ async fn execute_query_inner(
         }
 
         let rows_res = if can_use_server_cursor(stmt, policy.readonly) {
-            fetch_via_cursor(&tx, stmt, policy.max_rows, secret_to_redact).await
+            fetch_via_cursor(&tx, stmt, policy.max_rows, &mut budget, secret_to_redact).await
         } else {
-            fetch_bounded_stream(&tx, stmt, policy.max_rows, secret_to_redact).await
+            fetch_bounded_stream(&tx, stmt, policy.max_rows, &mut budget, secret_to_redact).await
         };
 
         match rows_res {
@@ -360,6 +424,7 @@ async fn fetch_via_cursor(
     tx: &tokio_postgres::Transaction<'_>,
     stmt: &str,
     max_rows: usize,
+    budget: &mut ByteBudget,
     secret_to_redact: &str,
 ) -> Result<FetchedRows> {
     let body = stmt.trim().trim_end_matches(';').trim();
@@ -376,7 +441,7 @@ async fn fetch_via_cursor(
         .query_raw(&fetch_sql, std::iter::empty::<&(dyn ToSql + Sync)>())
         .await
     {
-        Ok(stream) => drain_rows(stream, max_rows, secret_to_redact).await,
+        Ok(stream) => drain_rows(stream, max_rows, budget, secret_to_redact).await,
         Err(err) => Err(scrub(err, secret_to_redact)),
     };
     let _ = tx.batch_execute("CLOSE _qdx_cur").await;
@@ -387,47 +452,47 @@ async fn fetch_bounded_stream(
     tx: &tokio_postgres::Transaction<'_>,
     stmt: &str,
     max_rows: usize,
+    budget: &mut ByteBudget,
     secret_to_redact: &str,
 ) -> Result<FetchedRows> {
     let stream = tx
         .query_raw(stmt, std::iter::empty::<&(dyn ToSql + Sync)>())
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
-    drain_rows(stream, max_rows, secret_to_redact).await
+    drain_rows(stream, max_rows, budget, secret_to_redact).await
 }
 
 /// Decodes a streaming query row by row, capping oversized cells and charging each row
-/// against [`MAX_RESULT_BYTES`] before keeping it, and stopping at the first row that does
-/// not fit or at `max_rows + 1` rows (the extra one proves the row cap was hit).
+/// against the batch's shared `budget` before keeping it, and stopping at the first row that
+/// does not fit or at `max_rows + 1` rows (the extra one proves the row cap was hit).
 ///
 /// Raw `Row` messages are never accumulated: each one is decoded and measured as it
 /// arrives, so at most a single row message is held unbudgeted at any time.
 async fn drain_rows(
     stream: RowStream,
     max_rows: usize,
+    budget: &mut ByteBudget,
     secret_to_redact: &str,
 ) -> Result<FetchedRows> {
     pin_mut!(stream);
-    let cap = max_rows.saturating_add(1);
-    let mut fetched = FetchedRows {
-        columns: Vec::new(),
-        rows: Vec::with_capacity(cap.min(256)),
-        budget: ByteBudget::new(MAX_RESULT_BYTES),
-    };
+    let mut fetched = FetchedRows::empty(max_rows);
+    let mut columns_set = false;
     while let Some(row) = stream
         .try_next()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?
     {
-        if fetched.rows.is_empty() {
+        if !columns_set {
+            // Taken from the first row seen rather than the first kept one, so a statement
+            // whose rows no longer fit the batch budget still reports its columns.
             fetched.columns = column_metas(&row);
+            columns_set = true;
         }
-        let cells = decode_row(&row, &mut fetched.budget)?;
-        if !fetched.budget.charge(decoded_row_bytes(&cells)) {
+        let cells = decode_row(&row, &mut fetched.capped_cells)?;
+        if !fetched.keep_row(cells, budget) {
             break;
         }
-        fetched.rows.push(cells);
-        if fetched.rows.len() >= cap {
+        if fetched.row_cap_reached() {
             break;
         }
     }
@@ -446,25 +511,25 @@ fn column_metas(row: &Row) -> Vec<ColumnMeta> {
         .collect()
 }
 
-/// Decodes one wire row into cells already capped at [`MAX_CELL_BYTES`], recording how many
-/// of them had to be cut in `budget`.
-fn decode_row(row: &Row, budget: &mut ByteBudget) -> Result<Vec<DataValue>> {
+/// Decodes one wire row into cells already capped at [`MAX_CELL_BYTES`], counting in
+/// `capped_cells` how many of them had to be cut.
+fn decode_row(row: &Row, capped_cells: &mut usize) -> Result<Vec<DataValue>> {
     let mut cells = Vec::with_capacity(row.len());
     for col_ix in 0..row.len() {
         let val: RawPgValue = row
             .try_get(col_ix)
             .map_err(|err| QdxError::Query(format!("column decode error: {err}")))?;
-        cells.push(kept_cell(val, budget));
+        cells.push(kept_cell(val, capped_cells));
     }
     Ok(cells)
 }
 
-/// Caps one decoded cell at [`MAX_CELL_BYTES`], counting it in `budget` when it had to be
-/// cut, whether that happened on the wire (see [`RawPgValue::truncated`]) or just here.
-fn kept_cell(val: RawPgValue, budget: &mut ByteBudget) -> DataValue {
+/// Caps one decoded cell at [`MAX_CELL_BYTES`], counting it in `capped_cells` when it had to
+/// be cut, whether that happened on the wire (see [`RawPgValue::truncated`]) or just here.
+fn kept_cell(val: RawPgValue, capped_cells: &mut usize) -> DataValue {
     let (cell, capped) = cap_cell_bytes(val.value, MAX_CELL_BYTES);
     if capped || val.truncated {
-        budget.capped_cells += 1;
+        *capped_cells += 1;
     }
     cell
 }
@@ -542,15 +607,15 @@ pub async fn browse_object(
         .start()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
-    tx.batch_execute(&format!(
-        "SET LOCAL statement_timeout = '{}ms'",
-        policy.timeout_ms
-    ))
-    .await
-    .map_err(|err| scrub(err, secret_to_redact))?;
+    tx.batch_execute(&statement_timeout_sql(policy.timeout_ms))
+        .await
+        .map_err(|err| scrub(err, secret_to_redact))?;
 
-    let fetched = fetch_bounded_stream(&tx, &built.sql, effective_limit, secret_to_redact)
-        .await?;
+    // One statement, so the whole result-size budget is its own.
+    let mut budget = ByteBudget::new(MAX_RESULT_BYTES);
+    let fetched =
+        fetch_bounded_stream(&tx, &built.sql, effective_limit, &mut budget, secret_to_redact)
+            .await?;
     let (tabular, warnings) = fetched.into_result(effective_limit);
     tx.rollback()
         .await
@@ -588,10 +653,7 @@ pub async fn explain_query(
         .start()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
-    tx.batch_execute(&format!(
-        "SET LOCAL statement_timeout = '{}ms'",
-        policy.timeout_ms
-    ))
+    tx.batch_execute(&statement_timeout_sql(policy.timeout_ms))
     .await
     .map_err(|err| scrub(err, secret_to_redact))?;
 
@@ -830,10 +892,7 @@ pub async fn count_rows(
         .start()
         .await
         .map_err(|err| scrub(err, secret_to_redact))?;
-    tx.batch_execute(&format!(
-        "SET LOCAL statement_timeout = '{}ms'",
-        policy.timeout_ms
-    ))
+    tx.batch_execute(&statement_timeout_sql(policy.timeout_ms))
     .await
     .map_err(|err| scrub(err, secret_to_redact))?;
 
@@ -907,6 +966,76 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_of_statements_shares_one_time_budget() {
+        // However many statements it holds, a batch is given `timeout_ms` once, not each.
+        let statements: Vec<String> = (0..50).map(|_| "SELECT 1".to_string()).collect();
+        let batch = PreparedBatch::within_budget(statements, 7_500);
+        assert_eq!(batch.statements.len(), 50);
+        assert_eq!(batch.total_budget_ms, 7_500, "not 50 x 7500ms");
+        assert_eq!(batch.timeout(), Duration::from_millis(7_500));
+        assert_eq!(
+            batch.timeout_error().to_string(),
+            "query error: query batch exceeded total timeout of 7500ms"
+        );
+
+        // The same budget for one statement or none at all.
+        assert_eq!(
+            PreparedBatch::within_budget(vec!["SELECT 1".to_string()], 7_500).total_budget_ms,
+            7_500
+        );
+        assert_eq!(
+            PreparedBatch::within_budget(Vec::new(), 7_500).total_budget_ms,
+            7_500
+        );
+    }
+
+    #[test]
+    fn each_statement_is_given_what_is_left_of_the_batch_time_budget() {
+        let start = Instant::now();
+        let time_budget = TimeBudget {
+            started: start,
+            total: Duration::from_millis(7_500),
+        };
+        assert_eq!(time_budget.remaining_ms(start), 7_500);
+        assert_eq!(
+            statement_timeout_sql(time_budget.remaining_ms(start + Duration::from_millis(2_500))),
+            "SET LOCAL statement_timeout = '5000ms'"
+        );
+        assert_eq!(
+            time_budget.remaining_ms(start + Duration::from_millis(7_499)),
+            1
+        );
+
+        // A leftover shorter than a millisecond rounds up, and a spent budget still yields
+        // one millisecond: `0` would switch the server-side timeout off, not shorten it.
+        assert_eq!(
+            time_budget.remaining_ms(start + Duration::from_micros(7_499_500)),
+            1
+        );
+        assert_eq!(
+            time_budget.remaining_ms(start + Duration::from_millis(7_500)),
+            1
+        );
+        assert_eq!(
+            time_budget.remaining_ms(start + Duration::from_secs(60)),
+            1
+        );
+
+        // The same holds for a batch that was given no budget at all.
+        let unbudgeted = TimeBudget::start(Duration::ZERO);
+        assert_eq!(unbudgeted.remaining_ms(Instant::now()), 1);
+    }
+
+    #[test]
+    fn statement_timeouts_are_local_to_the_transaction() {
+        assert_eq!(
+            statement_timeout_sql(5_000),
+            "SET LOCAL statement_timeout = '5000ms'"
+        );
+        assert_eq!(statement_timeout_sql(1), "SET LOCAL statement_timeout = '1ms'");
+    }
+
+    #[test]
     fn count_rows_sql_quotes_the_target_and_splices_the_filter_behind_where() {
         let plain = count_rows_sql("public", "users", None);
         assert_eq!(plain, "SELECT COUNT(*)::bigint FROM \"public\".\"users\"");
@@ -931,12 +1060,16 @@ mod tests {
         assert!(filtered.ends_with("id = 7"), "{filtered}");
     }
 
-    fn fetched(budget: ByteBudget, rows: Vec<Vec<DataValue>>) -> FetchedRows {
-        FetchedRows {
-            columns: Vec::new(),
-            rows,
-            budget,
+    /// Replays `rows` through the same accounting `drain_rows` uses: each row that fits the
+    /// shared `budget` is kept, and the first that does not, or the row cap, ends the replay.
+    fn drained(budget: &mut ByteBudget, rows: Vec<Vec<DataValue>>, max_rows: usize) -> FetchedRows {
+        let mut fetched = FetchedRows::empty(max_rows);
+        for row in rows {
+            if !fetched.keep_row(row, budget) || fetched.row_cap_reached() {
+                break;
+            }
         }
+        fetched
     }
 
     fn text_row(bytes: usize) -> Vec<DataValue> {
@@ -951,12 +1084,15 @@ mod tests {
         assert!(budget.charge(decoded_row_bytes(&text_row(400))));
         assert!(budget.charge(decoded_row_bytes(&text_row(400))));
         assert_eq!(budget.remaining, 1_000 - 2 * (400 + slot));
-        assert!(!budget.exhausted);
 
-        // The row that would cross the limit is not kept and never goes negative.
+        // The row that would cross the limit is not kept, is never charged, and never makes
+        // the budget negative.
         assert!(!budget.charge(decoded_row_bytes(&text_row(400))));
-        assert!(budget.exhausted);
-        assert!(budget.remaining > 0, "the overflowing row is not charged");
+        assert_eq!(
+            budget.remaining,
+            1_000 - 2 * (400 + slot),
+            "the overflowing row is not charged"
+        );
     }
 
     #[test]
@@ -965,7 +1101,9 @@ mod tests {
         let mut budget = ByteBudget::new(row_bytes);
         assert!(budget.charge(row_bytes));
         assert_eq!(budget.remaining, 0);
-        assert!(!budget.exhausted);
+        // Nothing is left, so even the smallest row no longer fits.
+        assert!(!budget.charge(1));
+        assert_eq!(budget.remaining, 0);
     }
 
     #[test]
@@ -983,14 +1121,14 @@ mod tests {
 
     #[test]
     fn a_cell_cut_on_the_wire_is_counted_like_one_capped_after_decoding() {
-        let mut budget = ByteBudget::new(1_000);
+        let mut capped_cells = 0usize;
         let on_wire = RawPgValue {
             value: DataValue::Bytes(vec![7; MAX_CELL_BYTES]),
             truncated: true,
         };
         // Already within the limit when it arrives, so nothing more is cut, yet it is reported.
         assert_eq!(
-            kept_cell(on_wire, &mut budget),
+            kept_cell(on_wire, &mut capped_cells),
             DataValue::Bytes(vec![7; MAX_CELL_BYTES])
         );
 
@@ -998,7 +1136,7 @@ mod tests {
             value: DataValue::Bytes(vec![7; MAX_CELL_BYTES + 1]),
             truncated: false,
         };
-        let DataValue::Bytes(kept) = kept_cell(after_decode, &mut budget) else {
+        let DataValue::Bytes(kept) = kept_cell(after_decode, &mut capped_cells) else {
             panic!("a bytes cell must stay bytes");
         };
         assert_eq!(kept.len(), MAX_CELL_BYTES);
@@ -1009,15 +1147,16 @@ mod tests {
                 value: DataValue::String("fits".into()),
                 truncated: false,
             },
-            &mut budget,
+            &mut capped_cells,
         );
-        assert_eq!(budget.capped_cells, 2, "only the cells that were cut are counted");
+        assert_eq!(capped_cells, 2, "only the cells that were cut are counted");
     }
 
     #[test]
     fn result_reports_the_row_cap_and_keeps_the_extra_row_out() {
-        let (result, warnings) = fetched(ByteBudget::new(1_000), vec![text_row(1), text_row(1)])
-            .into_result(1);
+        let mut budget = ByteBudget::new(1_000);
+        let (result, warnings) =
+            drained(&mut budget, vec![text_row(1), text_row(1)], 1).into_result(1);
         assert!(result.truncated);
         assert_eq!(result.total_rows, None);
         assert_eq!(result.rows.len(), 1);
@@ -1026,23 +1165,27 @@ mod tests {
 
     #[test]
     fn result_reports_an_exhausted_byte_budget_even_below_the_row_cap() {
-        let mut budget = ByteBudget::new(8);
-        assert!(!budget.charge(1_024));
-        let (result, warnings) = fetched(budget, vec![text_row(1)]).into_result(100);
+        // Room for exactly one small row.
+        let mut budget = ByteBudget::new(decoded_row_bytes(&text_row(1)));
+        let (result, warnings) =
+            drained(&mut budget, vec![text_row(1), text_row(1)], 100).into_result(100);
 
         assert!(result.truncated);
         assert_eq!(result.total_rows, None);
         assert_eq!(result.rows.len(), 1, "rows kept before the budget ran out survive");
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("16 MiB result-size limit"), "{warnings:?}");
+        assert_eq!(
+            warnings,
+            ["Result truncated at the 16 MiB result-size limit for the batch; narrow the queries"]
+        );
     }
 
     #[test]
     fn result_reports_every_truncation_reason_together() {
-        let mut budget = ByteBudget::new(0);
-        budget.capped_cells = 3;
-        assert!(!budget.charge(1));
-        let (result, warnings) = fetched(budget, vec![text_row(1), text_row(1)]).into_result(1);
+        let mut fetched = FetchedRows::empty(1);
+        fetched.rows = vec![text_row(1), text_row(1)];
+        fetched.exhausted = true;
+        fetched.capped_cells = 3;
+        let (result, warnings) = fetched.into_result(1);
 
         assert!(result.truncated);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
@@ -1053,11 +1196,87 @@ mod tests {
 
     #[test]
     fn an_untruncated_result_carries_no_warnings() {
-        let (result, warnings) = fetched(ByteBudget::new(1_000), vec![text_row(1), text_row(1)])
-            .into_result(10);
+        let mut budget = ByteBudget::new(1_000);
+        let (result, warnings) =
+            drained(&mut budget, vec![text_row(1), text_row(1)], 10).into_result(10);
         assert!(!result.truncated);
         assert_eq!(result.total_rows, Some(2));
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn a_statement_keeps_one_row_more_than_the_cap_to_prove_truncation() {
+        let mut budget = ByteBudget::new(1_000);
+        let fetched = drained(&mut budget, vec![text_row(1), text_row(1), text_row(1)], 1);
+        assert_eq!(fetched.cap, 2);
+        assert_eq!(fetched.rows.len(), 2, "the drain stops at max_rows + 1 rows");
+        assert!(fetched.row_cap_reached());
+        assert!(!fetched.exhausted, "the row cap, not the budget, stopped it");
+    }
+
+    #[test]
+    fn a_later_statement_draws_on_what_the_earlier_ones_left() {
+        let slot = std::mem::size_of::<DataValue>();
+        let budget_total = 2 * (400 + slot) + (10 + slot) + 50;
+        let mut batch = ByteBudget::new(budget_total);
+
+        let first = drained(
+            &mut batch,
+            vec![text_row(400), text_row(400), text_row(400)],
+            100,
+        );
+        assert_eq!(first.rows.len(), 2);
+        assert!(first.exhausted);
+
+        // The second statement does not start over with a fresh budget...
+        let second = drained(&mut batch, vec![text_row(400)], 100);
+        assert!(second.rows.is_empty());
+        assert!(second.exhausted);
+
+        // ...but whatever is left is still there for a row that fits.
+        let third = drained(&mut batch, vec![text_row(10)], 100);
+        assert_eq!(third.rows.len(), 1);
+        assert!(!third.exhausted);
+        assert_eq!(batch.remaining, budget_total - 2 * (400 + slot) - (10 + slot));
+    }
+
+    #[test]
+    fn a_batch_keeps_at_most_max_result_bytes_in_total() {
+        // Twenty statements that each want to keep four 1 MiB rows. Sixteen such rows no
+        // longer fit in 16 MiB once their slots are counted, let alone eighty.
+        let mut batch = ByteBudget::new(MAX_RESULT_BYTES);
+        let kept: Vec<FetchedRows> = (0..20)
+            .map(|_| {
+                drained(
+                    &mut batch,
+                    (0..4).map(|_| text_row(MAX_CELL_BYTES)).collect(),
+                    1_000,
+                )
+            })
+            .collect();
+
+        let total_kept: usize = kept
+            .iter()
+            .flat_map(|fetched| &fetched.rows)
+            .map(|row| decoded_row_bytes(row))
+            .sum::<usize>();
+        assert!(total_kept <= MAX_RESULT_BYTES, "{total_kept}");
+        assert_eq!(
+            total_kept + batch.remaining,
+            MAX_RESULT_BYTES,
+            "every kept byte is charged exactly once"
+        );
+        assert_eq!(kept[0].rows.len(), 4, "the first statement keeps all its rows");
+        let rows_kept: usize = kept.iter().map(|fetched| fetched.rows.len()).sum::<usize>();
+        assert_eq!(
+            rows_kept, 15,
+            "sixteen 1 MiB rows plus their slots would exceed the 16 MiB budget"
+        );
+        assert_eq!(
+            kept.iter().filter(|fetched| fetched.exhausted).count(),
+            17,
+            "every statement after the budget ran out is truncated"
+        );
     }
 
     #[test]

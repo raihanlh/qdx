@@ -280,6 +280,10 @@ const MONGO_FORBIDDEN_STAGES: &[&str] = &["$changeStream", "$currentOp", "$listL
 /// `find` options that turn the cursor into a never-ending tailable one.
 const MONGO_FIND_FORBIDDEN_OPTIONS: &[&str] = &["tailable", "awaitData"];
 
+/// MongoDB commands that only read, in the order the executor resolves them. The classifier
+/// labels no other command a safe read.
+const MONGO_READ_COMMANDS: &[&str] = &["aggregate", "count", "distinct", "find"];
+
 /// Key that selects the JavaScript engine for `$function` / `$accumulator` style payloads.
 const MONGO_JS_LANG_KEY: &str = "lang";
 
@@ -374,8 +378,10 @@ pub struct QueryClassification {
 /// Classifies a SQL or MongoDB query into `SafeRead`, `Mutating`, or `Destructive`
 /// and lists any detected hazards.
 ///
-/// Fails closed: SQL that does not parse, or whose `SELECT` calls a function outside
-/// [`ALLOWED_READONLY_FUNCTIONS`], is never `SafeRead`, so history redacts it and MCP excludes it.
+/// Fails closed for both drivers: SQL that does not parse or whose `SELECT` calls a function
+/// outside [`ALLOWED_READONLY_FUNCTIONS`], and a MongoDB command that is not a recognised read
+/// (`find` / `aggregate` / `count` / `distinct`), are never `SafeRead`, so history redacts
+/// them and MCP excludes them.
 #[must_use]
 pub fn classify_query(driver: DriverKind, query: &str, env: EnvironmentTag) -> QueryClassification {
     let mut hazards = Vec::new();
@@ -430,6 +436,15 @@ fn push_hazard(
     });
 }
 
+/// The message of a walker error that carries one (`ReadOnlyViolation` / `Query`), prefixed
+/// so it can be appended to the hazard that reports it.
+fn readonly_error_detail(err: &QdxError) -> String {
+    match err {
+        QdxError::ReadOnlyViolation(message) | QdxError::Query(message) => format!(": {message}"),
+        _ => String::new(),
+    }
+}
+
 fn classify_sql(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel, String) {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -464,26 +479,29 @@ fn classify_sql(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel,
 fn classify_sql_stmt(stmt: &Statement, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel, String) {
     match stmt {
         Statement::Query(q) => {
-            if ensure_query_readonly(q).is_err() {
+            // The structural walk reaches every nested query, so a `SELECT ... INTO` or a
+            // data-modifying CTE below the top level is caught here as well.
+            if let Err(err) = ensure_query_readonly(q) {
                 push_hazard(
                     hazards,
                     "mutating_query_clause",
-                    "Query contains data-modifying CTE, SELECT ... INTO, or a row-locking clause (FOR UPDATE / FOR SHARE)",
+                    format!(
+                        "Query contains data-modifying CTE, SELECT ... INTO, or a row-locking \
+                         clause (FOR UPDATE / FOR SHARE){}",
+                        readonly_error_detail(&err)
+                    ),
                     QueryRiskLevel::Mutating,
                 );
                 (QueryRiskLevel::Mutating, "QUERY (WRITE)".into())
             } else if let Err(err) = ensure_query_functions_safe(q) {
                 // The walker's own message names the refused function or the nesting limit.
-                let detail = match &err {
-                    QdxError::ReadOnlyViolation(message) | QdxError::Query(message) => {
-                        format!(": {message}")
-                    }
-                    _ => String::new(),
-                };
                 push_hazard(
                     hazards,
                     "unverified_read",
-                    format!("Query cannot be verified as a safe read{detail}"),
+                    format!(
+                        "Query cannot be verified as a safe read{}",
+                        readonly_error_detail(&err)
+                    ),
                     QueryRiskLevel::Mutating,
                 );
                 (QueryRiskLevel::Mutating, "SELECT (UNVERIFIED)".into())
@@ -711,12 +729,20 @@ fn classify_sql_fallback(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryR
     (QueryRiskLevel::Mutating, "SQL".into())
 }
 
+/// Classifies a JSON-encoded MongoDB command. Fails closed: only a recognised read command
+/// ([`MONGO_READ_COMMANDS`]) naming a collection is a `SafeRead`. Text that is not JSON, JSON
+/// that is not an object, and every other command name are `Mutating` at least, because none
+/// of them can be verified as a read.
 fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLevel, String) {
     let trimmed = query.trim();
+    // An empty editor is no command at all (the executor refuses it), as in `classify_sql`.
     if trimmed.is_empty() {
         return (QueryRiskLevel::SafeRead, "find".into());
     }
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        // Not JSON: shell syntax such as `db.orders.drop()`, truncated input, stray text.
+        // Keyword evidence of a destructive operation still raises the risk; everything else
+        // fails closed as a command that cannot be verified.
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("drop") || lower.contains("$out") || lower.contains("$merge") {
             push_hazard(
@@ -727,10 +753,23 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
             );
             return (QueryRiskLevel::Destructive, "mongo".into());
         }
-        return (QueryRiskLevel::SafeRead, "mongo".into());
+        push_hazard(
+            hazards,
+            "unparsable_mongo",
+            "Text is not a valid MongoDB JSON command, so it cannot be verified as a safe read",
+            QueryRiskLevel::Mutating,
+        );
+        return (QueryRiskLevel::Mutating, "mongo".into());
     };
     let Some(obj) = val.as_object() else {
-        return (QueryRiskLevel::SafeRead, "mongo".into());
+        // Valid JSON that is not a command object: an array, a string, a number, or `null`.
+        push_hazard(
+            hazards,
+            "unparsable_mongo",
+            "MongoDB command must be a JSON object, so it cannot be verified as a safe read",
+            QueryRiskLevel::Mutating,
+        );
+        return (QueryRiskLevel::Mutating, "mongo".into());
     };
 
     if has_mongo_js_map(obj) {
@@ -842,16 +881,31 @@ fn classify_mongo(query: &str, hazards: &mut Vec<QueryHazard>) -> (QueryRiskLeve
         return (QueryRiskLevel::Destructive, "aggregate".into());
     }
 
-    let verb = if obj.contains_key("aggregate") {
-        "aggregate"
-    } else if obj.contains_key("count") {
-        "count"
-    } else if obj.contains_key("distinct") {
-        "distinct"
-    } else {
-        "find"
-    };
-    (QueryRiskLevel::SafeRead, verb.into())
+    // Only a recognised read command naming a collection is a verified read, whichever other
+    // keys ride along: the executor dispatches on the same keys. Anything else is an
+    // unrecognised or malformed command and fails closed.
+    if let Some(verb) = MONGO_READ_COMMANDS
+        .iter()
+        .copied()
+        .find(|verb| names_collection(obj, verb))
+    {
+        return (QueryRiskLevel::SafeRead, verb.into());
+    }
+    push_hazard(
+        hazards,
+        "mongo_unknown_command",
+        "Unrecognised or malformed MongoDB command: it cannot be verified as a safe read",
+        QueryRiskLevel::Mutating,
+    );
+    (QueryRiskLevel::Mutating, "mongo".into())
+}
+
+/// True when `obj` runs the read command `verb` against a named collection, which is what
+/// [`parse_and_validate_mongo_command`] dispatches on.
+fn names_collection(obj: &serde_json::Map<String, Value>, verb: &str) -> bool {
+    obj.get(verb)
+        .and_then(Value::as_str)
+        .is_some_and(|collection| !collection.trim().is_empty())
 }
 
 /// Result of building a validated read-only SQL browse query.
@@ -1800,24 +1854,14 @@ fn statement_label(stmt: &Statement) -> &'static str {
     }
 }
 
+/// Enforces the readonly rules on the structure of `query` at every nesting depth: no
+/// row-locking clause, no `SELECT ... INTO`, and no data-modifying statement, whether in the
+/// top-level query, in a CTE, in a set operation, or in any subquery, derived table, or other
+/// nested `Query`. Functions are not judged here: [`ensure_query_functions_safe`] runs the
+/// same walk with the function allow-list added, so every caller runs both.
 fn ensure_query_readonly(query: &Query) -> Result<()> {
-    ensure_query_readonly_at(query, 0)
-}
-
-/// Depth-tracked body of [`ensure_query_readonly`]. Every descent into a CTE or a set
-/// expression advances the depth, exactly like the function walk below, so a flat `UNION`
-/// chain (which opens no bracket) is bounded before this recursion follows it.
-fn ensure_query_readonly_at(query: &Query, depth: u32) -> Result<()> {
-    let depth = enter_walk_depth(depth)?;
-    ensure_no_locks(query)?;
-
-    if let Some(with) = &query.with {
-        for Cte { query: cte_q, .. } in &with.cte_tables {
-            ensure_query_readonly_at(cte_q, depth)?;
-        }
-    }
-
-    ensure_set_expr_readonly(&query.body, depth)
+    let _previous = WalkRulesGuard::enter(WalkRules::ReadOnlyStructure);
+    walk_query_functions(query, 0)
 }
 
 /// Rejects every row-locking clause (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`,
@@ -1832,29 +1876,22 @@ fn ensure_no_locks(query: &Query) -> Result<()> {
     Ok(())
 }
 
-fn ensure_set_expr_readonly(expr: &SetExpr, depth: u32) -> Result<()> {
-    let depth = enter_walk_depth(depth)?;
+/// Readonly rules for one set expression, applied to every `SetExpr` the walk reaches, so a
+/// write cannot hide below the top level: `SELECT ... INTO` creates a table, and an
+/// `INSERT` / `UPDATE` / `DELETE` / `MERGE` in place of a query body is a data-modifying
+/// CTE. Skipped entirely by depth-only walks (see [`WalkRules`]).
+fn ensure_set_expr_readonly(expr: &SetExpr) -> Result<()> {
     match expr {
-        SetExpr::Select(select) => {
-            if select.into.is_some() {
-                return Err(QdxError::ReadOnlyViolation(
-                    "SELECT ... INTO creates a table and is not permitted in readonly mode".into(),
-                ));
-            }
-            Ok(())
-        }
-        SetExpr::Query(inner) => ensure_query_readonly_at(inner, depth),
-        SetExpr::SetOperation { left, right, .. } => {
-            ensure_set_expr_readonly(left, depth)?;
-            ensure_set_expr_readonly(right, depth)
-        }
-        SetExpr::Values(_) | SetExpr::Table(_) => Ok(()),
+        SetExpr::Select(select) if select.into.is_some() => Err(QdxError::ReadOnlyViolation(
+            "SELECT ... INTO creates a table and is not permitted in readonly mode".into(),
+        )),
         SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
             Err(QdxError::ReadOnlyViolation(
                 "data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE) are not permitted in readonly mode"
                     .into(),
             ))
         }
+        _ => Ok(()),
     }
 }
 
@@ -1914,10 +1951,10 @@ fn is_unqualified_or_pg_catalog_qualified(name: &ObjectName) -> bool {
 }
 
 /// Fails closed: a function is permitted only when its leaf name is explicitly allow-listed
-/// and the call is unqualified or qualified through `pg_catalog`. Skipped entirely by
-/// depth-only walks (see [`WalkRules`]).
+/// and the call is unqualified or qualified through `pg_catalog`. Skipped entirely by walks
+/// that do not carry the function rules (see [`WalkRules`]).
 fn ensure_function_allowed(name: &ObjectName) -> Result<()> {
-    if !walk_enforces_readonly_rules() {
+    if !walk_enforces_function_rules() {
         return Ok(());
     }
     let Some(leaf) = function_leaf_ident(name) else {
@@ -1935,7 +1972,11 @@ fn ensure_function_allowed(name: &ObjectName) -> Result<()> {
 /// What a walk of a parsed query refuses besides excess depth.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkRules {
-    /// Functions outside [`ALLOWED_READONLY_FUNCTIONS`] and row-locking clauses.
+    /// The readonly rules on the structure of a statement: row-locking clauses,
+    /// `SELECT ... INTO`, and data-modifying CTEs. Functions are left to [`Self::ReadOnly`].
+    ReadOnlyStructure,
+    /// Everything in [`Self::ReadOnlyStructure`] plus functions outside
+    /// [`ALLOWED_READONLY_FUNCTIONS`].
     ReadOnly,
     /// Nothing but excess depth. Read-write policies may call any function and take row locks,
     /// yet their statements are still re-rendered with `Display`, a recursive traversal that
@@ -1949,7 +1990,15 @@ thread_local! {
 
 /// The rules are fixed for a whole walk and consulted deep inside it, so they are carried
 /// thread-locally for the walk's duration instead of widening every walker signature.
-fn walk_enforces_readonly_rules() -> bool {
+///
+/// The structural readonly rules apply to every walk but the depth-only one, so a nested
+/// `Query` meets them wherever the walk reaches it.
+fn walk_enforces_structure_rules() -> bool {
+    WALK_RULES.with(|rules| rules.get() != WalkRules::Unrestricted)
+}
+
+/// The function allow-list applies only to the full readonly walk.
+fn walk_enforces_function_rules() -> bool {
     WALK_RULES.with(|rules| rules.get() == WalkRules::ReadOnly)
 }
 
@@ -1986,11 +2035,15 @@ fn enter_walk_depth(depth: u32) -> Result<u32> {
 /// subqueries (`Expr::Subquery`, `Expr::Exists`, `IN (SELECT ...)`, function arguments),
 /// window specifications, and pipe operators.
 ///
-/// It rejects two things at every depth: dangerous or unknown PostgreSQL functions, and
-/// row-locking clauses (`FOR UPDATE`, `FOR SHARE`, ...). `ensure_query_readonly` only sees the
-/// query it is handed, its CTEs, and set operations; this walk is what reaches nested
-/// subqueries, so a lock clause can never hide below the top level.
+/// Every nested `Query` (a CTE body, a parenthesised set operand, a derived table, a scalar or
+/// `EXISTS` subquery, an `IN (SELECT ...)`, a subquery argument, ...) passes through
+/// `walk_query_functions` and `walk_set_expr_functions` again, so at every depth the walk
+/// rejects all four things: dangerous or unknown PostgreSQL functions, row-locking clauses
+/// (`FOR UPDATE`, `FOR SHARE`, ...), `SELECT ... INTO`, and data-modifying CTEs. None of them
+/// can hide below the top level. [`ensure_query_readonly`] is this walk without the function
+/// rules.
 fn ensure_query_functions_safe(query: &Query) -> Result<()> {
+    let _previous = WalkRulesGuard::enter(WalkRules::ReadOnly);
     walk_query_functions(query, 0)
 }
 
@@ -2007,7 +2060,7 @@ fn ensure_query_depth_bounded(query: &Query) -> Result<()> {
 
 fn walk_query_functions(query: &Query, depth: u32) -> Result<()> {
     let depth = enter_walk_depth(depth)?;
-    if walk_enforces_readonly_rules() {
+    if walk_enforces_structure_rules() {
         ensure_no_locks(query)?;
     }
     if let Some(with) = &query.with {
@@ -2151,6 +2204,9 @@ fn walk_pipe_operator_functions(pipe: &PipeOperator, depth: u32) -> Result<()> {
 
 fn walk_set_expr_functions(set_expr: &SetExpr, depth: u32) -> Result<()> {
     let depth = enter_walk_depth(depth)?;
+    if walk_enforces_structure_rules() {
+        ensure_set_expr_readonly(set_expr)?;
+    }
     match set_expr {
         SetExpr::Select(select) => walk_select_functions(select, depth),
         SetExpr::Query(inner) => walk_query_functions(inner, depth),
@@ -2166,8 +2222,9 @@ fn walk_set_expr_functions(set_expr: &SetExpr, depth: u32) -> Result<()> {
             }
             Ok(())
         }
-        // `TABLE name` carries no callable expressions; data-modifying CTEs are rejected
-        // outright by `ensure_query_readonly` before this walk runs.
+        // `TABLE name` carries no callable expressions. The data-modifying forms are a whole
+        // `INSERT` / `UPDATE` / `DELETE` / `MERGE` in place of a query body (a data-modifying
+        // CTE): the readonly rules above refuse it, and a depth-only walk leaves it alone.
         SetExpr::Table(_)
         | SetExpr::Insert(_)
         | SetExpr::Update(_)
@@ -2565,7 +2622,7 @@ fn walk_function_functions(function: &Function, depth: u32) -> Result<()> {
 fn walk_object_name_functions(name: &ObjectName, depth: u32) -> Result<()> {
     for part in &name.0 {
         if let ObjectNamePart::Function(part) = part {
-            if walk_enforces_readonly_rules() && !is_allowed_function_leaf(&part.name.value) {
+            if walk_enforces_function_rules() && !is_allowed_function_leaf(&part.name.value) {
                 return Err(denied_function_error(&part.name.value));
             }
             walk_function_args_functions(&part.args, depth)?;
@@ -3424,27 +3481,42 @@ fn validate_pipeline_readonly(stages: &[Value]) -> Result<()> {
     })
 }
 
-/// True when `body` makes `op` a cross-database write: a `$out` document naming a `"db"`, or a
-/// `$merge` whose `"into"` document does. Only the document forms can carry a database: a bare
-/// collection name (`{"$out": "x"}`, `{"$merge": {"into": "x"}}`) and a document without `"db"`
-/// target the database the aggregate runs against.
+/// True when `body` makes `op` reach outside the database the connection is bound to. Only
+/// the document forms can carry a database: a `$out` document with a `"db"` key, a `$merge`
+/// whose `"into"` document has one, and a `$lookup` / `$unionWith` / `$graphLookup` whose
+/// `"from"` / `"coll"` document has one. The three reading stages know no `"db"` option of
+/// their own, so a top-level `"db"` in their body counts as well. A bare collection name
+/// (`{"$out": "x"}`, `{"$merge": {"into": "x"}}`, `{"$lookup": {"from": "x"}}`) and a
+/// document without `"db"` target the database the aggregate runs against.
 fn targets_another_database(op: &str, body: &Value) -> bool {
-    let document = body.as_object();
-    match op {
-        "$out" => document.is_some_and(|out| out.contains_key("db")),
-        "$merge" => document
-            .and_then(|merge| merge.get("into"))
+    let Some(document) = body.as_object() else {
+        // A bare collection name (`{"$unionWith": "items"}`) stays in the connection's database.
+        return false;
+    };
+    // The target of `op` when spelled as a document, `{ "db": ..., "coll": ... }`.
+    let target_names_database = |key: &str| {
+        document
+            .get(key)
             .and_then(Value::as_object)
-            .is_some_and(|into| into.contains_key("db")),
+            .is_some_and(|target| target.contains_key("db"))
+    };
+    match op {
+        "$out" => document.contains_key("db"),
+        "$merge" => target_names_database("into"),
+        "$lookup" | "$graphLookup" => {
+            target_names_database("from") || document.contains_key("db")
+        }
+        "$unionWith" => target_names_database("coll") || document.contains_key("db"),
         _ => false,
     }
 }
 
 /// Rejects, whatever the policy, the stages no profile may run: the stages in
 /// [`MONGO_FORBIDDEN_STAGES`] (a `$changeStream` cursor is tailable, so draining it never
-/// returns and the pooled connection stays pinned), and a `$out` / `$merge` that writes to
-/// another database. Cross-database writes are refused even where writes are allowed, because
-/// the policy only ever governs the connection's own database.
+/// returns and the pooled connection stays pinned), and any stage that targets another
+/// database: a `$out` / `$merge` writing there or a `$lookup` / `$unionWith` /
+/// `$graphLookup` reading there. Cross-database stages are refused even where writes are
+/// allowed, because the policy only ever governs the connection's own database.
 fn ensure_pipeline_supported(stages: &[Value]) -> Result<()> {
     walk_pipeline_stages(stages, &mut |op, body| {
         if MONGO_FORBIDDEN_STAGES.contains(&op) {
@@ -3454,7 +3526,7 @@ fn ensure_pipeline_supported(stages: &[Value]) -> Result<()> {
         }
         if targets_another_database(op, body) {
             return Err(QdxError::Query(format!(
-                "aggregation stage '{op}' may not write to another database: remove the 'db' \
+                "aggregation stage '{op}' may not target another database: remove the 'db' \
                  field from its target"
             )));
         }
@@ -4894,6 +4966,244 @@ mod tests {
             assert!(
                 parse_and_validate_mongo_command(cmd, &ro).is_ok(),
                 "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn mongo_rejects_cross_database_lookup_unionwith_and_graphlookup_under_every_policy() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+
+        // A `$lookup` / `$unionWith` / `$graphLookup` whose target names a database reaches
+        // outside the database the policy governs, so it is refused whether or not writes are
+        // allowed: at the top level, inside a `$lookup` / `$unionWith` sub-pipeline, and
+        // inside a `$facet`.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": {"db": "other", "coll": "items"}, "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"db": "other", "from": "items", "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"coll": {"db": "other", "coll": "items"}}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"db": "other", "coll": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$graphLookup": {"from": {"db": "other", "coll": "items"}, "startWith": "$_id", "connectFromField": "_id", "connectToField": "parent", "as": "chain"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"coll": "items", "pipeline": [{"$lookup": {"from": {"db": "other", "coll": "more"}, "as": "more"}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$unionWith": {"coll": {"db": "other", "coll": "more"}}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "pipeline": [{"$lookup": {"from": "items2", "pipeline": [{"$graphLookup": {"from": {"db": "other", "coll": "more"}, "startWith": "$_id", "connectFromField": "_id", "connectToField": "parent", "as": "chain"}}], "as": "nested"}}], "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$facet": {"linked": [{"$unionWith": {"coll": {"db": "other", "coll": "items"}}}]}}]}"#,
+        ] {
+            for policy in [&ro, &rw] {
+                let res = parse_and_validate_mongo_command(cmd, policy);
+                assert!(
+                    matches!(&res, Err(QdxError::Query(msg)) if msg.contains("another database")),
+                    "{cmd} (readonly = {}): {res:?}",
+                    policy.readonly
+                );
+            }
+        }
+
+        // A target in the connection's own database (a bare collection name, or a document
+        // without `"db"`) stays allowed under both policies, and a field merely named `db`
+        // deeper inside the stage is data, not a target.
+        for cmd in [
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "localField": "item_id", "foreignField": "_id", "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": "items", "let": {"db": "$db"}, "pipeline": [{"$match": {"db": "$$db"}}], "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$lookup": {"from": {"coll": "items"}, "as": "items"}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": "items"}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$unionWith": {"coll": "items", "pipeline": [{"$addFields": {"db": "other"}}]}}]}"#,
+            r#"{"aggregate": "orders", "pipeline": [{"$graphLookup": {"from": "items", "startWith": "$_id", "connectFromField": "_id", "connectToField": "parent", "as": "chain"}}]}"#,
+        ] {
+            assert!(parse_and_validate_mongo_command(cmd, &ro).is_ok(), "{cmd}");
+            assert!(parse_and_validate_mongo_command(cmd, &rw).is_ok(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn classify_mongo_never_marks_unknown_or_malformed_commands_as_safe_read() {
+        // The recognised read commands keep their verb and stay safe reads.
+        for (query, verb) in [
+            (r#"{"find": "orders", "filter": {"status": "paid"}, "limit": 20}"#, "find"),
+            (
+                r#"{"aggregate": "orders", "pipeline": [{"$match": {"status": "paid"}}]}"#,
+                "aggregate",
+            ),
+            (r#"{"count": "orders", "filter": {"status": "paid"}}"#, "count"),
+            (r#"{"distinct": "orders", "field": "status"}"#, "distinct"),
+        ] {
+            let classified = classify_query(DriverKind::Mongo, query, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::SafeRead, "{query}");
+            assert_eq!(classified.verb, verb, "{query}");
+            assert!(classified.hazards.is_empty(), "{query}");
+        }
+
+        // Text that is not JSON fails closed; keyword evidence of a drop still escalates.
+        for query in [
+            "db.orders.find({})",
+            "db.orders.updateMany({}, {$set: {paid: true}})",
+            "this is not a command",
+            "{",
+        ] {
+            let classified = classify_query(DriverKind::Mongo, query, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{query}");
+            assert!(
+                classified
+                    .hazards
+                    .iter()
+                    .any(|hazard| hazard.code == "unparsable_mongo"),
+                "{query}"
+            );
+        }
+        for query in [
+            "db.orders.drop()",
+            "db.orders.aggregate([{$out: {db: 'other'}}])",
+        ] {
+            let classified = classify_query(DriverKind::Mongo, query, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Destructive, "{query}");
+        }
+
+        // JSON that is not a command object fails closed as well.
+        for query in [
+            r#""find""#,
+            "42",
+            "null",
+            "true",
+            r#"["find"]"#,
+            r#"[{"find": "orders"}]"#,
+        ] {
+            let classified = classify_query(DriverKind::Mongo, query, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{query}");
+            assert!(
+                classified
+                    .hazards
+                    .iter()
+                    .any(|hazard| hazard.code == "unparsable_mongo"),
+                "{query}"
+            );
+        }
+
+        // A well-formed object running anything but a read command is never a safe read:
+        // wire-level writes and admin commands the executor does not model, an empty object,
+        // and a read command whose collection is missing or malformed.
+        for query in [
+            r#"{"insert": "orders", "documents": [{"a": 1}]}"#,
+            r#"{"update": "orders", "updates": [{"q": {}, "u": {"$set": {"a": 1}}}]}"#,
+            r#"{"delete": "orders", "deletes": [{"q": {}, "limit": 0}]}"#,
+            r#"{"findAndModify": "orders", "update": {"$set": {"a": 1}}}"#,
+            r#"{"create": "orders"}"#,
+            r#"{"killCursors": "orders", "cursors": [0]}"#,
+            r#"{}"#,
+            r#"{"frobnicate": "orders"}"#,
+            r#"{"find": 42}"#,
+            r#"{"find": "   "}"#,
+        ] {
+            let classified = classify_query(DriverKind::Mongo, query, EnvironmentTag::Local);
+            assert_eq!(classified.risk, QueryRiskLevel::Mutating, "{query}");
+            assert_eq!(classified.verb, "mongo", "{query}");
+            assert!(
+                classified
+                    .hazards
+                    .iter()
+                    .any(|hazard| hazard.code == "mongo_unknown_command"),
+                "{query}"
+            );
+        }
+
+        // A write command outranks an unrecognised key riding along with it, and on a prod
+        // profile anything that is not a safe read asks for typed confirmation.
+        let mixed = classify_query(
+            DriverKind::Mongo,
+            r#"{"find": "orders", "insertOne": "orders"}"#,
+            EnvironmentTag::Local,
+        );
+        assert_eq!(mixed.risk, QueryRiskLevel::Mutating);
+        assert_eq!(mixed.verb, "insertOne");
+        let prod_unknown = classify_query(
+            DriverKind::Mongo,
+            r#"{"frobnicate": "orders"}"#,
+            EnvironmentTag::Prod,
+        );
+        assert_eq!(prod_unknown.risk, QueryRiskLevel::Mutating);
+        assert!(prod_unknown.requires_typed_confirmation);
+    }
+
+    #[test]
+    fn readonly_blocks_select_into_and_data_modifying_ctes_in_every_nested_query() {
+        let ro = ExecutionPolicy {
+            readonly: true,
+            max_rows: 100,
+            timeout_ms: 5000,
+        };
+        let rw = ExecutionPolicy {
+            readonly: false,
+            ..ro
+        };
+
+        // A nested `Query` is a whole query: it can create a table or modify data from inside
+        // a derived table, a scalar or `EXISTS` subquery, an `IN (SELECT ...)`, or a CTE, at
+        // any depth. Each is refused under readonly and never classified as a safe read.
+        for sql in [
+            "SELECT * INTO backup_users FROM users",
+            "WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted",
+            "SELECT * FROM (SELECT * INTO backup_users FROM users) AS b",
+            "SELECT * FROM (WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted) AS d",
+            "SELECT * FROM users JOIN (SELECT * INTO backup_users FROM users) AS b ON true",
+            "SELECT (SELECT * INTO backup_users FROM users) AS b",
+            "SELECT EXISTS (SELECT * INTO backup_users FROM users)",
+            "SELECT EXISTS (WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted)",
+            "SELECT 1 FROM users WHERE id IN (SELECT id INTO backup_ids FROM users)",
+            "WITH c AS (SELECT * FROM (SELECT * INTO backup_users FROM users) AS b) SELECT * FROM c",
+            "WITH c AS (SELECT EXISTS (WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted)) SELECT * FROM c",
+            "SELECT * FROM (SELECT * FROM (WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted) AS d) AS deep_q",
+            "EXPLAIN SELECT * FROM (SELECT * INTO backup_users FROM users) AS b",
+        ] {
+            let res = validate_sql_statements(sql, &ro);
+            assert!(
+                matches!(res, Err(QdxError::ReadOnlyViolation(_))),
+                "{sql}: {res:?}"
+            );
+            assert_eq!(
+                classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local).risk,
+                QueryRiskLevel::Mutating,
+                "{sql}"
+            );
+        }
+
+        // The nested query is judged on its own: the structural readonly walk refuses it, the
+        // full readonly walk refuses it as well, and the depth-only walk of a read-write policy
+        // leaves it alone, so a write profile can still run it.
+        for sql in [
+            "SELECT * FROM (SELECT * INTO backup_users FROM users) AS b",
+            "SELECT * FROM (WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted) AS d",
+        ] {
+            let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).unwrap();
+            let Statement::Query(query) = &statements[0] else {
+                unreachable!("{sql} parses as a single query");
+            };
+            assert!(ensure_query_readonly(query).is_err(), "{sql}");
+            assert!(ensure_query_functions_safe(query).is_err(), "{sql}");
+            assert!(ensure_query_depth_bounded(query).is_ok(), "{sql}");
+            assert!(validate_sql_statements(sql, &rw).is_ok(), "{sql}");
+        }
+
+        // Plain nested reads stay readonly-safe.
+        for sql in [
+            "SELECT * FROM (SELECT * FROM users) AS b",
+            "SELECT * FROM (WITH c AS (SELECT * FROM users) SELECT * FROM c) AS d",
+            "SELECT (SELECT max(id) FROM users) AS top_id",
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = 1)",
+            "SELECT 1 FROM users WHERE id IN (SELECT id FROM users)",
+            "WITH c AS (SELECT * FROM (SELECT * FROM users) AS b) SELECT * FROM c",
+        ] {
+            assert!(validate_sql_statements(sql, &ro).is_ok(), "{sql}");
+            assert_eq!(
+                classify_query(DriverKind::Postgres, sql, EnvironmentTag::Local).risk,
+                QueryRiskLevel::SafeRead,
+                "{sql}"
             );
         }
     }

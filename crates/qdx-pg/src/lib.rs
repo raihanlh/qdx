@@ -107,6 +107,33 @@ impl PgDriver {
     /// out and must not wait on a session that may be stuck. It is best effort: when it does
     /// not get through, the server still stops the statement at its `statement_timeout`, and
     /// the connection is thrown away by [`discard_connection`] whatever happens here.
+    fn cancel_and_evict(
+        &self,
+        cancel_token: tokio_postgres::CancelToken,
+        client: deadpool_postgres::Object,
+    ) {
+        // The cancel request must reach the server the way its session did.
+        match self.tls_mode {
+            TlsMode::Disable => {
+                self.cancel_running_statement(async move {
+                    cancel_token.cancel_query(NoTls).await
+                });
+            }
+            tls_mode => {
+                if let Ok(tls) = build_tls_connector(tls_mode) {
+                    self.cancel_running_statement(async move {
+                        cancel_token.cancel_query(tls).await
+                    });
+                } else {
+                    tracing::warn!(
+                        "PostgreSQL TLS connector could not be rebuilt; a statement left by a timed-out call was not cancelled"
+                    );
+                }
+            }
+        }
+        discard_connection(client);
+    }
+
     fn cancel_running_statement<F>(&self, cancel: F)
     where
         F: std::future::Future<Output = std::result::Result<(), tokio_postgres::Error>>
@@ -261,12 +288,20 @@ impl DatabaseDriver for PgDriver {
 
     async fn health_check(&self) -> Result<ConnectionHealth> {
         let start = Instant::now();
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        let row = client
-            .query_one("SHOW server_version", &[])
-            .await
-            .map_err(|err| self.scrub_conn(err))?;
-        let version: String = row.get(0);
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        let version = match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::server_version(&mut client),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                return Err(introspect::catalog_timeout_error());
+            }
+        };
         Ok(ConnectionHealth {
             driver_version: format!("PostgreSQL {version}"),
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -274,23 +309,71 @@ impl DatabaseDriver for PgDriver {
     }
 
     async fn list_databases(&self) -> Result<Vec<String>> {
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        introspect::list_databases(&client).await
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::list_databases(&mut client),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                Err(introspect::catalog_timeout_error())
+            }
+        }
     }
 
     async fn introspect_schema(&self) -> Result<SchemaTree> {
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        introspect::introspect_schema(&client).await
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::introspect_schema(&mut client),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                Err(introspect::catalog_timeout_error())
+            }
+        }
     }
 
     async fn describe_object(&self, namespace: &str, name: &str) -> Result<ObjectSchema> {
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        introspect::describe_object(&client, namespace, name).await
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::describe_object(&mut client, namespace, name),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                Err(introspect::catalog_timeout_error())
+            }
+        }
     }
 
     async fn object_stats(&self, namespace: &str, name: &str) -> Result<ObjectStats> {
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        introspect::object_stats(&client, namespace, name).await
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::object_stats(&mut client, namespace, name),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                Err(introspect::catalog_timeout_error())
+            }
+        }
     }
 
     async fn count_rows(
@@ -317,8 +400,20 @@ impl DatabaseDriver for PgDriver {
         namespace: Option<&str>,
         object: Option<&str>,
     ) -> Result<Vec<JoinSuggestion>> {
-        let client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
-        introspect::suggest_joins(&client, namespace, object).await
+        let mut client = self.pool.get().await.map_err(|err| self.scrub_conn(err))?;
+        let cancel_token = client.cancel_token();
+        match tokio::time::timeout(
+            introspect::CATALOG_TIMEOUT,
+            introspect::suggest_joins(&mut client, namespace, object),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                self.cancel_and_evict(cancel_token, client);
+                Err(introspect::catalog_timeout_error())
+            }
+        }
     }
 
     async fn execute_query(
@@ -335,26 +430,7 @@ impl DatabaseDriver for PgDriver {
             Ok(results) => Ok(results),
             Err(query::BatchFailure::Failed(err)) => Err(err),
             Err(query::BatchFailure::TimedOut) => {
-                // The request must reach the server the way its session did.
-                match self.tls_mode {
-                    TlsMode::Disable => {
-                        self.cancel_running_statement(async move {
-                            cancel_token.cancel_query(NoTls).await
-                        });
-                    }
-                    tls_mode => {
-                        if let Ok(tls) = build_tls_connector(tls_mode) {
-                            self.cancel_running_statement(async move {
-                                cancel_token.cancel_query(tls).await
-                            });
-                        } else {
-                            tracing::warn!(
-                                "PostgreSQL TLS connector could not be rebuilt; a statement left by a timed-out batch was not cancelled"
-                            );
-                        }
-                    }
-                }
-                discard_connection(client);
+                self.cancel_and_evict(cancel_token, client);
                 Err(batch.timeout_error())
             }
         }

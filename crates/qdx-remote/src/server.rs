@@ -51,6 +51,11 @@ const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_AUTH_PEERS: usize = 4_096;
 /// Minimum interval between `last_used_at` rewrites of the API key manifest for one key.
 const TOUCH_LAST_USED_INTERVAL: Duration = Duration::from_secs(60);
+/// Maximum age of the keys loaded from the dynamic API key manifest (`api_keys.yaml`) while
+/// the file cannot be read or parsed to refresh them. Past it the loaded keys are dropped and
+/// every dynamic key is refused until a read succeeds, so a manifest that stays unreadable or
+/// corrupt cannot keep revoked or downgraded keys alive.
+const MAX_STALE_KEY_CACHE_AGE: Duration = Duration::from_secs(30);
 /// Maximum number of requests one API key may have in flight at the same time, so a single
 /// key cannot hold every pooled connection of a profile it shares with other keys.
 const MAX_IN_FLIGHT_PER_KEY: usize = 4;
@@ -342,20 +347,39 @@ fn manifest_fingerprint(path: &Path) -> Option<ManifestFingerprint> {
 
 /// In-memory view of the dynamic API key manifest (`api_keys.yaml`).
 ///
-/// The file is only re-read and parsed when its [`ManifestFingerprint`] changes, so a request
-/// costs one `stat` instead of a synchronous read + YAML parse, while a `revoke` (which always
-/// replaces the file) is honored on the very next request instead of being served from a stale
-/// copy.
+/// The file is only re-read and parsed when its [`ManifestFingerprint`] changes or when the
+/// loaded copy is [`MAX_STALE_KEY_CACHE_AGE`] old, so a request costs one `stat` instead of a
+/// synchronous read + YAML parse, while a `revoke` (which always replaces the file) is honored
+/// on the very next request instead of being served from a stale copy.
 ///
-/// A manifest that cannot be read or parsed is never cached: the last loaded keys stay in use
-/// under their own fingerprint, so the next request reads the file again. Only a cache that
-/// never loaded a manifest fails closed.
+/// A manifest that cannot be read or parsed is never cached. The keys loaded before are kept
+/// under their own fingerprint for at most [`MAX_STALE_KEY_CACHE_AGE`], so the next request
+/// reads the file again; past that they are dropped and no dynamic key is served until a read
+/// succeeds. A cache that never loaded a manifest fails closed the same way.
 #[derive(Debug)]
 struct DynamicKeyCache {
     store: Arc<ApiKeyStore>,
-    manifest: Mutex<Option<(Option<ManifestFingerprint>, Vec<ApiKeyRecord>)>>,
+    /// The keys of the last manifest that was read and parsed successfully, if any.
+    manifest: Mutex<Option<LoadedManifest>>,
     /// Instant of the last scheduled `touch_last_used` write, per key ID.
     last_touch: Mutex<HashMap<String, Instant>>,
+}
+
+/// The keys of a manifest that was read and parsed successfully.
+#[derive(Debug)]
+struct LoadedManifest {
+    /// Identity of the file they were read from, as `stat` reported it.
+    fingerprint: Option<ManifestFingerprint>,
+    /// When they were read and parsed. A copy that cannot be refreshed for
+    /// [`MAX_STALE_KEY_CACHE_AGE`] after that is dropped.
+    loaded_at: Instant,
+    keys: Vec<ApiKeyRecord>,
+}
+
+/// Whether the manifest loaded at `loaded_at` is too old to be served at `now` without a
+/// successful re-read; see [`MAX_STALE_KEY_CACHE_AGE`].
+fn manifest_is_stale(loaded_at: Instant, now: Instant) -> bool {
+    now.duration_since(loaded_at) >= MAX_STALE_KEY_CACHE_AGE
 }
 
 impl DynamicKeyCache {
@@ -367,20 +391,54 @@ impl DynamicKeyCache {
         }
     }
 
-    /// Verifies a raw key against the current manifest, reloading it only when the file changed.
+    /// Verifies a raw key against the current manifest, reloading it when the file changed
+    /// or when the loaded copy is [`MAX_STALE_KEY_CACHE_AGE`] old.
     ///
-    /// Fails closed only while no manifest was ever loaded: once one was, a failed read (for
-    /// example descriptor exhaustion) or parse keeps the last known good keys instead of
-    /// caching an empty list that would refuse every key until the file changes.
-    fn authenticate(&self, raw_key: &str, now: DateTime<Utc>) -> Option<ApiKeyRecord> {
+    /// `key_now` decides whether a key is active; `now` measures how long the loaded copy
+    /// went without a successful refresh.
+    ///
+    /// Fails closed while no manifest was ever loaded, and once the last one loaded could not
+    /// be refreshed for [`MAX_STALE_KEY_CACHE_AGE`] because it cannot be read (for example
+    /// descriptor exhaustion) or parsed. A shorter failure keeps the last known good keys
+    /// instead of caching an empty list that would refuse every key until the file changes;
+    /// one that lasts drops them, so a revoked or downgraded key cannot stay alive behind it.
+    fn authenticate(
+        &self,
+        raw_key: &str,
+        key_now: DateTime<Utc>,
+        now: Instant,
+    ) -> Option<ApiKeyRecord> {
         let fingerprint = manifest_fingerprint(self.store.path());
         let mut cached = self.manifest.lock().unwrap_or_else(PoisonError::into_inner);
-        if cached.as_ref().is_none_or(|(known, _)| *known != fingerprint) {
+        let needs_reload = cached.as_ref().is_none_or(|loaded| {
+            loaded.fingerprint != fingerprint || manifest_is_stale(loaded.loaded_at, now)
+        });
+        if needs_reload {
             match self.store.list() {
-                Ok(records) => *cached = Some((fingerprint, records)),
+                Ok(keys) => {
+                    *cached = Some(LoadedManifest {
+                        fingerprint,
+                        loaded_at: now,
+                        keys,
+                    });
+                }
                 Err(err) => {
-                    // Neither the keys nor the fingerprint change, so the next request retries.
-                    if claim_warn_slot(&MANIFEST_LOAD_FAILED_AT, epoch_secs()) {
+                    let expired = cached
+                        .as_ref()
+                        .is_some_and(|loaded| manifest_is_stale(loaded.loaded_at, now));
+                    if expired {
+                        // Dropped, so nothing is served from a copy that old. Logged on every
+                        // drop unlike the failures below: it happens once per failure, since
+                        // nothing is loaded again until a read succeeds.
+                        *cached = None;
+                        tracing::warn!(
+                            error = %err,
+                            max_age_secs = MAX_STALE_KEY_CACHE_AGE.as_secs(),
+                            "qdx remote API: failed to read the API key manifest, dropping the loaded keys"
+                        );
+                    } else if claim_warn_slot(&MANIFEST_LOAD_FAILED_AT, epoch_secs()) {
+                        // Neither the keys nor the fingerprint change, so the next request
+                        // retries.
                         tracing::warn!(
                             error = %err,
                             "qdx remote API: failed to read the API key manifest, keeping the loaded keys"
@@ -389,12 +447,13 @@ impl DynamicKeyCache {
                 }
             }
         }
-        let Some((_, records)) = cached.as_ref() else {
+        let Some(loaded) = cached.as_ref() else {
             return None;
         };
-        records
+        loaded
+            .keys
             .iter()
-            .find(|rec| rec.is_active_at(now) && rec.matches_raw_key(raw_key))
+            .find(|rec| rec.is_active_at(key_now) && rec.matches_raw_key(raw_key))
             .cloned()
     }
 
@@ -490,7 +549,7 @@ async fn api_key_auth_middleware(
         .cloned()
         .or_else(|| {
             let cache = state.dynamic_keys.as_ref()?;
-            let rec = cache.authenticate(&raw_key, key_now)?;
+            let rec = cache.authenticate(&raw_key, key_now, now)?;
             matched_dynamic = true;
             Some(rec)
         });
@@ -1870,6 +1929,58 @@ mod tests {
         assert_eq!(limiter.lock().len(), 1);
     }
 
+    /// `DynamicKeyCache::authenticate` as the middleware calls it, with the monotonic clock
+    /// set to `at`. The wall clock, which only matters to key expiry, is set to now.
+    fn authenticate_at(
+        cache: &DynamicKeyCache,
+        raw_key: &str,
+        at: Instant,
+    ) -> Option<ApiKeyRecord> {
+        cache.authenticate(raw_key, Utc::now(), at)
+    }
+
+    /// A key store holding its manifest in a fresh temporary directory.
+    fn dynamic_key_store() -> (tempfile::TempDir, Arc<ApiKeyStore>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(ApiKeyStore::with_dir(dir.path()));
+        (dir, store)
+    }
+
+    /// Creates key `id` in `store` and returns its raw key.
+    fn create_dynamic_key(store: &ApiKeyStore, id: &str) -> String {
+        store
+            .create(CreateApiKeyRequest {
+                id: Some(id.into()),
+                label: "CI".into(),
+                connections: vec!["*".into()],
+                allow_write: false,
+                max_rows: None,
+                timeout_ms: None,
+                expires_at: None,
+            })
+            .unwrap()
+            .raw_key
+            .expose()
+            .to_string()
+    }
+
+    /// Puts a directory in place of the manifest: `stat` succeeds, so the cache sees a new
+    /// fingerprint and reads, while reading it fails, like an exhausted descriptor table.
+    fn make_manifest_unreadable(store: &ApiKeyStore) {
+        std::fs::remove_file(store.path()).unwrap();
+        std::fs::create_dir(store.path()).unwrap();
+    }
+
+    /// Writes `contents` in place of whatever sits at the manifest path.
+    fn replace_manifest(store: &ApiKeyStore, contents: &str) {
+        if store.path().is_dir() {
+            std::fs::remove_dir(store.path()).unwrap();
+        } else {
+            std::fs::remove_file(store.path()).unwrap();
+        }
+        std::fs::write(store.path(), contents).unwrap();
+    }
+
     #[tokio::test]
     async fn dynamic_key_cache_never_serves_a_revoked_key() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1891,7 +2002,7 @@ mod tests {
 
         let revoked = create("revoked");
         let raw = revoked.raw_key.expose().to_string();
-        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
 
         // A successful authentication schedules at most one rewrite per minute, off the
         // request path.
@@ -1910,12 +2021,12 @@ mod tests {
         // Revocation is honored on the very next request: the manifest is replaced, so the
         // cached copy is never served.
         store.revoke("revoked").unwrap();
-        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_none());
 
         // So is disabling a key.
         let disabled = create("disabled");
         let raw = disabled.raw_key.expose().to_string();
-        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
         store
             .update(
                 "disabled",
@@ -1925,17 +2036,18 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_none());
 
-        // An unchanged manifest (same inode, mtime and size) is served from the cache.
+        // An unchanged manifest (same inode, mtime and size) is served from the cache without
+        // being read again, as long as the loaded copy is not `MAX_STALE_KEY_CACHE_AGE` old.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let cached = create("cached");
             let raw = cached.raw_key.expose().to_string();
-            assert!(cache.authenticate(&raw, Utc::now()).is_some());
+            assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
             std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
-            assert!(cache.authenticate(&raw, Utc::now()).is_some());
+            assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
         }
     }
 
@@ -1969,34 +2081,169 @@ mod tests {
         // Nothing was ever loaded: a manifest that cannot be read grants nothing...
         let fresh = DynamicKeyCache::new(Arc::clone(&store));
         make_unreadable();
-        assert!(fresh.authenticate(&raw, Utc::now()).is_none());
+        assert!(authenticate_at(&fresh, &raw, Instant::now()).is_none());
         // ...and the next request reads again instead of remembering the failure.
         std::fs::remove_dir(store.path()).unwrap();
         std::fs::write(store.path(), &manifest).unwrap();
-        assert!(fresh.authenticate(&raw, Utc::now()).is_some());
+        assert!(authenticate_at(&fresh, &raw, Instant::now()).is_some());
 
-        // A failed read keeps the keys that were loaded before it...
+        // A failed read keeps the keys that were loaded before it, for at most
+        // `MAX_STALE_KEY_CACHE_AGE`...
         let cache = DynamicKeyCache::new(Arc::clone(&store));
-        assert!(cache.authenticate(&raw, Utc::now()).is_some());
-        let loaded = cache.manifest.lock().unwrap().as_ref().unwrap().0;
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
+        let loaded = cache.manifest.lock().unwrap().as_ref().unwrap().fingerprint;
         make_unreadable();
-        assert!(cache.authenticate(&raw, Utc::now()).is_some());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
         // ...and leaves the fingerprint alone, so the read is retried on every request rather
         // than pinned until the file changes.
-        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().0, loaded);
+        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().fingerprint, loaded);
 
         // An unparseable manifest is never served either, and is not cached as "no keys".
         std::fs::remove_dir(store.path()).unwrap();
         std::fs::write(store.path(), "{{{ not a manifest").unwrap();
-        assert!(cache.authenticate(&raw, Utc::now()).is_some());
-        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().0, loaded);
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_some());
+        assert_eq!(cache.manifest.lock().unwrap().as_ref().unwrap().fingerprint, loaded);
 
         // Once the manifest is readable again it is re-read, so a revocation is honored on the
         // very next request instead of being hidden behind the kept keys.
         std::fs::remove_file(store.path()).unwrap();
         std::fs::write(store.path(), &manifest).unwrap();
         store.revoke("key").unwrap();
-        assert!(cache.authenticate(&raw, Utc::now()).is_none());
+        assert!(authenticate_at(&cache, &raw, Instant::now()).is_none());
+    }
+
+    /// F-665d1fc289: a manifest that cannot be read must not keep the keys loaded before it
+    /// alive indefinitely. They answer only until the loaded copy is `MAX_STALE_KEY_CACHE_AGE`
+    /// old, then the copy is dropped and every dynamic key is refused.
+    #[test]
+    fn dynamic_key_cache_drops_the_loaded_keys_once_the_manifest_stays_unreadable() {
+        let (_dir, store) = dynamic_key_store();
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        let raw = create_dynamic_key(&store, "key");
+        let manifest = std::fs::read_to_string(store.path()).unwrap();
+
+        let loaded_at = Instant::now();
+        assert!(authenticate_at(&cache, &raw, loaded_at).is_some());
+        make_manifest_unreadable(&store);
+
+        // A read that fails keeps the keys loaded before it: a transient failure must not
+        // refuse every key until the file changes.
+        let just_within = loaded_at + MAX_STALE_KEY_CACHE_AGE - Duration::from_millis(1);
+        assert!(authenticate_at(&cache, &raw, just_within).is_some());
+
+        // Past the bound the copy is dropped, and the key with it: a manifest that cannot be
+        // read for that long refuses every key instead of keeping the loaded ones alive.
+        let past = loaded_at + MAX_STALE_KEY_CACHE_AGE;
+        assert!(authenticate_at(&cache, &raw, past).is_none());
+        assert!(
+            cache.manifest.lock().unwrap().is_none(),
+            "the stale copy was not dropped"
+        );
+        // Nothing is loaded anymore, so every request reads again and keeps failing closed.
+        assert!(authenticate_at(&cache, &raw, past + Duration::from_secs(1)).is_none());
+
+        // A readable manifest is loaded again on the very next request.
+        replace_manifest(&store, &manifest);
+        let key = authenticate_at(&cache, &raw, past + Duration::from_secs(2))
+            .expect("the manifest is readable again");
+        assert_eq!(key.id, "key");
+    }
+
+    #[test]
+    fn dynamic_key_cache_serves_a_revoked_key_for_at_most_the_stale_bound() {
+        let (_dir, store) = dynamic_key_store();
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        let raw = create_dynamic_key(&store, "key");
+
+        let loaded_at = Instant::now();
+        assert!(authenticate_at(&cache, &raw, loaded_at).is_some());
+
+        // The key is revoked, and the manifest becomes unreadable before the next request
+        // reads the new copy.
+        store.revoke("key").unwrap();
+        let revoked = std::fs::read_to_string(store.path()).unwrap();
+        make_manifest_unreadable(&store);
+
+        // The revocation is hidden behind the failure only until the bound...
+        let just_within = loaded_at + MAX_STALE_KEY_CACHE_AGE - Duration::from_millis(1);
+        assert!(authenticate_at(&cache, &raw, just_within).is_some());
+        // ...and not past it.
+        let past = loaded_at + MAX_STALE_KEY_CACHE_AGE;
+        assert!(authenticate_at(&cache, &raw, past).is_none());
+
+        // A readable manifest is honored on the very next request, revoked keys first.
+        replace_manifest(&store, &revoked);
+        assert!(authenticate_at(&cache, &raw, past + Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn dynamic_key_cache_serves_a_disabled_key_for_at_most_the_stale_bound() {
+        let (_dir, store) = dynamic_key_store();
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        let raw = create_dynamic_key(&store, "key");
+
+        let loaded_at = Instant::now();
+        assert!(authenticate_at(&cache, &raw, loaded_at).is_some());
+
+        // The key is disabled, and the manifest is corrupted before the next request reads
+        // the new copy.
+        store
+            .update(
+                "key",
+                UpdateApiKeyRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let disabled = std::fs::read_to_string(store.path()).unwrap();
+        replace_manifest(&store, "{{{ not a manifest");
+
+        // An unparseable manifest is never served: the keys loaded before it answer only
+        // until the bound.
+        let just_within = loaded_at + MAX_STALE_KEY_CACHE_AGE - Duration::from_millis(1);
+        assert!(authenticate_at(&cache, &raw, just_within).is_some());
+        let past = loaded_at + MAX_STALE_KEY_CACHE_AGE;
+        assert!(authenticate_at(&cache, &raw, past).is_none());
+        assert!(
+            cache.manifest.lock().unwrap().is_none(),
+            "the stale copy was not dropped"
+        );
+
+        // A manifest that parses again is loaded on the very next request, disabled keys
+        // included.
+        replace_manifest(&store, &disabled);
+        assert!(authenticate_at(&cache, &raw, past + Duration::from_secs(1)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dynamic_key_cache_drops_an_unchanged_unreadable_manifest_past_the_stale_bound() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store) = dynamic_key_store();
+        let cache = DynamicKeyCache::new(Arc::clone(&store));
+        let raw = create_dynamic_key(&store, "key");
+
+        let loaded_at = Instant::now();
+        assert!(authenticate_at(&cache, &raw, loaded_at).is_some());
+        std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads the file whatever its mode, so the failure cannot be reproduced.
+        if std::fs::read_to_string(store.path()).is_ok() {
+            return;
+        }
+
+        // The mode is not part of the fingerprint, so the loaded copy still answers...
+        let just_within = loaded_at + MAX_STALE_KEY_CACHE_AGE - Duration::from_millis(1);
+        assert!(authenticate_at(&cache, &raw, just_within).is_some());
+        // ...but only until the bound: past it the file is read again, and a read that fails
+        // drops the copy although the file never changed.
+        let past = loaded_at + MAX_STALE_KEY_CACHE_AGE;
+        assert!(authenticate_at(&cache, &raw, past).is_none());
+        assert!(
+            cache.manifest.lock().unwrap().is_none(),
+            "the stale copy was not dropped"
+        );
     }
 
     #[tokio::test]
