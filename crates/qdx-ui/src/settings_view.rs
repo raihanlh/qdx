@@ -3202,7 +3202,7 @@ impl SettingsDialogView {
                             .child(
                                 div()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Drivers: PostgreSQL, MongoDB (SQLite/MySQL/Redis/ClickHouse/DuckDB coming soon)"),
+                                    .child("Drivers: PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse, DuckDB"),
                             )
                     })),
             );

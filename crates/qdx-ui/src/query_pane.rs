@@ -127,7 +127,7 @@ impl QueryPaneView {
         let editor_state = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(true)
-                .placeholder("Write SQL or MongoDB JSON command… (⌘↵ to run)")
+                .placeholder("Write SQL, a MongoDB JSON command, or Redis commands… (⌘↵ to run)")
         });
         let scratchpad_state = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -273,10 +273,17 @@ impl QueryPaneView {
         self.suppress_editor_sync = true;
         if let Some(tab) = self.tabs.get(self.active_tab_ix).cloned() {
             let filter_placeholder = match tab.driver {
-                DriverKind::Postgres => {
+                DriverKind::Postgres
+                | DriverKind::Sqlite
+                | DriverKind::ClickHouse
+                | DriverKind::Mysql
+                | DriverKind::MariaDb
+                | DriverKind::DuckDb => {
                     "Filter SQL (e.g. id = 1, WHERE ..., ORDER BY id DESC, LIMIT 50)"
                 }
                 DriverKind::Mongo => "Filter JSON (e.g. { status: 'active' } or status: 'active')",
+                // The browse filter is the server-side key pattern.
+                DriverKind::Redis => "Filter keys by pattern (e.g. users:* or *:admin)",
             };
             self.browse_filter_input.update(cx, |s, cx| {
                 s.set_placeholder(filter_placeholder, window, cx);
@@ -601,8 +608,17 @@ impl QueryPaneView {
                         .selected_index(self.active_tab_ix)
                         .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                             let prefix_icon = match (&tab.kind, tab.driver) {
-                                (TabKind::Browse { .. }, DriverKind::Postgres) => LucideIcon::Table,
+                                (
+                                    TabKind::Browse { .. },
+                                    DriverKind::Postgres
+                                    | DriverKind::Sqlite
+                                    | DriverKind::ClickHouse
+                                    | DriverKind::Mysql
+                                    | DriverKind::MariaDb
+                                    | DriverKind::DuckDb,
+                                ) => LucideIcon::Table,
                                 (TabKind::Browse { .. }, DriverKind::Mongo) => LucideIcon::Braces,
+                                (TabKind::Browse { .. }, DriverKind::Redis) => LucideIcon::Database,
                                 (TabKind::Query, _) => LucideIcon::Terminal,
                                 (TabKind::Draft { .. }, _) => LucideIcon::Sparkles,
                             };
@@ -990,7 +1006,9 @@ fn build_join_hints(
 ) -> Vec<(String, String)> {
     let mut chips: Vec<(String, String)> = Vec::new();
     match driver {
-        DriverKind::Postgres => {
+        // Both quote identifiers by doubling the `"`, SQLite and DuckDB as strictly as
+        // PostgreSQL; DuckDB declares foreign keys like PostgreSQL.
+        DriverKind::Postgres | DriverKind::Sqlite | DriverKind::DuckDb => {
             if let Some(schema) = object_schema {
                 for fk in &schema.foreign_keys {
                     let label = format!("+ JOIN {}.{}", fk.referenced_table, fk.referenced_column);
@@ -1029,8 +1047,37 @@ fn build_join_hints(
                 }
             }
         }
+        // MySQL and MariaDB quote names with backticks, doubling an embedded one; the
+        // foreign keys come from the same catalog as PostgreSQL's.
+        DriverKind::Mysql | DriverKind::MariaDb => {
+            if let Some(schema) = object_schema {
+                for fk in &schema.foreign_keys {
+                    let label = format!("+ JOIN {}.{}", fk.referenced_table, fk.referenced_column);
+                    let snippet = format!(
+                        "JOIN {}.{} ON {}.{} = {}.{}",
+                        quote_mysql_ident(&fk.referenced_schema),
+                        quote_mysql_ident(&fk.referenced_table),
+                        quote_mysql_ident(&schema.name),
+                        quote_mysql_ident(&fk.column),
+                        quote_mysql_ident(&fk.referenced_table),
+                        quote_mysql_ident(&fk.referenced_column)
+                    );
+                    chips.push((label, snippet));
+                }
+            }
+        }
+        // A keyspace has no foreign keys: there is nothing to suggest. Nor has an OLAP
+        // store: ClickHouse declares no references between its tables.
+        DriverKind::Redis | DriverKind::ClickHouse => {}
     }
     chips
+}
+
+/// Quotes an identifier the way MySQL and MariaDB read one: with backticks, an embedded
+/// backtick doubled.
+#[must_use]
+fn quote_mysql_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
 }
 
 impl Render for QueryPaneView {
@@ -1610,5 +1657,22 @@ mod tests {
         );
         assert_eq!(crafted["$lookup"]["foreignField"], "_id");
         assert_eq!(crafted["$lookup"]["as"], "orders\", \"foreignField\": \"x");
+    }
+
+    #[test]
+    fn redis_offers_no_join_hints() {
+        // A keyspace has no foreign keys, whatever its schema tree holds.
+        let tree = SchemaTree {
+            namespaces: vec![NamespaceNode {
+                name: "0".into(),
+                kind: NamespaceKind::Database,
+                containers: vec![ContainerNode {
+                    name: "users".into(),
+                    kind: ContainerKind::KeyPrefix,
+                    estimated_rows: Some(2),
+                }],
+            }],
+        };
+        assert!(build_join_hints(DriverKind::Redis, None, Some(&tree)).is_empty());
     }
 }

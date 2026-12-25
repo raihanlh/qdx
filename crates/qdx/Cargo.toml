@@ -16,6 +16,11 @@ qdx-core = { path = "../qdx-core" }
 qdx-mcp = { path = "../qdx-mcp" }
 qdx-mongo = { path = "../qdx-mongo" }
 qdx-pg = { path = "../qdx-pg" }
+qdx-redis = { path = "../qdx-redis" }
+qdx-sqlite = { path = "../qdx-sqlite" }
+qdx-clickhouse = { path = "../qdx-clickhouse" }
+qdx-mysql = { path = "../qdx-mysql" }
+qdx-duckdb = { path = "../qdx-duckdb" }
 qdx-remote = { path = "../qdx-remote" }
 qdx-ui = { path = "../qdx-ui", optional = true }
 tokio.workspace = true

@@ -10,8 +10,8 @@ use qdx_core::{
     DataValue, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
     MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS,
     ProfileStore, QdxError, QueryHistoryRecord, QueryResult, QueryRiskLevel, SanitizedProfile,
-    SavedQueryStore, classify_query, format_query as core_format_query,
-    substitute_named_params_bounded,
+    SavedQueryStore, SqlDialect, classify_query, ensure_sql_confined_to_database,
+    format_query as core_format_query, substitute_named_params_bounded,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -75,7 +75,7 @@ pub struct RunQueryParams {
     #[schemars(description = "Name of a configured qdx connection profile")]
     pub connection: String,
     #[schemars(
-        description = "Read-only SQL query (PostgreSQL) or JSON command (MongoDB find/aggregate/count/distinct)"
+        description = "Read-only SQL query (PostgreSQL, SQLite, ClickHouse, MySQL, MariaDB, DuckDB), JSON command (MongoDB find/aggregate/count/distinct), or Redis/Valkey commands one per line (GET, HGETALL, SCAN, ...)"
     )]
     pub query: String,
     #[schemars(description = "Optional named `:param` bindings")]
@@ -114,13 +114,15 @@ pub struct CountRowsParams {
     pub connection: String,
     #[schemars(description = "Target table, view, or collection")]
     pub object: String,
-    #[schemars(description = "Optional SQL WHERE expression or MongoDB JSON filter object")]
+    #[schemars(
+        description = "Optional SQL WHERE expression, MongoDB JSON filter object, or Redis key pattern"
+    )]
     pub filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FormatQueryParams {
-    #[schemars(description = "Target driver (`postgres` or `mongo`)")]
+    #[schemars(description = "Target driver (`postgres`, `mongo`, or `redis`)")]
     pub driver: String,
     #[schemars(description = "SQL or MongoDB JSON query text to format")]
     pub query: String,
@@ -331,7 +333,7 @@ impl QdxMcpServer {
 
     #[tool(
         name = "describe_object",
-        description = "Describe columns, types, primary/foreign keys, and indexes (PostgreSQL) or sampled fields and indexes (MongoDB) for a table or collection.",
+        description = "Describe columns, types, primary/foreign keys, and indexes (PostgreSQL, SQLite, ClickHouse, MySQL, MariaDB, DuckDB) or sampled fields and indexes (MongoDB) for a table or collection. For Redis/Valkey, the keys of a prefix ('*' or e.g. 'users') with their types.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn describe_object(
@@ -359,7 +361,7 @@ impl QdxMcpServer {
 
     #[tool(
         name = "suggest_joins",
-        description = "Discover foreign-key relationships (PostgreSQL) or reference fields (MongoDB) to assist multi-table JOIN / $lookup queries.",
+        description = "Discover foreign-key relationships (PostgreSQL, SQLite, MySQL, MariaDB, DuckDB) or reference fields (MongoDB) to assist multi-table JOIN / $lookup queries. Redis/Valkey keyspaces and ClickHouse tables have none.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn suggest_joins(
@@ -441,6 +443,7 @@ impl QdxMcpServer {
                 ExecutionPolicy::for_mcp(&profile, Some(requested_rows), requested_timeout);
 
             let rendered_query = apply_params(&params.query, params.params.as_ref())?;
+            ensure_sql_confined(&profile, &rendered_query)?;
 
             let driver = self
                 .manager
@@ -486,6 +489,7 @@ impl QdxMcpServer {
             let profile = self.ensure_allowed(&params.connection)?;
             let policy = ExecutionPolicy::for_mcp(&profile, None, self.config.default_timeout_ms);
             let rendered_query = apply_params(&params.query, params.params.as_ref())?;
+            ensure_sql_confined(&profile, &rendered_query)?;
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -629,6 +633,7 @@ impl QdxMcpServer {
                 self.config.default_timeout_ms,
             );
             let rendered_query = apply_params(&params.query, params.params.as_ref())?;
+            ensure_sql_confined(&profile, &rendered_query)?;
 
             let driver = self
                 .manager
@@ -821,7 +826,7 @@ impl ServerHandler for QdxMcpServer {
             .enable_resources()
             .build();
         ServerConfig::new(capabilities).with_instructions(
-            "qdx MCP server (safe-tools-only): safely inspect schemas, foreign keys, stats, sample rows, explain plans, read-only queries, and draft human-reviewed queries against configured PostgreSQL and MongoDB profiles.",
+            "qdx MCP server (safe-tools-only): safely inspect schemas, foreign keys, stats, sample rows, explain plans, read-only queries, and draft human-reviewed queries against configured PostgreSQL, MongoDB, Redis/Valkey, SQLite, ClickHouse, MySQL, MariaDB, and DuckDB profiles.",
         )
     }
 
@@ -1044,23 +1049,61 @@ fn csv_cell(value: &DataValue) -> String {
     }
 }
 
+/// Database a Redis profile connects to when its URI names no index: database `0`.
+const REDIS_DEFAULT_DATABASE: &str = "0";
+
 /// Splits an MCP object reference (`name` or `namespace.name`) into the namespace and object
 /// the driver should target, keeping the namespace inside the profile's allowed databases.
 fn split_object_name(
     object: &str,
     profile: &ConnectionProfile,
 ) -> Result<(String, String), McpError> {
-    let (namespace, name) = if let Some((ns, name)) = object.split_once('.') {
-        (ns.to_string(), name.to_string())
-    } else {
-        let default_ns = match profile.driver {
-            DriverKind::Postgres => "public".to_string(),
-            DriverKind::Mongo => profile
-                .database
-                .clone()
-                .unwrap_or_else(|| MONGO_DEFAULT_DATABASE.to_string()),
-        };
-        (default_ns, object.to_string())
+    let default_ns = match profile.driver {
+        DriverKind::Postgres => "public".to_string(),
+        DriverKind::Mongo => profile
+            .database
+            .clone()
+            .unwrap_or_else(|| MONGO_DEFAULT_DATABASE.to_string()),
+        DriverKind::Redis => profile
+            .database
+            .clone()
+            .unwrap_or_else(|| REDIS_DEFAULT_DATABASE.to_string()),
+        // A SQLite file has one schema, `main`, and that is its only namespace. A DuckDB
+        // database has that schema too, and may hold more: `main` is the one used when
+        // none is named.
+        DriverKind::Sqlite | DriverKind::DuckDb => "main".to_string(),
+        // A ClickHouse namespace is a database, and the connection's own is the default.
+        DriverKind::ClickHouse => profile
+            .database
+            .clone()
+            .unwrap_or_else(|| CLICKHOUSE_DEFAULT_DATABASE.to_string()),
+        // A MySQL or MariaDB namespace is a database, and the connection's own is the
+        // default; a profile that connects to none has no default namespace.
+        DriverKind::Mysql | DriverKind::MariaDb => profile.database.clone().unwrap_or_default(),
+    };
+    // A Redis namespace is always a database index, so for Redis the object is only split when
+    // a number precedes the dot: a key prefix may itself contain one (`cache.user`). A SQLite
+    // schema is only ever `main`: a dot after any other word belongs to the object's name.
+    let is_database_index =
+        |head: &str| !head.is_empty() && head.bytes().all(|byte| byte.is_ascii_digit());
+    let (namespace, name) = match object.split_once('.') {
+        Some((ns, name))
+            if match profile.driver {
+                DriverKind::Redis => is_database_index(ns),
+                DriverKind::Sqlite => ns.eq_ignore_ascii_case("main"),
+                // A DuckDB namespace is a schema the database may have more of than `main`,
+                // and the driver refuses one it does not have.
+                DriverKind::Postgres
+                | DriverKind::Mongo
+                | DriverKind::ClickHouse
+                | DriverKind::DuckDb => true,
+                // A MySQL or MariaDB namespace is a database, whatever it is called.
+                DriverKind::Mysql | DriverKind::MariaDb => true,
+            } =>
+        {
+            (ns.to_string(), name.to_string())
+        }
+        _ => (default_ns, object.to_string()),
     };
     ensure_namespace_allowed(profile, &namespace)?;
     Ok((namespace, name))
@@ -1070,16 +1113,33 @@ fn split_object_name(
 /// driver's default, which `run_query` targets.
 const MONGO_DEFAULT_DATABASE: &str = "test";
 
-/// For MongoDB profiles the namespace is a database name: a profile must not be used to reach
-/// any other database on the same server, which would run with the profile's credentials.
-/// A profile saved without a database still connects to the driver's default one
-/// ([`MONGO_DEFAULT_DATABASE`]), exactly as `run_query` does, so that is its boundary.
-/// `show_all_databases` opts out of the boundary.
+/// Database a ClickHouse profile connects to when neither the profile nor its URI names one.
+const CLICKHOUSE_DEFAULT_DATABASE: &str = "default";
+
+/// Database a MySQL or MariaDB profile connects to when neither the profile nor its URI
+/// names one: there is none, so only an empty namespace (the connection's own) is allowed.
+const MYSQL_DEFAULT_DATABASE: &str = "";
+
+/// For MongoDB, Redis and ClickHouse profiles the namespace is a database, by name or by
+/// index: a profile must not be used to reach any other database on the same server, which
+/// would run with the profile's credentials. A profile saved without a database still
+/// connects to the driver's default one ([`MONGO_DEFAULT_DATABASE`],
+/// [`REDIS_DEFAULT_DATABASE`], [`CLICKHOUSE_DEFAULT_DATABASE`]), exactly as `run_query` does,
+/// so that is its boundary. `show_all_databases` opts out of the boundary.
 fn ensure_namespace_allowed(profile: &ConnectionProfile, namespace: &str) -> Result<(), McpError> {
-    if profile.driver != DriverKind::Mongo || profile.show_all_databases {
+    let default_database = match profile.driver {
+        // SQL namespaces are schemas inside the profile database and are never restricted.
+        DriverKind::Postgres | DriverKind::Sqlite | DriverKind::DuckDb => return Ok(()),
+        DriverKind::Mongo => MONGO_DEFAULT_DATABASE,
+        DriverKind::Redis => REDIS_DEFAULT_DATABASE,
+        DriverKind::ClickHouse => CLICKHOUSE_DEFAULT_DATABASE,
+        DriverKind::Mysql | DriverKind::MariaDb => MYSQL_DEFAULT_DATABASE,
+    };
+    if profile.show_all_databases {
         return Ok(());
     }
-    let database = profile.database.as_deref().unwrap_or(MONGO_DEFAULT_DATABASE);
+
+    let database = profile.database.as_deref().unwrap_or(default_database);
     if namespace == database {
         return Ok(());
     }
@@ -1090,6 +1150,50 @@ fn ensure_namespace_allowed(profile: &ConnectionProfile, namespace: &str) -> Res
         ),
         None,
     ))
+}
+
+/// SQL dialect a driver reads its queries with, or `None` for the drivers whose queries are not
+/// SQL (MongoDB JSON commands, Redis commands). Every `DriverKind` is listed, so one cannot be
+/// added without deciding whether its queries are confined.
+fn sql_dialect(driver: DriverKind) -> Option<SqlDialect> {
+    match driver {
+        DriverKind::Postgres => Some(SqlDialect::Postgres),
+        DriverKind::Mysql => Some(SqlDialect::Mysql),
+        DriverKind::MariaDb => Some(SqlDialect::Mysql),
+        DriverKind::ClickHouse => Some(SqlDialect::ClickHouse),
+        DriverKind::DuckDb => Some(SqlDialect::DuckDb),
+        DriverKind::Sqlite => Some(SqlDialect::Sqlite),
+        DriverKind::Mongo | DriverKind::Redis => None,
+    }
+}
+
+/// The database a profile is bound to, as its driver names it: the database a server connects
+/// to, or the file a file-based driver opens. `None` when it is bound to none.
+fn profile_database(profile: &ConnectionProfile) -> Option<&str> {
+    profile.database.as_deref().map(str::trim).filter(|database| !database.is_empty())
+}
+
+/// Refuses SQL that is not confined to the database of a profile which does not allow browsing
+/// other ones.
+///
+/// [`ensure_namespace_allowed`] confines the namespace of the object a tool names, but the
+/// text of a query could still name another database of the same server itself
+/// (`otherdb.table`, `ATTACH DATABASE`, a foreign-data wrapper, ...), which then ran with the
+/// credentials of the profile. So, unless `show_all_databases` is set, the SQL handed to a
+/// driver is confined to the database the profile is bound to, checked once its `:param`
+/// bindings are rendered. A profile bound to no database has no boundary to check against (the
+/// one its driver defaults to is not known here), and the commands of the drivers that are not
+/// SQL are checked by their own policy instead.
+fn ensure_sql_confined(profile: &ConnectionProfile, rendered_query: &str) -> Result<(), McpError> {
+    if profile.show_all_databases {
+        return Ok(());
+    }
+    let (Some(dialect), Some(allowed_database)) =
+        (sql_dialect(profile.driver), profile_database(profile))
+    else {
+        return Ok(());
+    };
+    ensure_sql_confined_to_database(rendered_query, dialect, allowed_database).map_err(map_qdx_error)
 }
 
 /// `true` only for a history entry known to be a read-only statement: by the flag written
@@ -1465,6 +1569,233 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("alice@example.com"), "{out}");
+    }
+
+    #[test]
+    fn redis_namespaces_stay_inside_the_profile_database() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let cache = add_profile(
+            &store,
+            "cache",
+            DriverKind::Redis,
+            "redis://:pw@localhost:6379/2",
+            false,
+        );
+        // A Redis connection is bound to one numbered database: that index is the namespace,
+        // and only a number before the dot is read as one.
+        assert_eq!(
+            split_object_name("users", &cache).unwrap(),
+            ("2".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("*", &cache).unwrap(),
+            ("2".into(), "*".into())
+        );
+        assert_eq!(
+            split_object_name("2.users:1", &cache).unwrap(),
+            ("2".into(), "users:1".into())
+        );
+        // A key prefix that contains a dot is not a database reference.
+        assert_eq!(
+            split_object_name("cache.user", &cache).unwrap(),
+            ("2".into(), "cache.user".into())
+        );
+        assert_eq!(
+            split_object_name("users.other", &cache).unwrap(),
+            ("2".into(), "users.other".into())
+        );
+        for object in ["0.users", "1.*"] {
+            let err = split_object_name(object, &cache).unwrap_err();
+            assert!(
+                err.message.to_string().contains("outside the database '2'"),
+                "{object}: {err:?}"
+            );
+        }
+
+        // A profile saved without a database connects to database 0, which is its boundary.
+        let unbound = add_profile(
+            &store,
+            "cache-unbound",
+            DriverKind::Redis,
+            "redis://localhost:6379/",
+            false,
+        );
+        assert_eq!(unbound.database, None);
+        assert_eq!(
+            split_object_name("orders", &unbound).unwrap(),
+            ("0".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("0.orders", &unbound).unwrap(),
+            ("0".into(), "orders".into())
+        );
+        let err = split_object_name("1.orders", &unbound).unwrap_err();
+        assert!(
+            err.message.to_string().contains("outside the database '0'"),
+            "{err:?}"
+        );
+
+        // `show_all_databases` is the explicit opt-out.
+        let wide = add_profile(
+            &store,
+            "wide-cache",
+            DriverKind::Redis,
+            "redis://localhost:6379/2",
+            true,
+        );
+        assert_eq!(
+            split_object_name("1.orders", &wide).unwrap(),
+            ("1".into(), "orders".into())
+        );
+    }
+
+    #[test]
+    fn sqlite_objects_live_in_the_one_schema_of_the_file() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let app = add_profile(
+            &store,
+            "app",
+            DriverKind::Sqlite,
+            "sqlite:///data/app.db",
+            false,
+        );
+        assert_eq!(app.database.as_deref(), Some("/data/app.db"));
+        // The namespace is the file's one schema, in whichever case it is written.
+        assert_eq!(
+            split_object_name("users", &app).unwrap(),
+            ("main".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("MAIN.users", &app).unwrap(),
+            ("MAIN".into(), "users".into())
+        );
+        // There is no other schema: a dot after any other word belongs to the object's name.
+        assert_eq!(
+            split_object_name("archive.2024", &app).unwrap(),
+            ("main".into(), "archive.2024".into())
+        );
+    }
+
+    #[test]
+    fn duckdb_objects_live_in_the_schemas_of_the_file() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let app = add_profile(
+            &store,
+            "warehouse",
+            DriverKind::DuckDb,
+            "duckdb:///data/warehouse.duckdb",
+            false,
+        );
+        assert_eq!(app.database.as_deref(), Some("/data/warehouse.duckdb"));
+        // `main` is the schema used when none is named; a word before the dot names one of
+        // the schemas the database may hold, which the driver then checks.
+        assert_eq!(
+            split_object_name("orders", &app).unwrap(),
+            ("main".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("analytics.events", &app).unwrap(),
+            ("analytics".into(), "events".into())
+        );
+        // Schemas are never restricted: they are all inside the profile's own file.
+        assert!(split_object_name("anything.at_all", &app).is_ok());
+    }
+
+    #[test]
+    fn sql_is_confined_to_the_profile_database_unless_show_all_is_set() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let shop = add_profile(
+            &store,
+            "shop-mysql",
+            DriverKind::Mysql,
+            "mysql://dev:pw@localhost:3306/shop",
+            false,
+        );
+        assert_eq!(shop.database.as_deref(), Some("shop"));
+        // For MySQL a two-part name is a database and a table: another database, named by the
+        // text of the query itself, is refused like another namespace is.
+        assert!(ensure_sql_confined(&shop, "SELECT * FROM otherdb.users").is_err());
+        // Unqualified SQL resolves inside the database of the connection, and SQL naming that
+        // database itself stays inside the boundary.
+        assert!(ensure_sql_confined(&shop, "SELECT * FROM users").is_ok());
+        assert!(ensure_sql_confined(&shop, "SELECT * FROM shop.users").is_ok());
+
+        // `show_all_databases` is the explicit opt-out.
+        let wide = add_profile(
+            &store,
+            "wide-mysql",
+            DriverKind::Mysql,
+            "mysql://dev:pw@localhost:3306/shop",
+            true,
+        );
+        assert!(ensure_sql_confined(&wide, "SELECT * FROM otherdb.users").is_ok());
+
+        // A profile bound to no database, or to a blank name, has no boundary to check against.
+        for database in [None, Some("  ".to_string())] {
+            let mut unbound = shop.clone();
+            unbound.database = database;
+            assert!(ensure_sql_confined(&unbound, "SELECT * FROM otherdb.users").is_ok());
+        }
+
+        // The commands of the drivers that are not SQL are never read as SQL: another MongoDB
+        // database is refused by `ensure_namespace_allowed`, not here.
+        let mongo = add_profile(
+            &store,
+            "shop-mongo",
+            DriverKind::Mongo,
+            "mongodb://dev:pw@localhost:27017/shop",
+            false,
+        );
+        assert_eq!(mongo.database.as_deref(), Some("shop"));
+        assert!(ensure_sql_confined(&mongo, "SELECT * FROM otherdb.users").is_ok());
+        assert!(ensure_namespace_allowed(&mongo, "other").is_err());
+    }
+
+    #[tokio::test]
+    async fn redis_tools_refuse_another_database_before_touching_a_driver() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "cache",
+            DriverKind::Redis,
+            "redis://:pw@localhost:6379/2",
+            false,
+        );
+        // No driver is registered: a call that got past its own check would fail differently.
+        let server = server(Arc::clone(&store));
+        let outside = "outside the database '2'";
+
+        let err = server
+            .describe_object(Parameters(DescribeObjectParams {
+                connection: "cache".into(),
+                object: "0.users".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+        let err = server
+            .count_rows(Parameters(CountRowsParams {
+                connection: "cache".into(),
+                object: "0.*".into(),
+                filter: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
+        let err = server
+            .sample_rows(Parameters(SampleRowsParams {
+                connection: "cache".into(),
+                object: "0.users".into(),
+                limit: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.to_string().contains(outside), "{err:?}");
     }
 
     #[test]
@@ -2045,6 +2376,794 @@ mod tests {
                 .await
                 .unwrap_err(),
             "query is",
+        );
+    }
+
+    use async_trait::async_trait;
+
+    /// Stands in for the Redis driver at the MCP boundary. It validates commands with the real
+    /// policy, answers where the MCP layer can observe it, and records what the layer hands down.
+    #[derive(Default)]
+    struct RedisStandIn {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    const STAND_IN_VERSION: &str = "Redis 7.2.6";
+    /// The database the profile of these tests is bound to.
+    const STAND_IN_DB: &str = "2";
+
+    impl RedisStandIn {
+        fn note(&self, call: String) {
+            self.seen.lock().unwrap().push(call);
+        }
+
+        fn saw(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        fn forget(&self) {
+            self.seen.lock().unwrap().clear();
+        }
+    }
+
+    /// The connection is bound to one database: any other namespace is refused.
+    fn stand_in_bound(namespace: &str) -> qdx_core::Result<()> {
+        if namespace == STAND_IN_DB {
+            Ok(())
+        } else {
+            Err(QdxError::Forbidden(format!(
+                "namespace '{namespace}' is not the database this connection is bound to"
+            )))
+        }
+    }
+
+    fn stand_in_schema(name: &str) -> qdx_core::ObjectSchema {
+        qdx_core::ObjectSchema {
+            namespace: STAND_IN_DB.into(),
+            name: name.into(),
+            kind: qdx_core::ContainerKind::KeyPrefix,
+            fields: Vec::new(),
+            primary_key: vec!["key".into()],
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            estimated_rows: Some(2),
+            sampled_docs: Some(2),
+        }
+    }
+
+    fn stand_in_rows() -> TabularResult {
+        TabularResult {
+            columns: vec![text_column("key"), text_column("value")],
+            rows: vec![
+                vec![
+                    DataValue::String("users:1".into()),
+                    DataValue::String("ann".into()),
+                ],
+                vec![
+                    DataValue::String("users:2".into()),
+                    DataValue::String("bob".into()),
+                ],
+            ],
+            total_rows: Some(2),
+            truncated: false,
+        }
+    }
+
+    #[async_trait]
+    impl qdx_core::DatabaseDriver for RedisStandIn {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Redis
+        }
+
+        fn capabilities(&self) -> qdx_core::DriverCapabilities {
+            qdx_core::DriverCapabilities::KEY_VALUE
+        }
+
+        async fn health_check(&self) -> qdx_core::Result<qdx_core::ConnectionHealth> {
+            Ok(qdx_core::ConnectionHealth {
+                driver_version: STAND_IN_VERSION.into(),
+                latency_ms: 1,
+            })
+        }
+
+        async fn list_databases(&self) -> qdx_core::Result<Vec<String>> {
+            Ok(vec![STAND_IN_DB.into()])
+        }
+
+        async fn introspect_schema(&self) -> qdx_core::Result<qdx_core::SchemaTree> {
+            self.note("schema".into());
+            Ok(qdx_core::SchemaTree {
+                namespaces: vec![qdx_core::NamespaceNode {
+                    name: STAND_IN_DB.into(),
+                    kind: qdx_core::NamespaceKind::Database,
+                    containers: vec![qdx_core::ContainerNode {
+                        name: "users".into(),
+                        kind: qdx_core::ContainerKind::KeyPrefix,
+                        estimated_rows: Some(2),
+                    }],
+                }],
+            })
+        }
+
+        async fn describe_object(
+            &self,
+            namespace: &str,
+            name: &str,
+        ) -> qdx_core::Result<qdx_core::ObjectSchema> {
+            self.note(format!("describe {namespace} {name}"));
+            stand_in_bound(namespace)?;
+            Ok(stand_in_schema(name))
+        }
+
+        async fn object_stats(
+            &self,
+            namespace: &str,
+            name: &str,
+        ) -> qdx_core::Result<qdx_core::ObjectStats> {
+            self.note(format!("stats {namespace} {name}"));
+            stand_in_bound(namespace)?;
+            Ok(qdx_core::ObjectStats {
+                namespace: STAND_IN_DB.into(),
+                name: name.into(),
+                estimated_rows: Some(2),
+                table_size_bytes: Some(144),
+                index_size_bytes: None,
+                total_size_bytes: Some(144),
+            })
+        }
+
+        async fn count_rows(
+            &self,
+            namespace: &str,
+            name: &str,
+            _filter: Option<&str>,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<u64> {
+            self.note(format!("count {namespace} {name}"));
+            stand_in_bound(namespace)?;
+            Ok(2)
+        }
+
+        async fn suggest_joins(
+            &self,
+            _namespace: Option<&str>,
+            _object: Option<&str>,
+        ) -> qdx_core::Result<Vec<qdx_core::JoinSuggestion>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute_query(
+            &self,
+            query: &str,
+            policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<Vec<QueryResult>> {
+            let commands = qdx_core::parse_and_validate_redis_commands(query, policy)?;
+            self.note(format!("query {}", commands.len()));
+            Ok(commands
+                .iter()
+                .enumerate()
+                .map(|(index, command)| QueryResult {
+                    statement_index: index,
+                    elapsed_ms: 1,
+                    result: QueryResultKind::Tabular(TabularResult {
+                        columns: vec![text_column("value")],
+                        rows: vec![vec![DataValue::String(command.join(" "))]],
+                        total_rows: Some(1),
+                        truncated: false,
+                    }),
+                    warnings: Vec::new(),
+                })
+                .collect())
+        }
+
+        async fn browse_object(
+            &self,
+            request: &BrowseRequest,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<QueryResult> {
+            self.note(format!(
+                "browse {} {}",
+                request.namespace, request.container
+            ));
+            stand_in_bound(&request.namespace)?;
+            Ok(QueryResult {
+                statement_index: 0,
+                elapsed_ms: 1,
+                result: QueryResultKind::Tabular(stand_in_rows()),
+                warnings: Vec::new(),
+            })
+        }
+
+        async fn explain_query(
+            &self,
+            _query: &str,
+            _analyze: bool,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<qdx_core::ExplainPlan> {
+            Err(QdxError::UnsupportedCapability(
+                "Redis does not support EXPLAIN plans".into(),
+            ))
+        }
+
+        async fn apply_staged_edits(
+            &self,
+            _edits: &[qdx_core::StagedEdit],
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<qdx_core::MutationResult> {
+            unreachable!("MCP has no tool that applies staged edits")
+        }
+    }
+
+    struct RedisStandInFactory(Arc<RedisStandIn>);
+
+    #[async_trait]
+    impl qdx_core::DriverFactory for RedisStandInFactory {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Redis
+        }
+
+        async fn connect(
+            &self,
+            _profile: &ConnectionProfile,
+            _secret_uri: &SecretString,
+        ) -> qdx_core::Result<Arc<dyn qdx_core::DatabaseDriver>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A server over a temporary config dir whose Redis driver is the stand-in.
+    async fn server_over_redis(stand_in: Arc<RedisStandIn>) -> (TempDir, QdxMcpServer) {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "cache",
+            DriverKind::Redis,
+            "redis://:pw@localhost:6379/2",
+            false,
+        );
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(RedisStandInFactory(stand_in)));
+        let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+        (
+            dir,
+            QdxMcpServer::new(store, manager, McpServerConfig::default()),
+        )
+    }
+
+    #[tokio::test]
+    async fn redis_tools_target_the_connected_database_and_only_ever_read() {
+        let stand_in = Arc::new(RedisStandIn::default());
+        let (_dir, server) = server_over_redis(Arc::clone(&stand_in)).await;
+
+        // The connection is on database 2: that index, not "public" or a default, is the
+        // namespace every object tool hands down.
+        let health = server
+            .test_connection(Parameters(ConnectionParam {
+                connection: "cache".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(health.contains(STAND_IN_VERSION), "{health}");
+
+        let schemas = server
+            .list_schemas(Parameters(ConnectionParam {
+                connection: "cache".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(schemas.contains("\"name\": \"2\""), "{schemas}");
+        assert!(schemas.contains("\"kind\": \"key_prefix\""), "{schemas}");
+
+        let described = server
+            .describe_object(Parameters(DescribeObjectParams {
+                connection: "cache".into(),
+                object: "users".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(described.contains("\"namespace\": \"2\""), "{described}");
+        assert!(
+            described.contains("\"kind\": \"key_prefix\""),
+            "{described}"
+        );
+
+        let sampled = server
+            .sample_rows(Parameters(SampleRowsParams {
+                connection: "cache".into(),
+                object: "users".into(),
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+        let sampled: serde_json::Value = serde_json::from_str(&sampled).unwrap();
+        assert_eq!(sampled["row_count"], 2);
+        assert_eq!(sampled["rows"][0]["key"], "users:1");
+        let count = server
+            .count_rows(Parameters(CountRowsParams {
+                connection: "cache".into(),
+                object: "users".into(),
+                filter: Some("users:*".into()),
+            }))
+            .await
+            .unwrap();
+        assert!(count.contains("\"object\": \"2.users\""), "{count}");
+        assert!(count.contains("\"count\": 2"), "{count}");
+        let stats = server
+            .get_object_stats(Parameters(DescribeObjectParams {
+                connection: "cache".into(),
+                object: "users".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(stats.contains("\"estimated_rows\": 2"), "{stats}");
+        assert_eq!(
+            server
+                .suggest_joins(Parameters(SuggestJoinsParams {
+                    connection: "cache".into(),
+                    namespace: None,
+                    object: None,
+                }))
+                .await
+                .unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            stand_in.saw(),
+            [
+                "schema",
+                "describe 2 users",
+                "browse 2 users",
+                "count 2 users",
+                "stats 2 users",
+            ]
+        );
+
+        // Another database is refused before the driver hears of it ...
+        stand_in.forget();
+        for object in ["0.users", "1.*"] {
+            let err = server
+                .describe_object(Parameters(DescribeObjectParams {
+                    connection: "cache".into(),
+                    object: object.into(),
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.to_string().contains("outside the database '2'"),
+                "{object}: {err:?}"
+            );
+        }
+        assert!(stand_in.saw().is_empty(), "{:?}", stand_in.saw());
+
+        // ... while a key prefix that merely contains a dot is not a database reference.
+        server
+            .describe_object(Parameters(DescribeObjectParams {
+                connection: "cache".into(),
+                object: "cache.user".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(stand_in.saw(), ["describe 2 cache.user"]);
+    }
+
+    #[tokio::test]
+    async fn redis_queries_run_read_only_and_explain_is_reported_unsupported() {
+        let stand_in = Arc::new(RedisStandIn::default());
+        let (dir, server) = server_over_redis(Arc::clone(&stand_in)).await;
+        let run = |query: &str| RunQueryParams {
+            connection: "cache".into(),
+            query: query.into(),
+            params: None,
+            max_rows: None,
+            timeout_ms: None,
+        };
+
+        // A batch of reads runs, one result per command.
+        let out = server
+            .run_query(Parameters(run("GET users:1\nHGETALL users:2")))
+            .await
+            .unwrap();
+        let results: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["statement_index"], 0);
+        assert_eq!(results[1]["statement_index"], 1);
+        assert_eq!(results[0]["rows"][0]["value"], "GET users:1");
+        assert_eq!(stand_in.saw(), ["query 2"]);
+
+        // MCP is read-only whatever the profile says: a write is refused by name ...
+        for (query, detail) in [
+            ("SET users:1 mallory", "refused in readonly mode"),
+            ("KEYS *", "use SCAN"),
+            ("EVAL \"return 1\" 0", "refused in readonly mode"),
+            ("SELECT 0", "another database"),
+            ("GET users:1\nDEL users:2", "'DEL'"),
+        ] {
+            let err = server.run_query(Parameters(run(query))).await.unwrap_err();
+            let message = err.message.to_string();
+            assert!(message.contains(detail), "{query}: {message}");
+        }
+        // ... and so is text that is not a command at all.
+        for query in ["GET \"unterminated", "  ", "# only a comment"] {
+            assert!(
+                server.run_query(Parameters(run(query))).await.is_err(),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            stand_in.saw(),
+            ["query 2"],
+            "nothing above reached a driver"
+        );
+
+        // `:param` bindings are rendered in, then validated like any other text.
+        let mut params = BTreeMap::new();
+        params.insert("key".to_string(), "users:1".to_string());
+        server
+            .run_query(Parameters(RunQueryParams {
+                params: Some(params),
+                ..run("TYPE :key\nTTL :key")
+            }))
+            .await
+            .unwrap();
+        let mut params = BTreeMap::new();
+        params.insert("key".to_string(), "x\nFLUSHALL".to_string());
+        let err = server
+            .run_query(Parameters(RunQueryParams {
+                params: Some(params),
+                ..run("DEL :key")
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.to_string().contains("refused in readonly mode"),
+            "{err:?}"
+        );
+
+        // There are no plans to explain.
+        let err = server
+            .explain_query(Parameters(ExplainQueryParams {
+                connection: "cache".into(),
+                query: "GET users:1".into(),
+                params: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.to_string().contains("does not support EXPLAIN"),
+            "{err:?}"
+        );
+
+        // Exporting a read needs no table: the result is its rows.
+        let csv = server
+            .export_query_result(Parameters(ExportQueryResultParams {
+                connection: "cache".into(),
+                query: "GET users:1".into(),
+                format: "csv".into(),
+                params: None,
+                max_rows: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(csv, "value\nGET users:1\n");
+
+        // Formatting is a pure function of the driver named.
+        let formatted = server
+            .format_query(Parameters(FormatQueryParams {
+                driver: "redis".into(),
+                query: "  GET   users:1\r\n\n# note\nTYPE users:2  ".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(formatted, "GET users:1\n# note\nTYPE users:2");
+
+        // A drafted Redis write is classified so the operator sees what it is.
+        let drafted = server
+            .draft_query(Parameters(DraftQueryParams {
+                connection: "cache".into(),
+                title: "Clear the cache".into(),
+                query: "FLUSHALL".into(),
+                rationale: "start over".into(),
+                params: None,
+            }))
+            .await
+            .unwrap();
+        let draft: qdx_core::QueryDraft = serde_json::from_str(&drafted).unwrap();
+        assert_eq!(draft.risk, QueryRiskLevel::Destructive);
+        assert!(draft.requires_typed_confirmation);
+        assert!(
+            draft.hazards.iter().any(|h| h.code == "redis_destructive"),
+            "{drafted}"
+        );
+
+        // Of the history, only confirmed reads are served.
+        let history = HistoryStore::with_dir(dir.path());
+        history
+            .record("cache", DriverKind::Redis, "GET users:1", 1, 1)
+            .unwrap();
+        history
+            .record("cache", DriverKind::Redis, "DEL users:2", 0, 1)
+            .unwrap();
+        history
+            .record("cache", DriverKind::Redis, "KEYS *", 15, 1)
+            .unwrap();
+        let out = server
+            .list_query_history(Parameters(OptionalConnectionFilterParams {
+                connection: None,
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+        let queries: Vec<String> = serde_json::from_str::<Vec<QueryHistoryRecord>>(&out)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.query)
+            .collect();
+        assert_eq!(queries, ["GET users:1"]);
+    }
+
+    /// Stands in for a MySQL driver at the MCP boundary. It validates nothing itself: it
+    /// records what the layer hands down and answers where the layer can observe it, so that
+    /// whatever is refused below was refused by the MCP layer alone.
+    #[derive(Default)]
+    struct SqlStandIn {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SqlStandIn {
+        fn saw(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    fn not_exercised() -> QdxError {
+        QdxError::UnsupportedCapability("not exercised by this test".into())
+    }
+
+    #[async_trait]
+    impl qdx_core::DatabaseDriver for SqlStandIn {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Mysql
+        }
+
+        fn capabilities(&self) -> qdx_core::DriverCapabilities {
+            qdx_core::DriverCapabilities::SQL | qdx_core::DriverCapabilities::EXPLAIN
+        }
+
+        async fn health_check(&self) -> qdx_core::Result<qdx_core::ConnectionHealth> {
+            Ok(qdx_core::ConnectionHealth {
+                driver_version: "stand-in".into(),
+                latency_ms: 0,
+            })
+        }
+
+        async fn introspect_schema(&self) -> qdx_core::Result<qdx_core::SchemaTree> {
+            Err(not_exercised())
+        }
+
+        async fn describe_object(
+            &self,
+            _namespace: &str,
+            _name: &str,
+        ) -> qdx_core::Result<qdx_core::ObjectSchema> {
+            Err(not_exercised())
+        }
+
+        async fn object_stats(
+            &self,
+            _namespace: &str,
+            _name: &str,
+        ) -> qdx_core::Result<qdx_core::ObjectStats> {
+            Err(not_exercised())
+        }
+
+        async fn count_rows(
+            &self,
+            _namespace: &str,
+            _name: &str,
+            _filter: Option<&str>,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<u64> {
+            Err(not_exercised())
+        }
+
+        async fn suggest_joins(
+            &self,
+            _namespace: Option<&str>,
+            _object: Option<&str>,
+        ) -> qdx_core::Result<Vec<qdx_core::JoinSuggestion>> {
+            Err(not_exercised())
+        }
+
+        async fn execute_query(
+            &self,
+            query: &str,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<Vec<QueryResult>> {
+            self.seen.lock().unwrap().push(format!("query {query}"));
+            Ok(vec![QueryResult {
+                statement_index: 0,
+                elapsed_ms: 1,
+                result: QueryResultKind::Tabular(TabularResult {
+                    columns: vec![text_column("query")],
+                    rows: vec![vec![DataValue::String(query.into())]],
+                    total_rows: Some(1),
+                    truncated: false,
+                }),
+                warnings: Vec::new(),
+            }])
+        }
+
+        async fn browse_object(
+            &self,
+            _request: &BrowseRequest,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<QueryResult> {
+            Err(not_exercised())
+        }
+
+        async fn explain_query(
+            &self,
+            query: &str,
+            _analyze: bool,
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<qdx_core::ExplainPlan> {
+            self.seen.lock().unwrap().push(format!("explain {query}"));
+            Err(QdxError::UnsupportedCapability("the stand-in has no plans".into()))
+        }
+
+        async fn apply_staged_edits(
+            &self,
+            _edits: &[qdx_core::StagedEdit],
+            _policy: &ExecutionPolicy,
+        ) -> qdx_core::Result<qdx_core::MutationResult> {
+            Err(not_exercised())
+        }
+    }
+
+    struct SqlStandInFactory(Arc<SqlStandIn>);
+
+    #[async_trait]
+    impl qdx_core::DriverFactory for SqlStandInFactory {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Mysql
+        }
+
+        async fn connect(
+            &self,
+            _profile: &ConnectionProfile,
+            _secret_uri: &SecretString,
+        ) -> qdx_core::Result<Arc<dyn qdx_core::DatabaseDriver>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A server over a temporary config dir whose MySQL driver is the SQL stand-in, with one
+    /// profile bound to database `shop`.
+    async fn server_over_sql(
+        stand_in: Arc<SqlStandIn>,
+        show_all_databases: bool,
+    ) -> (TempDir, QdxMcpServer) {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        let shop = add_profile(
+            &store,
+            "shop-mysql",
+            DriverKind::Mysql,
+            "mysql://dev:pw@localhost:3306/shop",
+            show_all_databases,
+        );
+        assert_eq!(shop.database.as_deref(), Some("shop"));
+        assert_eq!(shop.show_all_databases, show_all_databases);
+        let mut registry = DriverRegistry::new();
+        registry.register(Arc::new(SqlStandInFactory(stand_in)));
+        let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+        (dir, QdxMcpServer::new(store, manager, McpServerConfig::default()))
+    }
+
+    /// Asserts `err` is the refusal of the confinement check itself (`expected`, its answer
+    /// for the same profile), not an error of a driver that was reached.
+    fn assert_confined_like(err: McpError, expected: &McpError) {
+        assert_eq!(err.code, expected.code, "{err:?}");
+        assert_eq!(err.message.to_string(), expected.message.to_string(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn sql_tools_refuse_another_database_before_touching_a_driver() {
+        let stand_in = Arc::new(SqlStandIn::default());
+        let (_dir, server) = server_over_sql(Arc::clone(&stand_in), false).await;
+        // For MySQL a two-part name is a database and a table: the query reads another
+        // database of the same server, with the credentials of the profile.
+        const OUTSIDE: &str = "SELECT * FROM otherdb.users";
+        let run = |query: &str| RunQueryParams {
+            connection: "shop-mysql".into(),
+            query: query.into(),
+            params: None,
+            max_rows: None,
+            timeout_ms: None,
+        };
+        let explain = |query: &str| ExplainQueryParams {
+            connection: "shop-mysql".into(),
+            query: query.into(),
+            params: None,
+        };
+        let export = |query: &str| ExportQueryResultParams {
+            connection: "shop-mysql".into(),
+            query: query.into(),
+            format: "json".into(),
+            params: None,
+            max_rows: None,
+        };
+        let profile = server.ensure_allowed("shop-mysql").unwrap();
+        assert!(!profile.show_all_databases);
+        let confinement = ensure_sql_confined(&profile, OUTSIDE).unwrap_err();
+
+        // Every query tool refuses it before a driver hears of it.
+        for err in [
+            server.run_query(Parameters(run(OUTSIDE))).await.unwrap_err(),
+            server.explain_query(Parameters(explain(OUTSIDE))).await.unwrap_err(),
+            server.export_query_result(Parameters(export(OUTSIDE))).await.unwrap_err(),
+        ] {
+            assert_confined_like(err, &confinement);
+        }
+        assert!(
+            stand_in.saw().is_empty(),
+            "nothing above may reach a driver: {:?}",
+            stand_in.saw()
+        );
+
+        // SQL inside the database of the profile goes on to the driver...
+        let out = server.run_query(Parameters(run("SELECT * FROM users"))).await.unwrap();
+        assert!(out.contains("SELECT * FROM users"), "{out}");
+        server.run_query(Parameters(run("SELECT * FROM shop.users"))).await.unwrap();
+        // ...and so does a `:param` binding rendered inside it...
+        let mut params = BTreeMap::new();
+        params.insert("name".to_string(), "users".to_string());
+        server
+            .run_query(Parameters(RunQueryParams {
+                params: Some(params),
+                ..run("SELECT * FROM :name")
+            }))
+            .await
+            .unwrap();
+        // ...but never one that renders a reference to another database: the check reads what
+        // the driver would have been given, not the text the client typed.
+        let mut params = BTreeMap::new();
+        params.insert("table".to_string(), "otherdb.users".to_string());
+        let err = server
+            .run_query(Parameters(RunQueryParams {
+                params: Some(params),
+                ..run("SELECT * FROM :table")
+            }))
+            .await
+            .unwrap_err();
+        assert_confined_like(err, &confinement);
+        assert_eq!(
+            stand_in.saw(),
+            [
+                "query SELECT * FROM users",
+                "query SELECT * FROM shop.users",
+                "query SELECT * FROM users",
+            ]
+        );
+
+        // `show_all_databases` is the explicit opt-out: the very same SQL goes on to the driver.
+        let stand_in = Arc::new(SqlStandIn::default());
+        let (_dir, server) = server_over_sql(Arc::clone(&stand_in), true).await;
+        server.run_query(Parameters(run(OUTSIDE))).await.unwrap();
+        let err = server.explain_query(Parameters(explain(OUTSIDE))).await.unwrap_err();
+        assert!(
+            err.message.to_string().contains("the stand-in has no plans"),
+            "the query must reach the driver: {err:?}"
+        );
+        server.export_query_result(Parameters(export(OUTSIDE))).await.unwrap();
+        assert_eq!(
+            stand_in.saw(),
+            [
+                format!("query {OUTSIDE}"),
+                format!("explain {OUTSIDE}"),
+                format!("query {OUTSIDE}"),
+            ]
         );
     }
 }

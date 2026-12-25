@@ -11,11 +11,11 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qdx_core::{
     AddProfileRequest, AddRemoteHostRequest, ApiKeyStore, BrowseRequest, ConnectionManager,
-    ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT,
-    DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
-    ProfileStore, QdxError, QueryDraft, QueryRiskLevel, RemoteHostStore, Result,
-    SanitizedProfile, SecretString, TlsMode, UpdateApiKeyRequest, classify_query,
-    discover_dbeaver_workspace, hash_api_key, import_dbeaver_candidates, substitute_named_params,
+    ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, DraftStatus,
+    DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore, QdxError,
+    QueryDraft, QueryRiskLevel, RemoteHostStore, Result, SanitizedProfile, SecretString, TlsMode,
+    UpdateApiKeyRequest, classify_query, discover_dbeaver_workspace, hash_api_key,
+    import_dbeaver_candidates, substitute_named_params,
 };
 
 use crate::format::{
@@ -30,7 +30,7 @@ use crate::format::{
 #[command(
     name = "qdx",
     version,
-    about = "Fast, safe universal database connector (PostgreSQL & MongoDB)"
+    about = "Fast, safe universal database connector (PostgreSQL, MongoDB & Redis)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -44,11 +44,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: ConnectionsCmd,
     },
-    /// Inspect schemas, tables, views, or collections.
+    /// Inspect schemas, tables, views, collections, or key prefixes.
     Schema(SchemaArgs),
-    /// Execute SQL or MongoDB JSON queries (flags or stdin).
+    /// Execute SQL, MongoDB JSON commands, or Redis commands (flags or stdin).
     Query(QueryArgs),
-    /// Export table or collection data directly to CSV, JSON, or JSONL.
+    /// Export table, collection, or key prefix data directly to CSV, JSON, or JSONL.
     Export(ExportArgs),
     /// Inspect and run user-reviewed query drafts created via MCP (`draft_query`).
     Draft {
@@ -333,7 +333,7 @@ pub enum ImportSource {
 pub struct AddConnectionArgs {
     /// Profile slug name (lowercase letters, digits, '-' or '_').
     pub name: String,
-    /// Database driver (`postgres` or `mongo`).
+    /// Database driver (`postgres`, `mongo`, or `redis`).
     #[arg(long)]
     pub driver: String,
     /// Connection URI (or omit and pass `--uri-stdin` to avoid shell history).
@@ -366,7 +366,7 @@ pub struct AddConnectionArgs {
 pub struct SchemaArgs {
     /// Connection profile name.
     pub profile: String,
-    /// Optional object name (`table` or `schema.table` / `db.collection`).
+    /// Optional object name (`table` or `schema.table` / `db.collection` / `<db>.<key prefix>`).
     pub object: Option<String>,
     /// Target database override on this connection server.
     #[arg(long)]
@@ -379,7 +379,7 @@ pub struct SchemaArgs {
 pub struct QueryArgs {
     /// Connection profile name.
     pub profile: String,
-    /// SQL or MongoDB JSON command (omit or pass `-` to read from stdin).
+    /// SQL, a MongoDB JSON command, or Redis commands one per line (omit or pass `-` to read from stdin).
     pub query: Option<String>,
     /// Target database override on this connection server.
     #[arg(long)]
@@ -402,9 +402,9 @@ pub struct QueryArgs {
 pub struct ExportArgs {
     /// Connection profile name.
     pub profile: String,
-    /// Target object (`table` or `schema.table` / `db.collection`).
+    /// Target object (`table` or `schema.table` / `db.collection` / `<db>.<key prefix>`).
     pub object: String,
-    /// Optional SQL WHERE clause or MongoDB JSON filter.
+    /// Optional SQL WHERE clause, MongoDB JSON filter, or key pattern (Redis).
     #[arg(long = "where")]
     pub filter: Option<String>,
     #[arg(long, default_value_t = 10_000)]
@@ -1089,20 +1089,47 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
     }
 }
 
-/// Splits `"schema.table"` or `"db.collection"` into `(namespace, object)`,
-/// defaulting to `"public"` for PostgreSQL or the profile's default DB for MongoDB.
+/// Splits `"schema.table"`, `"db.collection"`, or `"<db index>.<key prefix>"` into
+/// `(namespace, object)`, defaulting to `"public"` for PostgreSQL, the profile's default DB for
+/// MongoDB, or the connected database index for Redis.
+///
+/// A Redis namespace is always a number, so for Redis the object is only split when what precedes
+/// the dot is one: a key prefix may itself contain dots (`cache.user`) and stays whole.
 #[must_use]
 pub fn split_object_name(
     object: &str,
     driver: DriverKind,
     default_db: Option<&str>,
 ) -> (String, String) {
-    if let Some((ns, name)) = object.split_once('.') {
+    let is_database_index =
+        |head: &str| !head.is_empty() && head.bytes().all(|byte| byte.is_ascii_digit());
+    // What a name before the dot must look like to be a namespace at all.
+    let split = object.split_once('.').filter(|(ns, _)| match driver {
+        // A Redis connection is bound to one numbered database: that is its namespace.
+        DriverKind::Redis => is_database_index(ns),
+        // A SQLite file has one schema, `main`; a dot after any other word belongs to the name.
+        DriverKind::Sqlite => ns.eq_ignore_ascii_case("main"),
+        // A DuckDB database has `main` and may hold more schemas: what precedes the dot
+        // names one, and the driver refuses a schema it does not have.
+        DriverKind::Postgres | DriverKind::Mongo | DriverKind::ClickHouse | DriverKind::DuckDb => true,
+        // A MySQL or MariaDB namespace is a database, whatever it is called.
+        DriverKind::Mysql | DriverKind::MariaDb => true,
+    });
+    if let Some((ns, name)) = split {
         (ns.to_string(), name.to_string())
     } else {
         let default_ns = match driver {
             DriverKind::Postgres => "public".to_string(),
             DriverKind::Mongo => default_db.unwrap_or("test").to_string(),
+            DriverKind::Redis => default_db.unwrap_or("0").to_string(),
+            DriverKind::Sqlite => "main".to_string(),
+            // A DuckDB database keeps its objects in schemas, `main` when none is named.
+            DriverKind::DuckDb => "main".to_string(),
+            // A ClickHouse namespace is a database, and ClickHouse connects to `default`.
+            DriverKind::ClickHouse => default_db.unwrap_or("default").to_string(),
+            // A MySQL or MariaDB namespace is a database too; a profile that connects to
+            // none has no default namespace.
+            DriverKind::Mysql | DriverKind::MariaDb => default_db.unwrap_or_default().to_string(),
         };
         (default_ns, object.to_string())
     }
@@ -1186,6 +1213,77 @@ mod tests {
     };
     use std::io::Cursor;
     use tempfile::TempDir;
+
+    #[test]
+    fn object_names_split_by_the_rules_of_each_driver() {
+        // PostgreSQL: any dotted name is `<schema>.<table>`; MongoDB, `<db>.<collection>`.
+        assert_eq!(
+            split_object_name("orders", DriverKind::Postgres, None),
+            ("public".into(), "orders".into())
+        );
+        assert_eq!(
+            split_object_name("analytics.events", DriverKind::Postgres, None),
+            ("analytics".into(), "events".into())
+        );
+        assert_eq!(
+            split_object_name("orders", DriverKind::Mongo, Some("shop")),
+            ("shop".into(), "orders".into())
+        );
+
+        // Redis: the namespace is the connected database index, and only a number before the
+        // dot is one. A key prefix that contains a dot stays whole.
+        assert_eq!(
+            split_object_name("users", DriverKind::Redis, None),
+            ("0".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("users", DriverKind::Redis, Some("2")),
+            ("2".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("2.users:1", DriverKind::Redis, None),
+            ("2".into(), "users:1".into())
+        );
+        assert_eq!(
+            split_object_name("*", DriverKind::Redis, None),
+            ("0".into(), "*".into())
+        );
+        assert_eq!(
+            split_object_name("cache.user", DriverKind::Redis, None),
+            ("0".into(), "cache.user".into())
+        );
+        assert_eq!(
+            split_object_name("db0.users", DriverKind::Redis, None),
+            ("0".into(), "db0.users".into())
+        );
+
+        // SQLite: the namespace is the file's one schema, `main`, in whichever case it is
+        // written, and only that word before the dot is one. A table name that contains a dot
+        // stays whole.
+        assert_eq!(
+            split_object_name("users", DriverKind::Sqlite, None),
+            ("main".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("MAIN.users", DriverKind::Sqlite, None),
+            ("MAIN".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("schema.version", DriverKind::Sqlite, None),
+            ("main".into(), "schema.version".into())
+        );
+
+        // DuckDB: `main` is the default, and a word before the dot names one of the schemas
+        // the database may hold (the driver refuses one it does not have).
+        assert_eq!(
+            split_object_name("users", DriverKind::DuckDb, None),
+            ("main".into(), "users".into())
+        );
+        assert_eq!(
+            split_object_name("analytics.events", DriverKind::DuckDb, None),
+            ("analytics".into(), "events".into())
+        );
+    }
 
     #[test]
     fn parses_cli_subcommands() {
@@ -1600,7 +1698,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(String::from_utf8(rem_out).unwrap().contains("Saved remote host 'prod'"));
+        assert!(
+            String::from_utf8(rem_out)
+                .unwrap()
+                .contains("Saved remote host 'prod'")
+        );
 
         let mut exp_out = Vec::new();
         run_cli_with_io(
@@ -1647,8 +1749,9 @@ mod tests {
                 ..
             }))
         ));
-        let mcp = Cli::try_parse_from(["qdx", "mcp", "--transport", "http", "--allow-port-fallback"])
-            .unwrap();
+        let mcp =
+            Cli::try_parse_from(["qdx", "mcp", "--transport", "http", "--allow-port-fallback"])
+                .unwrap();
         assert!(matches!(
             mcp.command,
             Some(Commands::Mcp(McpArgs {
@@ -1763,7 +1866,9 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         // The statement that will actually run (after parameter substitution) is shown
         // before the warning and the prompt, never after.
-        let statement = text.find("| DELETE FROM logs\n").expect("rendered statement");
+        let statement = text
+            .find("| DELETE FROM logs\n")
+            .expect("rendered statement");
         let params_at = text.find("Parameters:").expect("parameter values");
         let warning = text.find("Warning: draft '").expect("warning line");
         let prompt = text.find("to confirm execution: ").expect("prompt");
@@ -1889,7 +1994,10 @@ mod tests {
         let text = String::from_utf8(table_out).unwrap();
         assert!(text.contains("will run on 'dev-pg' (local):\n"), "{text}");
         assert!(text.contains("| SELECT *\n"), "{text}");
-        assert!(text.contains("|   FROM logs WHERE ts < '2024-01-01'\n"), "{text}");
+        assert!(
+            text.contains("|   FROM logs WHERE ts < '2024-01-01'\n"),
+            "{text}"
+        );
         assert!(!text.contains("to confirm execution"), "{text}");
 
         // Machine-readable formats are not prefixed with the human-facing preview.
@@ -1957,13 +2065,18 @@ mod tests {
         assert!(text.contains("Imported 2 remote host(s) into "), "{text}");
         // Every destination and the credential that will be sent to it are spelled out.
         assert!(
-            text.contains("  - team -> https://team.internal:28431 (api_key_env: QDX_REMOTE_TEAM_KEY)\n"),
+            text.contains(
+                "  - team -> https://team.internal:28431 (api_key_env: QDX_REMOTE_TEAM_KEY)\n"
+            ),
             "{text}"
         );
         assert!(
             text.contains("  - ci -> https://ci.internal:28431 (api_key_env: QDX_REMOTE_CI_KEY)\n"),
             "{text}"
         );
-        assert!(text.contains("send each remote's API key to its URL"), "{text}");
+        assert!(
+            text.contains("send each remote's API key to its URL"),
+            "{text}"
+        );
     }
 }

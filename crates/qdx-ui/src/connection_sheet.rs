@@ -96,6 +96,40 @@ fn request_tls_mode(
     }
 }
 
+/// The database a file-based driver opens, from the path typed into the form
+/// (`/path/to/app.db`, or `:memory:` for one that lives only in this session).
+///
+/// A blank path keeps the saved URI of the profile being edited, as a blank password does for
+/// the other drivers, and is refused for a new profile: the fields it would otherwise fall
+/// back on (a host, a port) name no file.
+fn file_database_uri(
+    driver: qdx_core::DriverKind,
+    path: &str,
+    saved: Option<&SecretString>,
+) -> qdx_core::Result<SecretString> {
+    const NO_TRANSPORT: TlsMode = TlsMode::Disable;
+    let path = path.trim();
+    if path.is_empty() {
+        let Some(saved) = saved else {
+            return Err(qdx_core::QdxError::InvalidUri(
+                "Database path is required: give a file such as /path/to/app.db, or :memory:"
+                    .into(),
+            ));
+        };
+        return update_uri_preserving_password(
+            driver,
+            saved.expose(),
+            "",
+            None,
+            None,
+            None,
+            None,
+            NO_TRANSPORT,
+        );
+    }
+    build_uri_from_fields(driver, "", None, Some(path), None, None, NO_TRANSPORT)
+}
+
 /// Effective TLS mode the store persists for a request (`ProfileStore::add_profile` /
 /// `update_profile`): explicit request flag > URI parameter > fail-closed environment default.
 /// The "Test connection" preview uses the same value, so it always exercises the mode that is
@@ -298,6 +332,22 @@ impl ConnectionFormView {
                     (SecretString::new(raw), false)
                 }
             }
+            // A file-based driver has one thing to configure: where the database is.
+            InputMode::Fields if driver.is_file_based() => {
+                let saved = self
+                    .editing_profile_name
+                    .as_ref()
+                    .map(|orig_name| self.store.resolve_secret(orig_name))
+                    .transpose()?;
+                (
+                    file_database_uri(
+                        driver,
+                        &self.database_input.read(cx).value(),
+                        saved.as_ref(),
+                    )?,
+                    false,
+                )
+            }
             InputMode::Fields => {
                 let host = self.host_input.read(cx).value().to_string();
                 let port_str = self.port_input.read(cx).value().trim().to_string();
@@ -339,8 +389,12 @@ impl ConnectionFormView {
         };
 
         let parsed = parse_connection_uri(driver, secret_uri.expose())?;
-        let requested_tls_mode =
-            request_tls_mode(self.input_mode, self.tls_mode, &parsed, kept_saved_uri);
+        let requested_tls_mode = if driver.is_file_based() {
+            // Nothing travels over a network, so there is no TLS mode to choose or to keep.
+            Some(TlsMode::Disable)
+        } else {
+            request_tls_mode(self.input_mode, self.tls_mode, &parsed, kept_saved_uri)
+        };
         // Computed before the struct literal moves the `parsed` fields out of it.
         let tls_mode = effective_tls_mode(self.env, requested_tls_mode, &parsed);
         let now = chrono::Utc::now();
@@ -385,9 +439,15 @@ impl ConnectionFormView {
             self.port_input.update(cx, |state, cx| {
                 state.set_value(port_str, window, cx);
             });
-            let placeholder = format!("{}user:password@localhost/db", entry.uri_scheme);
+            let (uri_hint, database_hint, username_hint) = field_hints(entry);
             self.uri_input.update(cx, |state, cx| {
-                state.set_placeholder(placeholder, window, cx);
+                state.set_placeholder(uri_hint, window, cx);
+            });
+            self.database_input.update(cx, |state, cx| {
+                state.set_placeholder(database_hint, window, cx);
+            });
+            self.username_input.update(cx, |state, cx| {
+                state.set_placeholder(username_hint, window, cx);
             });
         }
         cx.notify();
@@ -575,6 +635,68 @@ impl ConnectionFormView {
     }
 }
 
+/// The URI example and the database and username hints the form shows for a driver.
+#[must_use]
+fn field_hints(entry: &qdx_core::DriverCatalogEntry) -> (String, &'static str, &'static str) {
+    if entry.driver_kind.is_some_and(|kind| kind.is_file_based()) {
+        // The database is a file on this computer; there is no user to name.
+        let example = match entry.driver_kind {
+            Some(qdx_core::DriverKind::DuckDb) => "app.duckdb",
+            _ => "app.db",
+        };
+        (
+            format!("{}/path/to/{example}", entry.uri_scheme),
+            match entry.driver_kind {
+                Some(qdx_core::DriverKind::DuckDb) => "/path/to/app.duckdb or :memory:",
+                _ => "/path/to/app.db or :memory:",
+            },
+            "",
+        )
+    } else if entry.driver_kind == Some(qdx_core::DriverKind::Redis) {
+        // Redis logs in with a password alone, and its database is a numbered index.
+        let port = entry
+            .default_port
+            .map_or_else(String::new, |port| format!(":{port}"));
+        (
+            format!("{}:password@localhost{port}/0", entry.uri_scheme),
+            "0",
+            "default user (leave empty for the default user)",
+        )
+    } else if entry.driver_kind == Some(qdx_core::DriverKind::ClickHouse) {
+        // ClickHouse speaks HTTP and signs in as `default` on a database of that name.
+        let port = entry
+            .default_port
+            .map_or_else(String::new, |port| format!(":{port}"));
+        (
+            format!(
+                "{}default:password@localhost{port}/analytics",
+                entry.uri_scheme
+            ),
+            "default",
+            "default",
+        )
+    } else if matches!(
+        entry.driver_kind,
+        Some(qdx_core::DriverKind::Mysql) | Some(qdx_core::DriverKind::MariaDb)
+    ) {
+        // MySQL and MariaDB name a database in the path, and most servers sign in as `root`.
+        let port = entry
+            .default_port
+            .map_or_else(String::new, |port| format!(":{port}"));
+        (
+            format!("{}root:password@localhost{port}/app", entry.uri_scheme),
+            "app",
+            "root",
+        )
+    } else {
+        (
+            format!("{}user:password@localhost/db", entry.uri_scheme),
+            "app",
+            "postgres",
+        )
+    }
+}
+
 impl Render for ConnectionFormView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let env_index = match self.env {
@@ -595,6 +717,12 @@ impl Render for ConnectionFormView {
         };
 
         let is_editing = self.editing_profile_name.is_some();
+        // A file-based driver is configured by its path alone: no host, port, credentials or
+        // TLS, and no other databases on "the server" to show.
+        let file_based = self
+            .selected_catalog_entry()
+            .driver_kind
+            .is_some_and(|kind| kind.is_file_based());
         v_flex()
             .gap_3()
             .w_full()
@@ -666,7 +794,18 @@ impl Render for ConnectionFormView {
                                 ),
                         )
                     })
-                    .when(self.input_mode == InputMode::Fields, |form| {
+                    .when(self.input_mode == InputMode::Fields && file_based, |form| {
+                        form.child(
+                            Field::new()
+                                .label("Database path")
+                                .description(
+                                    "A file on this computer (/path/to/app.db), or :memory: for a \
+                                     database that lives only in this session.",
+                                )
+                                .child(Input::new(&self.database_input).id("conn-db")),
+                        )
+                    })
+                    .when(self.input_mode == InputMode::Fields && !file_based, |form| {
                         form.child(
                             Field::new().label("Host & port").child(
                                 h_flex()
@@ -762,17 +901,19 @@ impl Render for ConnectionFormView {
                                 })),
                         ),
                     )
-                    .child(
-                        Field::new().label_indent(false).child(
-                            Switch::new("conn-show-all-dbs")
-                                .label("Show all databases (discover and switch between databases on this server)")
-                                .checked(self.show_all_databases)
-                                .on_change(cx.listener(|this, checked, _, cx| {
-                                    this.show_all_databases = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                    .when(!file_based, |form| {
+                        form.child(
+                            Field::new().label_indent(false).child(
+                                Switch::new("conn-show-all-dbs")
+                                    .label("Show all databases (discover and switch between databases on this server)")
+                                    .checked(self.show_all_databases)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.show_all_databases = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    }),
             )
             .when_some(
                 match &self.test_state {
@@ -918,6 +1059,231 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    #[test]
+    fn redis_uri_tls_mode_flows_through_to_the_effective_mode() {
+        // A `rediss://` URI is `Require`, exactly like `mongodb+srv://`, and a TLS hint in the
+        // query still decides when it names a stricter mode.
+        for (uri, expected) in [
+            (
+                "rediss://:pw@cache.internal:6380/2#insecure",
+                TlsMode::Require,
+            ),
+            ("valkeys://cache.internal/0", TlsMode::Require),
+            (
+                "redis://:pw@cache.internal:6379/0?sslmode=verify-full",
+                TlsMode::VerifyFull,
+            ),
+        ] {
+            let parsed = parse_connection_uri(qdx_core::DriverKind::Redis, uri).unwrap();
+            let requested = request_tls_mode(InputMode::Uri, TlsMode::Prefer, &parsed, false);
+            assert_eq!(requested, Some(expected), "{uri}");
+            assert_eq!(
+                effective_tls_mode(EnvironmentTag::Local, requested, &parsed),
+                expected,
+                "{uri}"
+            );
+        }
+        // A plaintext URI carries no mode of its own: pasted as-is it asks for none, and the
+        // fail-closed default applies; chosen in the fields view, the radio decides.
+        let parsed =
+            parse_connection_uri(qdx_core::DriverKind::Redis, "redis://cache.internal/0").unwrap();
+        assert_eq!(parsed.tls_mode, None);
+        assert_eq!(
+            request_tls_mode(InputMode::Uri, TlsMode::Prefer, &parsed, false),
+            None
+        );
+        assert_eq!(
+            effective_tls_mode(EnvironmentTag::Local, None, &parsed),
+            TlsMode::Require
+        );
+        assert_eq!(
+            request_tls_mode(InputMode::Fields, TlsMode::Disable, &parsed, false),
+            Some(TlsMode::Disable)
+        );
+
+        // The driver selector's example follows the Redis URI rules.
+        let redis = driver_catalog()
+            .iter()
+            .find(|entry| entry.id == "redis")
+            .unwrap();
+        assert_eq!(redis.driver_kind, Some(qdx_core::DriverKind::Redis));
+        assert_eq!(
+            field_hints(redis),
+            (
+                "redis://:password@localhost:6379/0".to_string(),
+                "0",
+                "default user (leave empty for the default user)"
+            )
+        );
+        let postgres = driver_catalog()
+            .iter()
+            .find(|entry| entry.id == "postgres")
+            .unwrap();
+        assert_eq!(
+            field_hints(postgres),
+            (
+                "postgres://user:password@localhost/db".to_string(),
+                "app",
+                "postgres"
+            )
+        );
+        // ClickHouse is an active server driver whose own user and database are `default`.
+        let clickhouse = driver_catalog()
+            .iter()
+            .find(|entry| entry.id == "clickhouse")
+            .unwrap();
+        assert_eq!(
+            clickhouse.driver_kind,
+            Some(qdx_core::DriverKind::ClickHouse)
+        );
+        assert!(
+            !clickhouse
+                .driver_kind
+                .is_some_and(|kind| kind.is_file_based())
+        );
+        assert_eq!(
+            field_hints(clickhouse),
+            (
+                "clickhouse://default:password@localhost:8123/analytics".to_string(),
+                "default",
+                "default"
+            )
+        );
+    }
+
+    #[test]
+    fn mysql_and_mariadb_are_active_server_drivers_with_their_own_hints() {
+        for (id, kind, scheme) in [
+            ("mysql", qdx_core::DriverKind::Mysql, "mysql://"),
+            ("mariadb", qdx_core::DriverKind::MariaDb, "mariadb://"),
+        ] {
+            let entry = driver_catalog().iter().find(|d| d.id == id).unwrap();
+            assert_eq!(entry.driver_kind, Some(kind), "{id}");
+            assert!(entry.is_active(), "{id}");
+            assert_eq!(entry.uri_scheme, scheme, "{id}");
+            assert!(!entry.driver_kind.is_some_and(|kind| kind.is_file_based()));
+            assert_eq!(
+                field_hints(entry),
+                (
+                    format!("{scheme}root:password@localhost:3306/app"),
+                    "app",
+                    "root"
+                ),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_based_driver_is_configured_by_its_path_alone() {
+        // The driver selector's example is a path, never a URI that smuggles credentials or a
+        // port into what is only a file name.
+        let sqlite = driver_catalog()
+            .iter()
+            .find(|entry| entry.id == "sqlite")
+            .unwrap();
+        assert!(sqlite.driver_kind.is_some_and(|kind| kind.is_file_based()));
+        assert_eq!(
+            field_hints(sqlite),
+            (
+                "sqlite:///path/to/app.db".to_string(),
+                "/path/to/app.db or :memory:",
+                ""
+            )
+        );
+
+        for (typed, uri) in [
+            ("/path/to/app.db", "sqlite:///path/to/app.db"),
+            (" app.db ", "sqlite://app.db"),
+            (":memory:", "sqlite://:memory:"),
+        ] {
+            assert_eq!(
+                file_database_uri(qdx_core::DriverKind::Sqlite, typed, None)
+                    .unwrap()
+                    .expose(),
+                uri,
+                "{typed}"
+            );
+        }
+        // A new profile with no path is refused rather than pointed at a host or a port.
+        let err = file_database_uri(qdx_core::DriverKind::Sqlite, "   ", None).unwrap_err();
+        assert!(
+            err.to_string().contains("Database path is required"),
+            "{err}"
+        );
+        // Editing one with the path left alone keeps what was saved, and nothing else of the
+        // form can reach the URI.
+        let saved = SecretString::new("sqlite:///data/app.db");
+        assert_eq!(
+            file_database_uri(qdx_core::DriverKind::Sqlite, "", Some(&saved))
+                .unwrap()
+                .expose(),
+            "sqlite:///data/app.db"
+        );
+        assert_eq!(
+            file_database_uri(qdx_core::DriverKind::Sqlite, "/elsewhere.db", Some(&saved))
+                .unwrap()
+                .expose(),
+            "sqlite:///elsewhere.db"
+        );
+        // A path out to carry SQLite's own URI parameters is refused whole.
+        assert!(file_database_uri(qdx_core::DriverKind::Sqlite, "/app.db?mode=rw", None).is_err());
+        assert!(file_database_uri(qdx_core::DriverKind::Sqlite, "file:/app.db", None).is_err());
+    }
+
+    #[test]
+    fn duckdb_is_a_file_based_driver_configured_by_its_path_alone() {
+        let duckdb = driver_catalog()
+            .iter()
+            .find(|entry| entry.id == "duckdb")
+            .unwrap();
+        assert_eq!(duckdb.driver_kind, Some(qdx_core::DriverKind::DuckDb));
+        assert!(duckdb.is_active());
+        assert!(duckdb.driver_kind.is_some_and(|kind| kind.is_file_based()));
+        assert_eq!(
+            field_hints(duckdb),
+            (
+                "duckdb:///path/to/app.duckdb".to_string(),
+                "/path/to/app.duckdb or :memory:",
+                ""
+            )
+        );
+        for (typed, uri) in [
+            ("/path/to/app.duckdb", "duckdb:///path/to/app.duckdb"),
+            (" app.duckdb ", "duckdb://app.duckdb"),
+            (":memory:", "duckdb://:memory:"),
+        ] {
+            assert_eq!(
+                file_database_uri(qdx_core::DriverKind::DuckDb, typed, None)
+                    .unwrap()
+                    .expose(),
+                uri,
+                "{typed}"
+            );
+        }
+        // Nothing else of the form can reach the URI, and no engine setting rides on the path.
+        let saved = SecretString::new("duckdb:///data/app.duckdb");
+        assert_eq!(
+            file_database_uri(qdx_core::DriverKind::DuckDb, "", Some(&saved))
+                .unwrap()
+                .expose(),
+            "duckdb:///data/app.duckdb"
+        );
+        assert!(
+            file_database_uri(
+                qdx_core::DriverKind::DuckDb,
+                "/app.duckdb?access_mode=rw",
+                None
+            )
+            .is_err()
+        );
+        let err = file_database_uri(qdx_core::DriverKind::DuckDb, "   ", None).unwrap_err();
+        assert!(
+            err.to_string().contains("Database path is required"),
+            "{err}"
+        );
     }
 
     #[test]

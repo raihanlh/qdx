@@ -1,6 +1,6 @@
 # qdx
 
-**qdx** is a fast, lightweight, universal database connector built in **Rust** and **GPUI**, usable as a native desktop app, a scriptable **CLI**, and a safe-tools-only **MCP server**.
+**qdx** is a fast, lightweight, universal database connector built in **Rust** and **GPUI**, usable as a native desktop app, a scriptable **CLI**, and a safe-tools-only **MCP server** across **PostgreSQL**, **MongoDB**, **Redis (+Valkey / Dragonfly)**, **SQLite**, **ClickHouse**, **MySQL**, **MariaDB**, and **DuckDB**.
 
 ## Surfaces
 

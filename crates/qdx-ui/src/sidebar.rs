@@ -855,6 +855,7 @@ impl SidebarView {
             let icon_name = match kind {
                 "collection" => LucideIcon::Braces,
                 "view" | "matview" => LucideIcon::Eye,
+                "prefix" => LucideIcon::Tag,
                 _ => LucideIcon::Table,
             };
 
@@ -949,8 +950,14 @@ impl Render for SidebarView {
         {
             self.last_placeholder_driver = Some(prof.driver);
             let placeholder = match prof.driver {
-                DriverKind::Postgres => "Filter tables…",
+                DriverKind::Postgres
+                | DriverKind::Sqlite
+                | DriverKind::ClickHouse
+                | DriverKind::Mysql
+                | DriverKind::MariaDb
+                | DriverKind::DuckDb => "Filter tables…",
                 DriverKind::Mongo => "Filter collections…",
+                DriverKind::Redis => "Filter key prefixes…",
             };
             self.filter_input.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx);
@@ -2332,6 +2339,30 @@ mod tests {
         let sum_fallback = summarize_connection_error("unexpected protocol error", Some(&pg));
         assert_eq!(sum_fallback.title, "PostgreSQL connection error");
         assert_eq!(sum_fallback.guidance, "unexpected protocol error");
+    }
+
+    #[test]
+    fn redis_profiles_get_their_icon_and_clear_connection_errors() {
+        assert_eq!(
+            SidebarView::driver_svg_for(DriverKind::Redis),
+            "drivers/redis.svg"
+        );
+
+        let cache = sample_profile(DriverKind::Redis, "127.0.0.1", Some(6379));
+        let refused = summarize_connection_error(
+            "Redis connection error: Connection refused (os error 61)",
+            Some(&cache),
+        );
+        assert_eq!(refused.title, "Cannot reach Redis at 127.0.0.1:6379");
+        assert!(refused.guidance.contains("Redis"));
+        let auth = summarize_connection_error(
+            "Redis authentication failed: WRONGPASS invalid username-password pair",
+            Some(&cache),
+        );
+        assert_eq!(auth.title, "Redis authentication failed");
+        let timeout =
+            summarize_connection_error("Redis connection error: operation timed out", Some(&cache));
+        assert_eq!(timeout.title, "Timed out connecting to Redis");
     }
 
     #[test]

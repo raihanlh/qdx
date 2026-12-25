@@ -5,9 +5,11 @@ use clap::Parser;
 use qdx_cli::{
     Cli, Commands, McpClientArg, McpSubcommand, McpTransportArg, ServeArgs, ServeSubcommand,
 };
+use qdx_clickhouse::ClickHouseDriverFactory;
 use qdx_core::{
     ApiKeyStore, ConnectionManager, DriverRegistry, ProfileStore, QdxError, RemoteHostStore,
 };
+use qdx_duckdb::DuckDbDriverFactory;
 use qdx_mcp::{
     McpServerConfig, McpTransport, current_mcp_bearer_token,
     installer::{
@@ -17,16 +19,25 @@ use qdx_mcp::{
     run_mcp_server,
 };
 use qdx_mongo::MongoDriverFactory;
+use qdx_mysql::MysqlDriverFactory;
 use qdx_pg::PgDriverFactory;
+use qdx_redis::RedisDriverFactory;
 use qdx_remote::{
     HttpRemoteConnector, RemoteServerConfig, TlsConfig, build_runtime_from_yaml, load_server_yaml,
     probe_healthz, run_remote_api_server, starter_server_yaml,
 };
+use qdx_sqlite::SqliteDriverFactory;
 
 fn build_registry() -> Arc<DriverRegistry> {
     let mut registry = DriverRegistry::new();
     registry.register(Arc::new(PgDriverFactory::new()));
     registry.register(Arc::new(MongoDriverFactory::new()));
+    registry.register(Arc::new(RedisDriverFactory::new()));
+    registry.register(Arc::new(SqliteDriverFactory::new()));
+    registry.register(Arc::new(DuckDbDriverFactory::new()));
+    registry.register(Arc::new(ClickHouseDriverFactory::new()));
+    registry.register(Arc::new(MysqlDriverFactory::mysql()));
+    registry.register(Arc::new(MysqlDriverFactory::mariadb()));
     Arc::new(registry)
 }
 

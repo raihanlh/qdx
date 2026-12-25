@@ -4,6 +4,11 @@ members = [
     "crates/qdx-core",
     "crates/qdx-pg",
     "crates/qdx-mongo",
+    "crates/qdx-redis",
+    "crates/qdx-sqlite",
+    "crates/qdx-clickhouse",
+    "crates/qdx-mysql",
+    "crates/qdx-duckdb",
     "crates/qdx-cli",
     "crates/qdx-mcp",
     "crates/qdx-remote",
@@ -28,16 +33,21 @@ clap = { version = "4", features = ["derive", "env"] }
 comfy-table = "8"
 csv = "1"
 deadpool-postgres = "0.15"
+duckdb = { version = "1.20001.0", features = ["bundled", "chrono", "serde_json", "uuid"] }
 dirs = "7"
 futures = "0.3"
 gpui-kit = "=0.11.0"
 hex = "0.4"
 keyring = "4.2"
 mongodb = "=3.10.2"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
+percent-encoding = "2"
 rcgen = "0.13"
+redis = { version = "1.8", default-features = false, features = ["acl", "streams", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 ring = "0.17"
 rmcp = { version = "3.16", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "serde_json", "uuid", "limits"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 schemars = "1.0"

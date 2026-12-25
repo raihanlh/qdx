@@ -12,6 +12,7 @@ bitflags! {
         const TRANSACTIONS  = 0b0000_1000;
         const SCHEMA_STRICT = 0b0001_0000;
         const FOREIGN_KEYS  = 0b0010_0000;
+        const KEY_VALUE     = 0b0100_0000;
     }
 }
 
@@ -297,6 +298,9 @@ pub enum ContainerKind {
     View,
     MaterializedView,
     Collection,
+    /// Keyspace prefix of a key-value store: every key that starts with `<name>:`,
+    /// or `*` for the whole keyspace.
+    KeyPrefix,
 }
 
 impl ContainerKind {
@@ -307,6 +311,7 @@ impl ContainerKind {
             Self::View => "view",
             Self::MaterializedView => "matview",
             Self::Collection => "collection",
+            Self::KeyPrefix => "prefix",
         }
     }
 }

@@ -2,7 +2,7 @@
 
 `qdx` is a fast, lightweight, universal database connector built in **Rust** and **GPUI**, exposing one core engine across three first-class surfaces: a native **Desktop Workbench**, a **CLI**, and an **MCP Server**.
 
-Initial drivers target **PostgreSQL** and **MongoDB**, with an extensible trait boundary for adding SQLite, MySQL, Redis, or ClickHouse later.
+Built-in drivers cover **PostgreSQL**, **MongoDB**, **Redis (+Valkey / Dragonfly)**, **SQLite**, **ClickHouse**, **MySQL**, **MariaDB**, and **DuckDB** behind a single extensible `DatabaseDriver` trait boundary.
 
 ---
 
@@ -27,6 +27,11 @@ flowchart TB
     Core["qdx-core (DatabaseDriver, SchemaTree, QueryResult, Keychain, Policy)"]
     PG["qdx-pg (tokio-postgres + rustls)"]
     Mongo["qdx-mongo (mongodb + bson)"]
+    Redis["qdx-redis (redis + rustls)"]
+    SQLite["qdx-sqlite (rusqlite bundled)"]
+    CH["qdx-clickhouse (reqwest HTTP + rustls)"]
+    MySQL["qdx-mysql (mysql_async + rustls/ring)"]
+    Duck["qdx-duckdb (duckdb bundled)"]
 
     Bin --> UI
     Bin --> CLI
@@ -36,15 +41,25 @@ flowchart TB
     MCP --> Core
     Core --> PG
     Core --> Mongo
+    Core --> Redis
+    Core --> SQLite
+    Core --> CH
+    Core --> MySQL
+    Core --> Duck
 ```
 
 ### Crate Responsibilities
 
 | Crate | Purpose | Key Dependencies |
 | --- | --- | --- |
-| `crates/qdx-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, in-memory `SecretString`/`RedactedUri` hygiene, and `readonly`/danger policy. | `tokio`, `serde`, `toml`, `keyring`, `secrecy`, `zeroize`, `thiserror` |
+| `crates/qdx-core` | Core abstractions & state: `DatabaseDriver` async trait, `DriverCapabilities` flags (`SQL`, `DOCUMENT`, `KEY_VALUE`, `EXPLAIN`, `TRANSACTIONS`, `SCHEMA_STRICT`, `FOREIGN_KEYS`), unified `SchemaTree` (`Namespace` -> `Container` -> `Field`/`Index`), `QueryResult` (`Tabular` \| `Documents` \| `Mutation`), normalized `DataValue` enum, TOML connection profiles, OS keychain credential storage, in-memory `SecretString`/`RedactedUri` hygiene, and multi-dialect `readonly`/danger policy. | `tokio`, `serde`, `toml`, `keyring`, `sqlparser`, `zeroize`, `thiserror` |
 | `crates/qdx-pg` | PostgreSQL driver: connection pooling, TLS, `pg_catalog` / `information_schema` introspection, typed column decoding, `EXPLAIN (ANALYZE, FORMAT JSON)`, and `SET TRANSACTION READ ONLY` enforcement. | `tokio-postgres`, `deadpool-postgres`, `rustls` |
 | `crates/qdx-mongo` | MongoDB driver: SRV/TLS URI connections, database/collection/index introspection, `find` and `aggregate` execution, schema sampling for tabular view + native BSON/JSON document view, and read-only operation allowlisting. | `mongodb`, `bson`, `futures` |
+| `crates/qdx-redis` | Redis / Valkey / Dragonfly driver: `redis://`/`rediss://`/`valkey://`/`valkeys://` connections, bounded `SCAN` key-prefix browsing, RESP decoding, and strict readonly command allowlisting. | `redis`, `rustls` |
+| `crates/qdx-sqlite` | SQLite embedded file driver: `SQLITE_OPEN_READ_ONLY` (no `SQLITE_OPEN_URI`), `PRAGMA query_only`, `SQLITE_LIMIT_ATTACHED = 0`, `SQLITE_DBCONFIG_DEFENSIVE`, `EXPLAIN QUERY PLAN`, and interrupt-handle timeouts. | `rusqlite` (bundled) |
+| `crates/qdx-clickhouse` | ClickHouse HTTP(S) driver: header-only auth (`X-ClickHouse-User`/`X-ClickHouse-Key`), no redirects, server-side `readonly=1` + row/time guards, streaming 16 MiB cap, and SSRF table-function blocking. | `reqwest`, `rustls`, `serde_json` |
+| `crates/qdx-mysql` | MySQL & MariaDB driver: shared wire-protocol client on `rustls`/`ring`, `START TRANSACTION READ ONLY`, per-call connections with `KILL QUERY` on timeout, and strict readonly SQL allowlisting. | `mysql_async`, `rustls` |
+| `crates/qdx-duckdb` | DuckDB embedded analytical driver: `AccessMode::ReadOnly`, `enable_external_access = false`, `lock_configuration = true`, `EXPLAIN (FORMAT JSON)`, interrupt-handle timeouts, and external table-function blocking. | `duckdb` (bundled) |
 | `crates/qdx-ui` | Native desktop UI built with `gpui-kit` (GPUI + `gpui_kit::component`). Uses a clean Tokio async runtime bridge so network/DB I/O stays off GPUI's foreground render thread. | `gpui-kit` |
 | `crates/qdx-cli` | Scriptable CLI (`connections`, `schema`, `query`, `export`) with `--format table\|json\|jsonl\|csv`, stdin query piping, and predictable exit codes. | `clap` (v4), `comfy-table`, `csv` |
 | `crates/qdx-mcp` | Official Rust MCP SDK server over `stdio` (and optional Streamable HTTP). **Safe-tools-only by design** (exposes all non-dangerous `qdx` tools; structurally excludes mutating/destructive, credential, and host-filesystem tools), with bounded row caps and query timeouts. | `rmcp`, `rmcp-macros`, `schemars` |
@@ -61,7 +76,7 @@ Inspired by **Zed**, **Linear**, and **TablePlus** — calm surfaces, crisp typo
 All workspace panes are built with `gpui-component` `h_resizable` / `v_resizable` split containers with smooth drag handles (double-click any handle to reset to its default size; custom sizes persist locally per workspace):
 
 1. **Left Sidebar (`240px` default, resizable `180px–420px`, collapsible)**
-   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with a **searchable Driver Selector dropdown** displaying each database's **official SVG logo** and category (`PostgreSQL` & `MongoDB` active in v0.1; planned drivers `SQLite`, `MySQL`, `MariaDB`, `Redis`, `ClickHouse`, and `DuckDB` display `Coming soon` badges), URI paste or individual fields, environment tag (`local` / `staging` / `prod` — `prod` auto-enables `readonly`), **Test Connection**, OS keychain secret storage, and an **`Import from DBeaver…`** flow (selectable checklist with official logos, detected env tags, `Coming soon` badges on unsupported drivers, and an opt-in **"Import saved passwords to OS Keychain"** checkbox).
+   - **Connection Header + `+` Button:** Header row with `Connection` label and a right-aligned **`+`** button (also accessible via `⌘K` -> `New Connection`). Opens a lightweight **New Connection** sheet with a **searchable Driver Selector dropdown** displaying each database's **official SVG logo** and category (`PostgreSQL`, `MongoDB`, `Redis` (+Valkey/Dragonfly), `SQLite`, `ClickHouse`, `MySQL`, `MariaDB`, and `DuckDB` all active), URI paste or individual fields (or file path for `SQLite`/`DuckDB`), environment tag (`local` / `staging` / `prod` — `prod` auto-enables `readonly`), **Test Connection**, OS keychain secret storage, and an **`Import from DBeaver…`** flow (selectable checklist with official logos, detected env tags, and an opt-in **"Import saved passwords to OS Keychain"** checkbox).
    - **Connection Switcher Pill:** Displays active connection name, official driver logo & version label, environment dot (`green` local, `amber` staging, `red` prod), and an instant **Read-Only Lock** toggle.
    - **Quick Filter Input:** Filters schemas, tables, views, or collections live as you type.
    - **Unified Schema Tree:**

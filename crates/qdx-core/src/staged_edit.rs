@@ -85,24 +85,50 @@ impl StagedEditBatch {
     pub fn preview_sql(&self) -> String {
         self.edits
             .iter()
-            .map(|e| {
-                let where_clause = e
-                    .primary_key
-                    .iter()
-                    .map(|(k, v)| format!("\"{}\" = {}", quote_ident(k), sql_literal(v)))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                format!(
-                    "UPDATE \"{}\".\"{}\" SET \"{}\" = {} WHERE {};",
-                    quote_ident(&e.namespace),
-                    quote_ident(&e.container),
-                    quote_ident(&e.column),
-                    sql_literal(&e.new_value),
-                    where_clause
-                )
-            })
+            .map(|e| Self::render_sql(e, quote_ident, "\"", double_quote))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Generates the SQL preview the MySQL and MariaDB way: every name in backticks, an
+    /// embedded backtick doubled, as their servers read an identifier.
+    #[must_use]
+    pub fn preview_mysql_sql(&self) -> String {
+        self.edits
+            .iter()
+            .map(|e| Self::render_sql(e, quote_backtick_ident, "`", double_backtick))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// One edit as `UPDATE ... SET ... WHERE key = ...`, quoting each identifier with
+    /// `quote` and wrapping the table name in `table_quote` (`"schema"."table"` for
+    /// PostgreSQL and SQLite, `` `schema`.`table` `` for MySQL and MariaDB). Inside the
+    /// table name an embedded quote is doubled by `escape`.
+    fn render_sql(
+        e: &StagedEdit,
+        quote: fn(&str) -> String,
+        table_quote: &str,
+        escape: fn(&str) -> String,
+    ) -> String {
+        let where_clause = e
+            .primary_key
+            .iter()
+            .map(|(k, v)| format!("{} = {}", quote(k), sql_literal(v)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let table = format!(
+            "{q}{ns}{q}.{q}{table}{q}",
+            q = table_quote,
+            ns = escape(&e.namespace),
+            table = escape(&e.container)
+        );
+        format!(
+            "UPDATE {table} SET {} = {} WHERE {};",
+            quote(&e.column),
+            sql_literal(&e.new_value),
+            where_clause
+        )
     }
 
     /// Generates a human-readable MongoDB command preview for document drivers.
@@ -130,7 +156,22 @@ impl StagedEditBatch {
 }
 
 fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", double_quote(ident))
+}
+
+/// The identifier with every embedded `"` doubled, ready to be wrapped in `"`.
+fn double_quote(ident: &str) -> String {
     ident.replace('"', "\"\"")
+}
+
+/// A name in backticks for MySQL and MariaDB, an embedded backtick doubled.
+fn quote_backtick_ident(ident: &str) -> String {
+    format!("`{}`", double_backtick(ident))
+}
+
+/// The identifier with every embedded backtick doubled, ready to be wrapped in `` ` ``.
+fn double_backtick(ident: &str) -> String {
+    ident.replace('`', "``")
 }
 
 fn sql_literal(val: &DataValue) -> String {
@@ -183,6 +224,29 @@ mod tests {
         assert_eq!(
             sql,
             "UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = 7;"
+        );
+        // The MySQL and MariaDB preview says the same with backticks, doubling an embedded one.
+        assert_eq!(
+            batch.preview_mysql_sql(),
+            "UPDATE `public`.`users` SET `plan` = 'enterprise' WHERE `id` = 7;"
+        );
+        let mut crafted = StagedEditBatch::new();
+        crafted.stage(StagedEdit {
+            namespace: "sch`ema".into(),
+            container: "us\"ers".into(),
+            primary_key: vec![("k`ey".into(), DataValue::String("it's".into()))],
+            column: "pl`an".into(),
+            old_value: DataValue::Null,
+            new_value: DataValue::Null,
+            ..batch.edits[0].clone()
+        });
+        assert_eq!(
+            crafted.preview_mysql_sql(),
+            "UPDATE `sch``ema`.`us\"ers` SET `pl``an` = NULL WHERE `k``ey` = 'it''s';"
+        );
+        assert_eq!(
+            crafted.preview_sql(),
+            "UPDATE \"sch`ema\".\"us\"\"ers\" SET \"pl`an\" = NULL WHERE \"k`ey\" = 'it''s';"
         );
     }
 

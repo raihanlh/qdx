@@ -24,8 +24,8 @@ use qdx_core::{
     ApiKeyStore, AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue,
     DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
     ProfileStore, QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore,
-    SchemaTree, SettingsStore, StagedEdit, StagedEditBatch, classify_query,
-    substitute_named_params,
+    SchemaTree, SettingsStore, StagedEdit, StagedEditBatch, classify_query, redis_glob_escape,
+    redis_quote_arg, substitute_named_params,
 };
 use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
 use qdx_remote::{
@@ -98,16 +98,30 @@ fn daemon_liveness(installed: bool, alive: bool) -> DaemonLiveness {
     }
 }
 
-/// Initial text for "Open in query". PostgreSQL identifiers are quoted (embedded `"` doubled)
-/// so a catalog name can never break out of the identifier and append statements; MongoDB names
-/// are serialized as JSON strings.
+/// Initial text for "Open in query". PostgreSQL and SQLite identifiers are quoted (embedded `"`
+/// `"` doubled) so a catalog name can never break out of the identifier and append statements;
+/// MongoDB names are serialized as JSON strings; a Redis key prefix becomes the `MATCH` pattern
+/// of a `SCAN` that lists its keys without ever running `KEYS`.
 #[must_use]
 fn container_query_template(driver: DriverKind, namespace: &str, container: &str) -> String {
     match driver {
-        DriverKind::Postgres => format!(
+        DriverKind::Postgres | DriverKind::Sqlite | DriverKind::DuckDb => format!(
             "SELECT *\nFROM {}.{}\nLIMIT 100;",
             quote_pg_ident(namespace),
             quote_pg_ident(container)
+        ),
+        // ClickHouse names a table by its database, quoted by doubling the `"` too.
+        DriverKind::ClickHouse => format!(
+            "SELECT *\nFROM {}.{}\nLIMIT 100;",
+            quote_pg_ident(namespace),
+            quote_pg_ident(container)
+        ),
+        // MySQL and MariaDB name a table by its database too, and quote names with backticks
+        // (an embedded one doubled): their servers read a double-quoted name as a string.
+        DriverKind::Mysql | DriverKind::MariaDb => format!(
+            "SELECT *\nFROM `{}`.`{}`\nLIMIT 100;",
+            namespace.replace('`', "``"),
+            container.replace('`', "``")
         ),
         DriverKind::Mongo => serde_json::to_string_pretty(&serde_json::json!({
             "find": container,
@@ -115,6 +129,16 @@ fn container_query_template(driver: DriverKind, namespace: &str, container: &str
             "limit": 100
         }))
         .unwrap_or_default(),
+        // The connection is already on its database; `*` names every key, and any other
+        // container the keys below a prefix.
+        DriverKind::Redis => {
+            let pattern = if container == "*" {
+                "*".to_string()
+            } else {
+                format!("{}:*", redis_glob_escape(container))
+            };
+            format!("SCAN 0 MATCH {} COUNT 100", redis_quote_arg(&pattern))
+        }
     }
 }
 
@@ -873,6 +897,17 @@ impl WorkbenchView {
             DriverKind::Postgres => "SELECT 1 AS ok;".to_string(),
             DriverKind::Mongo => {
                 "{\n  \"find\": \"\",\n  \"filter\": {},\n  \"limit\": 50\n}".to_string()
+            }
+            DriverKind::Redis => "PING\nINFO server".to_string(),
+            DriverKind::Sqlite => "SELECT sqlite_version() AS sqlite_version;".to_string(),
+            DriverKind::DuckDb => {
+                "SELECT version() AS duckdb_version, current_database() AS database;".to_string()
+            }
+            DriverKind::ClickHouse => {
+                "SELECT version() AS version, currentDatabase() AS database;".to_string()
+            }
+            DriverKind::Mysql | DriverKind::MariaDb => {
+                "SELECT VERSION() AS version, DATABASE() AS database;".to_string()
             }
         });
         let target_db = self
@@ -2931,6 +2966,113 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&mql).unwrap();
         assert_eq!(parsed["find"], "orders\", \"limit\": 0");
         assert_eq!(parsed["limit"], 100);
+    }
+
+    #[test]
+    fn open_in_query_selects_from_a_sqlite_table() {
+        assert_eq!(
+            container_query_template(DriverKind::Sqlite, "main", "users"),
+            "SELECT *\nFROM \"main\".\"users\"\nLIMIT 100;"
+        );
+        // A name out to append a statement of its own stays one identifier, and the template
+        // is a read a locked connection may run.
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        for crafted in ["users\"; ATTACH DATABASE 'x' AS y; --", "it's \"users\""] {
+            let template = container_query_template(DriverKind::Sqlite, "main", crafted);
+            let statements = qdx_core::validate_sql_statements_for_driver(
+                DriverKind::Sqlite,
+                &template,
+                &readonly,
+            )
+            .unwrap_or_else(|err| panic!("{crafted:?}: {err}"));
+            assert_eq!(statements.len(), 1, "{crafted:?}: {template}");
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::Sqlite,
+                    &template,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{crafted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_in_query_selects_from_a_clickhouse_table() {
+        assert_eq!(
+            container_query_template(DriverKind::ClickHouse, "analytics", "events"),
+            "SELECT *\nFROM \"analytics\".\"events\"\nLIMIT 100;"
+        );
+        // A name out to append a statement of its own stays one identifier, and the template
+        // is a read a locked connection may run.
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        for crafted in ["events\"; DROP TABLE events; --", "it's \"events\""] {
+            let template = container_query_template(DriverKind::ClickHouse, "analytics", crafted);
+            let statements = qdx_core::validate_sql_statements_for_driver(
+                DriverKind::ClickHouse,
+                &template,
+                &readonly,
+            )
+            .unwrap_or_else(|err| panic!("{crafted:?}: {err}"));
+            assert_eq!(statements.len(), 1, "{crafted:?}: {template}");
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::ClickHouse,
+                    &template,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{crafted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_in_query_scans_the_keys_of_a_redis_prefix() {
+        assert_eq!(
+            container_query_template(DriverKind::Redis, "0", "*"),
+            "SCAN 0 MATCH * COUNT 100"
+        );
+        assert_eq!(
+            container_query_template(DriverKind::Redis, "0", "users"),
+            "SCAN 0 MATCH users:* COUNT 100"
+        );
+
+        // A prefix that is itself pattern syntax, or that carries quotes, is matched literally
+        // and stays one argument: it cannot end the pattern and append a command of its own.
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        for crafted in ["cache[0-9]", "user*?", "users\"]\nFLUSHALL", "it's \"q\""] {
+            let template = container_query_template(DriverKind::Redis, "0", crafted);
+            let commands = qdx_core::parse_and_validate_redis_commands(&template, &readonly)
+                .unwrap_or_else(|err| panic!("{crafted:?}: {err}"));
+            assert_eq!(commands.len(), 1, "{crafted:?}: {template}");
+            assert_eq!(
+                commands[0][..3],
+                ["SCAN", "0", "MATCH"].map(String::from),
+                "{crafted:?}"
+            );
+            assert_eq!(
+                commands[0][3],
+                format!("{}:*", redis_glob_escape(crafted)),
+                "{crafted:?}"
+            );
+            assert_eq!(commands[0][4..], ["COUNT", "100"].map(String::from));
+        }
     }
 
     #[test]

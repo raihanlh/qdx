@@ -211,8 +211,38 @@ pub fn discover_dbeaver_workspace(path_override: Option<&Path>) -> Result<Dbeave
                     .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
             })
             .unwrap_or(false);
+        // A SQLite or DuckDB file is named by the path in its JDBC URL
+        // (`jdbc:sqlite:/app/db.sqlite3`, `jdbc:duckdb:/app/db.duckdb`), which no reading of
+        // host, port or database would find.
+        let jdbc_file_prefix = match driver_kind {
+            Some(DriverKind::Sqlite) => Some("jdbc:sqlite:"),
+            Some(DriverKind::DuckDb) => Some("jdbc:duckdb:"),
+            _ => None,
+        };
+        if let Some(file) = jdbc_file_prefix
+            .and_then(|prefix| url_str.and_then(|url| url.strip_prefix(prefix)))
+            .map(str::trim)
+        {
+            match driver_kind {
+                // A DuckDB URL with nothing after the colon, or `jdbc:duckdb:memory`, names
+                // the in-memory database: never a host, and never a file called `memory`.
+                Some(DriverKind::DuckDb)
+                    if file.is_empty() || file.eq_ignore_ascii_case("memory") =>
+                {
+                    database = Some(":memory:".to_string());
+                }
+                _ if !file.is_empty() => database = Some(file.to_string()),
+                _ => {}
+            }
+        }
         let suggested_profile_name = slugify_profile_name(&name, conn_id);
-        let (tls_mode, tls_mode_explicit) = detect_dbeaver_tls_mode(cfg, env);
+        let (tls_mode, tls_mode_explicit) = if driver_kind.is_some_and(|kind| kind.is_file_based())
+        {
+            // A file on disk has no transport to encrypt, so there is no TLS setting to look for.
+            (TlsMode::Disable, true)
+        } else {
+            detect_dbeaver_tls_mode(cfg, env)
+        };
 
         let uri_template = if let Some(kind) = driver_kind {
             if port.is_none() {
@@ -366,36 +396,50 @@ fn map_dbeaver_driver(provider: &str, driver: &str) -> (&'static str, Option<Dri
     } else if p.contains("mongo") || d.contains("mongo") {
         ("mongo", Some(DriverKind::Mongo))
     } else if p.contains("sqlite") || d.contains("sqlite") {
-        ("sqlite", None)
+        ("sqlite", Some(DriverKind::Sqlite))
     } else if p.contains("mariadb") || d.contains("mariadb") {
-        ("mariadb", None)
+        ("mariadb", Some(DriverKind::MariaDb))
     } else if p.contains("mysql") || d.contains("mysql") {
-        ("mysql", None)
+        ("mysql", Some(DriverKind::Mysql))
     } else if p.contains("redis") || d.contains("redis") {
-        ("redis", None)
+        ("redis", Some(DriverKind::Redis))
     } else if p.contains("clickhouse") || d.contains("clickhouse") {
-        ("clickhouse", None)
+        ("clickhouse", Some(DriverKind::ClickHouse))
     } else if p.contains("duckdb") || d.contains("duckdb") {
-        ("duckdb", None)
+        ("duckdb", Some(DriverKind::DuckDb))
     } else {
         ("sqlite", None)
     }
 }
 
+/// Property names a DBeaver driver configuration or SSL handler carries a TLS mode in.
+const TLS_MODE_PROP_KEYS: [&str; 3] = ["sslmode", "ssl.mode", "sslMode"];
+
+/// Maps a TLS mode as spelled by PostgreSQL (`sslmode`: `disable`, `allow`, `prefer`, `require`,
+/// `verify-ca`, `verify-full`) or by MySQL Connector/J (`sslMode`: `DISABLED`, `PREFERRED`,
+/// `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`) onto a [`TlsMode`], in any letter case. Returns
+/// `None` for every other value.
 fn parse_ssl_mode_str(raw: &str) -> Option<TlsMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "disable" => Some(TlsMode::Disable),
-        "prefer" | "allow" => Some(TlsMode::Prefer),
-        "require" => Some(TlsMode::Require),
+        "disable" | "disabled" => Some(TlsMode::Disable),
+        "prefer" | "preferred" | "allow" => Some(TlsMode::Prefer),
+        "require" | "required" => Some(TlsMode::Require),
         // qdx has no CA-only level: never downgrade a verifying mode to the unauthenticated
         // `Require`, always take the stricter `VerifyFull`.
-        "verify-ca" | "verify_ca" | "verify-full" | "verify_full" => Some(TlsMode::VerifyFull),
+        "verify-ca" | "verify_ca" | "verify-full" | "verify_full" | "verify-identity"
+        | "verify_identity" => Some(TlsMode::VerifyFull),
         _ => None,
     }
 }
 
 /// TLS mode explicitly configured on a DBeaver connection, or `None` when data-sources.json
 /// carries no SSL setting for it.
+///
+/// An enabled SSL handler that names a TLS mode qdx cannot read is reported as `VerifyFull`.
+/// Dropping such a mode to the unauthenticated `Require` would silently take the verification
+/// the handler asked for away from the connection; the strict mode instead makes a server that
+/// cannot satisfy it fail loudly. Only a handler that switches TLS on without naming any mode
+/// is reported as `Require`.
 fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
     if let Some(handlers) = cfg.get("handlers").and_then(Value::as_object) {
         for key in [
@@ -408,16 +452,17 @@ fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
             if let Some(handler) = handlers.get(key)
                 && handler.get("enabled").and_then(Value::as_bool) == Some(true)
             {
-                if let Some(props) = handler.get("properties").and_then(Value::as_object) {
-                    for prop_key in ["sslmode", "ssl.mode", "sslMode"] {
-                        if let Some(mode) = props
-                            .get(prop_key)
-                            .and_then(Value::as_str)
+                let props = handler.get("properties").and_then(Value::as_object);
+                for prop_key in TLS_MODE_PROP_KEYS {
+                    let Some(value) = props.and_then(|props| props.get(prop_key)) else {
+                        continue;
+                    };
+                    return Some(
+                        value
+                            .as_str()
                             .and_then(parse_ssl_mode_str)
-                        {
-                            return Some(mode);
-                        }
-                    }
+                            .unwrap_or(TlsMode::VerifyFull),
+                    );
                 }
                 return Some(TlsMode::Require);
             }
@@ -425,7 +470,7 @@ fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
     }
 
     if let Some(props) = cfg.get("properties").and_then(Value::as_object) {
-        for prop_key in ["sslmode", "ssl.mode", "sslMode"] {
+        for prop_key in TLS_MODE_PROP_KEYS {
             if let Some(mode) = props
                 .get(prop_key)
                 .and_then(Value::as_str)
@@ -772,8 +817,11 @@ mod tests {
             .iter()
             .find(|c| c.id == "sqlite-1")
             .unwrap();
-        assert_eq!(sq.driver_kind, None);
+        assert_eq!(sq.driver_kind, Some(DriverKind::Sqlite));
+        assert!(sq.selected);
         assert_eq!(sq.catalog_id, "sqlite");
+        assert_eq!(sq.tls_mode, TlsMode::Disable);
+        assert_eq!(sq.uri_template.as_deref(), Some("sqlite://local.db"));
 
         let secrets = Arc::new(MemorySecretStore::new());
         let store =
@@ -787,8 +835,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(report.imported, vec!["app-stg"]);
-        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.imported, vec!["local-sqlite", "app-stg"]);
+        assert!(report.skipped.is_empty());
         // The DBeaver connection has no SSL setting: it is imported fail-closed and reported.
         assert_eq!(
             report.warnings,
@@ -809,6 +857,227 @@ mod tests {
         assert!(!on_disk.contains("db_secret_pw"));
         assert!(on_disk.contains("username = \"postgres\""));
         assert!(store.get_profile("app-stg").unwrap().show_all_databases);
+
+        // The file needs no TLS and gets none; only the server's missing setting was reported.
+        let sqlite = store.get_profile("local-sqlite").unwrap();
+        assert_eq!(sqlite.driver, DriverKind::Sqlite);
+        assert_eq!(sqlite.database.as_deref(), Some("local.db"));
+        assert_eq!(sqlite.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            store.resolve_secret("local-sqlite").unwrap().expose(),
+            "sqlite://local.db"
+        );
+    }
+
+    #[test]
+    fn maps_mysql_and_mariadb_connections_to_their_drivers() {
+        assert_eq!(
+            map_dbeaver_driver("mysql", "com.mysql.cj.jdbc.Driver"),
+            ("mysql", Some(DriverKind::Mysql))
+        );
+        // MariaDB is matched before MySQL: its driver names both.
+        assert_eq!(
+            map_dbeaver_driver("mariadb", "org.mariadb.jdbc.Driver"),
+            ("mariadb", Some(DriverKind::MariaDb))
+        );
+        assert_eq!(
+            map_dbeaver_driver("MySQL", "MySQL"),
+            ("mysql", Some(DriverKind::Mysql))
+        );
+    }
+
+    #[test]
+    fn maps_clickhouse_connections_to_the_clickhouse_driver() {
+        assert_eq!(
+            map_dbeaver_driver("clickhouse", "com.clickhouse.jdbc"),
+            ("clickhouse", Some(DriverKind::ClickHouse))
+        );
+        assert_eq!(
+            map_dbeaver_driver("duckdb", "duckdb_jdbc"),
+            ("duckdb", Some(DriverKind::DuckDb))
+        );
+    }
+
+    #[test]
+    fn imports_dbeaver_duckdb_files_named_by_their_jdbc_url() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+        let data_sources = serde_json::json!({
+            "connections": {
+                "quack-1": {
+                    "provider": "duckdb",
+                    "driver": "duckdb_jdbc",
+                    "name": "Warehouse",
+                    "configuration": { "url": "jdbc:duckdb:/data/app/warehouse.duckdb" }
+                },
+                "quack-2": {
+                    "provider": "duckdb",
+                    "driver": "duckdb_jdbc",
+                    "name": "Scratch",
+                    "configuration": { "url": "jdbc:duckdb:" }
+                },
+                "quack-3": {
+                    "provider": "duckdb",
+                    "driver": "duckdb_jdbc",
+                    "name": "Memory",
+                    "configuration": { "url": "jdbc:duckdb:memory", "database": "/stale.duckdb" }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        let uri_of = |id: &str| {
+            discovery
+                .candidates
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .uri_template
+                .clone()
+        };
+        // The file the URL names, kept as the path it is; no URL path is the in-memory
+        // database, which is also what `jdbc:duckdb:memory` spells.
+        assert_eq!(
+            uri_of("quack-1").as_deref(),
+            Some("duckdb:///data/app/warehouse.duckdb")
+        );
+        assert_eq!(uri_of("quack-2").as_deref(), Some("duckdb://:memory:"));
+        assert_eq!(uri_of("quack-3").as_deref(), Some("duckdb://:memory:"));
+        for candidate in &discovery.candidates {
+            assert_eq!(candidate.driver_kind, Some(DriverKind::DuckDb));
+            assert!(candidate.selected);
+            assert_eq!(candidate.tls_mode, TlsMode::Disable);
+        }
+    }
+
+    #[test]
+    fn imports_dbeaver_sqlite_files_named_by_their_jdbc_url() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+        let data_sources = serde_json::json!({
+            "connections": {
+                "app-1": {
+                    "provider": "sqlite",
+                    "driver": "sqlite_jdbc",
+                    "name": "App",
+                    "configuration": { "url": "jdbc:sqlite:/data/app/db.sqlite3" }
+                },
+                "scratch-2": {
+                    "provider": "sqlite",
+                    "driver": "sqlite_jdbc",
+                    "name": "Scratch",
+                    "configuration": { "url": "jdbc:sqlite::memory:" }
+                },
+                "url-override-3": {
+                    "provider": "sqlite",
+                    "driver": "sqlite_jdbc",
+                    "name": "Overridden",
+                    "configuration": { "url": "jdbc:sqlite:/from-url.db", "database": "/stale.db" }
+                },
+                "unknown-4": {
+                    "provider": "some-new-db",
+                    "driver": "some-new-db",
+                    "name": "Future",
+                    "configuration": { "host": "localhost" }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        let uri_of = |id: &str| {
+            discovery
+                .candidates
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .uri_template
+                .clone()
+        };
+        // The file the URL names, kept as the path it is.
+        assert_eq!(
+            uri_of("app-1").as_deref(),
+            Some("sqlite:///data/app/db.sqlite3")
+        );
+        assert_eq!(uri_of("scratch-2").as_deref(), Some("sqlite://:memory:"));
+        assert_eq!(
+            uri_of("url-override-3").as_deref(),
+            Some("sqlite:///from-url.db")
+        );
+        // A driver qdx does not speak stays unselected, whatever it was catalogued as.
+        let unknown = discovery
+            .candidates
+            .iter()
+            .find(|c| c.id == "unknown-4")
+            .unwrap();
+        assert_eq!(unknown.driver_kind, None);
+        assert!(!unknown.selected && unknown.uri_template.is_none());
+    }
+
+    #[test]
+    fn imports_dbeaver_redis_connections_as_redis_profiles() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("dbeaver");
+        fs::create_dir_all(&ws).unwrap();
+        let data_sources = serde_json::json!({
+            "connections": {
+                "redis-1": {
+                    "provider": "redis",
+                    "driver": "redis",
+                    "name": "Local Cache",
+                    "configuration": { "host": "localhost", "port": "6379", "database": "0" }
+                }
+            }
+        });
+        fs::write(
+            ws.join("data-sources.json"),
+            serde_json::to_vec_pretty(&data_sources).unwrap(),
+        )
+        .unwrap();
+
+        let discovery = discover_dbeaver_workspace(Some(&ws)).unwrap();
+        assert_eq!(discovery.candidates.len(), 1);
+        let candidate = &discovery.candidates[0];
+        assert_eq!(candidate.catalog_id, "redis");
+        assert_eq!(candidate.driver_kind, Some(DriverKind::Redis));
+        assert!(candidate.selected);
+        assert_eq!(candidate.port, Some(6379));
+        // No TLS setting in DBeaver: the fail-closed default for the environment, carried by
+        // the scheme and fragment of a Redis URI.
+        assert_eq!(
+            candidate.uri_template.as_deref(),
+            Some("rediss://localhost:6379/0#insecure")
+        );
+
+        let store = ProfileStore::with_path_and_secrets(
+            dir.path().join("connections.toml"),
+            Arc::new(MemorySecretStore::new()),
+        );
+        let report =
+            import_dbeaver_candidates(&store, &discovery, &["redis-1".into()], false, false)
+                .unwrap();
+        assert_eq!(report.imported, vec!["local-cache"]);
+        assert!(report.skipped.is_empty());
+        let profile = store.get_profile("local-cache").unwrap();
+        assert_eq!(profile.driver, DriverKind::Redis);
+        assert_eq!(profile.port, Some(6379));
+        assert_eq!(profile.database.as_deref(), Some("0"));
+        assert_eq!(profile.tls_mode, TlsMode::Require);
+        assert_eq!(
+            store.resolve_secret("local-cache").unwrap().expose(),
+            "rediss://localhost:6379/0#insecure"
+        );
     }
 
     #[test]
@@ -990,10 +1259,100 @@ mod tests {
 
         // The same mapping applies when the value comes from a connection configuration.
         let cfg = serde_json::json!({ "properties": { "sslmode": "verify-ca" } });
+        assert_eq!(detect_dbeaver_tls_mode(&cfg, EnvironmentTag::Local), (TlsMode::VerifyFull, true));
+    }
+
+    #[test]
+    fn dbeaver_ssl_mode_strings_accept_connector_j_spellings() {
+        // The `sslMode` values of MySQL Connector/J are read as the driver means them, in any
+        // letter case and with surrounding whitespace, like the PostgreSQL spellings.
+        for (raw, expected) in [
+            ("verify_identity", TlsMode::VerifyFull),
+            ("VERIFY_IDENTITY", TlsMode::VerifyFull),
+            (" Verify-Identity ", TlsMode::VerifyFull),
+            ("VERIFY_CA", TlsMode::VerifyFull),
+            ("required", TlsMode::Require),
+            ("REQUIRED", TlsMode::Require),
+            ("disabled", TlsMode::Disable),
+            ("DISABLED", TlsMode::Disable),
+            ("preferred", TlsMode::Prefer),
+            ("PREFERRED", TlsMode::Prefer),
+        ] {
+            assert_eq!(parse_ssl_mode_str(raw), Some(expected), "{raw:?}");
+        }
+
+        // A partial or otherwise unknown spelling is not a mode: it stays unrecognized, so that
+        // the caller fails closed instead of guessing one.
+        for unknown in ["verify", "identity", "verify-server-certificate", "on", "true", ""] {
+            assert_eq!(parse_ssl_mode_str(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn dbeaver_ssl_handler_with_an_unreadable_mode_fails_closed() {
+        let handler = |properties: Value| {
+            serde_json::json!({
+                "handlers": { "mysql_ssl": { "enabled": true, "properties": properties } }
+            })
+        };
+
+        // The handler names a TLS mode, but not one qdx can read: the connection is imported
+        // with the strict mode, never with the unverified `require` an enabled handler falls
+        // back to when it names no mode at all.
+        for unreadable in [
+            serde_json::json!({ "sslMode": "some-future-mode" }),
+            serde_json::json!({ "ssl.mode": "" }),
+            serde_json::json!({ "sslmode": "on" }),
+            serde_json::json!({ "sslmode": 1 }),
+            serde_json::json!({ "sslmode": null }),
+        ] {
+            let cfg = handler(unreadable.clone());
+            assert_eq!(
+                explicit_dbeaver_tls_mode(&cfg),
+                Some(TlsMode::VerifyFull),
+                "{unreadable}"
+            );
+            // It counts as an explicit setting, so the import does not report the connection as
+            // carrying no TLS setting either.
+            assert_eq!(
+                detect_dbeaver_tls_mode(&cfg, EnvironmentTag::Development),
+                (TlsMode::VerifyFull, true),
+                "{unreadable}"
+            );
+        }
+
+        // Only a handler that switches TLS on without naming any mode is `require`.
+        for no_mode in [
+            serde_json::json!({}),
+            serde_json::json!({ "useSSL": "true", "connectTimeout": "10" }),
+        ] {
+            assert_eq!(
+                explicit_dbeaver_tls_mode(&handler(no_mode.clone())),
+                Some(TlsMode::Require),
+                "{no_mode}"
+            );
+        }
         assert_eq!(
-            detect_dbeaver_tls_mode(&cfg, EnvironmentTag::Local),
-            (TlsMode::VerifyFull, true)
+            explicit_dbeaver_tls_mode(&serde_json::json!({
+                "handlers": { "mysql_ssl": { "enabled": true } }
+            })),
+            Some(TlsMode::Require)
         );
+
+        // The Connector/J spellings are read as the driver means them.
+        for (mode, expected) in [
+            ("VERIFY_IDENTITY", TlsMode::VerifyFull),
+            ("VERIFY_CA", TlsMode::VerifyFull),
+            ("REQUIRED", TlsMode::Require),
+            ("PREFERRED", TlsMode::Prefer),
+            ("DISABLED", TlsMode::Disable),
+        ] {
+            assert_eq!(
+                explicit_dbeaver_tls_mode(&handler(serde_json::json!({ "sslMode": mode }))),
+                Some(expected),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

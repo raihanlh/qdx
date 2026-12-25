@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,17 +16,21 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 /// Maximum time a peer may take to complete its TLS handshake after the TCP connection is
-/// accepted. Stalled peers are dropped instead of holding a socket and a task indefinitely.
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// accepted. Stalled peers are dropped instead of holding a socket and a task indefinitely. Each
+/// one holds a global and a per-address in-flight slot until then, so a peer that stalls its
+/// handshakes holds them for at most this long.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on TLS handshakes in flight at the same time. Connections that arrive while the
-/// budget is exhausted are closed immediately rather than queued.
-const MAX_IN_FLIGHT_HANDSHAKES: usize = 64;
+/// budget is exhausted are closed immediately rather than queued. With at most
+/// [`MAX_IN_FLIGHT_HANDSHAKES_PER_PEER`] each, a single peer holds a sixty-fourth of it, so it
+/// takes 64 distinct peers to lock every other client out.
+const MAX_IN_FLIGHT_HANDSHAKES: usize = 256;
 
-/// Upper bound on the TLS handshakes one client address may have in flight at the same time, so
-/// a peer stalling its handshakes cannot take every slot of [`MAX_IN_FLIGHT_HANDSHAKES`] and
-/// keep every other client out.
-const MAX_IN_FLIGHT_HANDSHAKES_PER_PEER: usize = 8;
+/// Upper bound on the TLS handshakes one client address (or IPv6 `/64` prefix, see
+/// [`peer_bucket_ip`]) may have in flight at the same time, so a peer stalling its handshakes
+/// cannot take every slot of [`MAX_IN_FLIGHT_HANDSHAKES`] and keep every other client out.
+const MAX_IN_FLIGHT_HANDSHAKES_PER_PEER: usize = 4;
 
 /// Upper bound on the addresses a [`PeerBudget`] tracks. Addresses without a slot in flight are
 /// forgotten once it is reached, so peers scattering their connections over many addresses (a
@@ -127,12 +131,35 @@ fn warn_peer_handshake_budget_exhausted(addr: SocketAddr, max_per_peer: usize) {
     }
 }
 
+/// Buckets client addresses for per-peer limits: the exact IPv4 address, or the `/64` prefix
+/// for IPv6 so one host cannot multiply its budget out of the many `/128` addresses of its
+/// range. An IPv4-mapped IPv6 address is its IPv4 address, so a dual-stack listener cannot be
+/// used to double the budget of one IPv4 peer either.
+///
+/// Every [`PeerBudget`] buckets the addresses it is given, whichever listener hands the slots
+/// out, so the per-peer limits of the TLS handshakes and of the served connections are counted
+/// the same way.
+pub(crate) fn peer_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
+
 /// Slots granted per client address, so one peer can never take more than its share of a
 /// global budget, whichever listener hands the slots out.
 ///
-/// Every address gets a semaphore of `max_per_peer` permits. Addresses without a slot in
-/// flight are forgotten once the table reaches [`MAX_TRACKED_PEERS`]; one holding a slot never
-/// is, since its budget would otherwise be rebuilt from scratch.
+/// An IPv6 address is counted for its `/64` prefix (see [`peer_bucket_ip`]). Every address
+/// gets a semaphore of `max_per_peer` permits. Addresses without a slot in flight are forgotten
+/// once the table reaches [`MAX_TRACKED_PEERS`]; one holding a slot never is, since its budget
+/// would otherwise be rebuilt from scratch.
 #[derive(Debug)]
 pub(crate) struct PeerBudget {
     semaphores: Mutex<HashMap<IpAddr, Arc<Semaphore>>>,
@@ -147,9 +174,10 @@ impl PeerBudget {
         }
     }
 
-    /// Takes one of `peer`'s slots, or `None` while they are all taken. The slot is returned
-    /// as soon as the returned permit is dropped.
+    /// Takes one of the slots of the address `peer` is bucketed as, or `None` while they are all
+    /// taken. The slot is returned as soon as the returned permit is dropped.
     pub(crate) fn try_acquire(&self, peer: IpAddr) -> Option<OwnedSemaphorePermit> {
+        let peer = peer_bucket_ip(peer);
         let mut semaphores = self
             .semaphores
             .lock()
@@ -285,6 +313,8 @@ struct HandshakeLimits {
     max_in_flight: usize,
     /// Handshakes in flight at the same time for one client address.
     max_per_peer: usize,
+    /// Silence after which a handshake is abandoned, freeing both of its slots.
+    handshake_timeout: Duration,
 }
 
 impl HandshakeLimits {
@@ -292,15 +322,16 @@ impl HandshakeLimits {
     const SERVER: Self = Self {
         max_in_flight: MAX_IN_FLIGHT_HANDSHAKES,
         max_per_peer: MAX_IN_FLIGHT_HANDSHAKES_PER_PEER,
+        handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
     };
 }
 
 /// Non-blocking TLS `Listener` adapter for `axum::serve`.
 ///
-/// A dedicated task accepts TCP connections, bounds (globally and per client address) and
-/// times out the handshakes, and forwards the established TLS streams over a channel. Dropping
-/// the listener aborts that task, so a stopped server never keeps accepting connections in the
-/// background.
+/// A dedicated task accepts TCP connections, bounds (globally and per client address, an IPv6
+/// one counting for its `/64` prefix) and times out the handshakes, and forwards the
+/// established TLS streams over a channel. Dropping the listener aborts that task, so a stopped
+/// server never keeps accepting connections in the background.
 pub struct TlsListener {
     local_addr: SocketAddr,
     rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
@@ -355,7 +386,7 @@ impl TlsListener {
                     // send a ClientHello can exceed neither budget.
                     let _permit = permit;
                     let _peer_permit = peer_permit;
-                    match timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
+                    match timeout(limits.handshake_timeout, acc.accept(stream)).await {
                         Ok(Ok(tls_stream)) => {
                             let _ = sender.send((tls_stream, addr)).await;
                         }
@@ -591,6 +622,112 @@ mod tests {
         drop(reacquired);
     }
 
+    #[test]
+    fn server_handshake_caps_are_the_tightened_ones() {
+        let limits = HandshakeLimits::SERVER;
+        assert_eq!(limits.max_in_flight, 256);
+        assert_eq!(limits.max_per_peer, 4);
+        assert_eq!(limits.handshake_timeout, Duration::from_secs(5));
+
+        // One peer holds a small share of the global budget, however many addresses it uses:
+        // it takes 64 distinct peers to exhaust it, against 8 with the former 64 / 8 caps.
+        let peers_to_exhaust = limits.max_in_flight / limits.max_per_peer;
+        assert!(peers_to_exhaust >= 64, "one peer holds 1/{peers_to_exhaust} of the handshakes");
+        // A peer that stalls its handshakes holds its slots for no longer than the former 10 s.
+        assert!(limits.handshake_timeout < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn peer_bucket_ip_buckets_ipv6_addresses_by_64_prefix() {
+        // An IPv4 address is its own bucket.
+        let v4 = Ipv4Addr::new(203, 0, 113, 7);
+        assert_eq!(peer_bucket_ip(IpAddr::V4(v4)), IpAddr::V4(v4));
+
+        // An IPv6 address is bucketed by its `/64` prefix: the host half is dropped, so every
+        // address of a prefix maps to the same bucket, the first one and the last one alike.
+        let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 0);
+        let in_prefix = |host: u64| {
+            let mut octets = prefix.octets();
+            octets[8..].copy_from_slice(&host.to_be_bytes());
+            IpAddr::V6(Ipv6Addr::from(octets))
+        };
+        assert_eq!(peer_bucket_ip(in_prefix(1)), IpAddr::V6(prefix));
+        assert_eq!(peer_bucket_ip(in_prefix(u64::MAX)), IpAddr::V6(prefix));
+
+        // Another prefix is another peer.
+        let next_prefix = Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 0);
+        assert_eq!(peer_bucket_ip(IpAddr::V6(next_prefix)), IpAddr::V6(next_prefix));
+        assert_ne!(
+            peer_bucket_ip(IpAddr::V6(next_prefix)),
+            peer_bucket_ip(IpAddr::V6(prefix))
+        );
+
+        // The IPv4-mapped form of an address is that IPv4 address, so a dual-stack listener
+        // cannot be used to double the budget of an IPv4 peer.
+        assert_eq!(peer_bucket_ip(IpAddr::V6(v4.to_ipv6_mapped())), IpAddr::V4(v4));
+
+        // Bucketing is idempotent: a prefix is left alone.
+        assert_eq!(peer_bucket_ip(IpAddr::V6(prefix)), IpAddr::V6(prefix));
+    }
+
+    #[test]
+    fn peer_budget_buckets_ipv6_peers_by_64_prefix() {
+        let budget = PeerBudget::new(MAX_IN_FLIGHT_HANDSHAKES_PER_PEER);
+        // Distinct addresses of one `/64`, as a host with a whole range would hand them out.
+        let prefix = Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 0);
+        let in_prefix = |host: u64| {
+            let mut octets = prefix.octets();
+            octets[8..].copy_from_slice(&host.to_be_bytes());
+            IpAddr::V6(Ipv6Addr::from(octets))
+        };
+
+        let mut held = Vec::new();
+        for host in 1..=u16::try_from(MAX_IN_FLIGHT_HANDSHAKES_PER_PEER).unwrap() {
+            held.push(
+                budget
+                    .try_acquire(in_prefix(u64::from(host)))
+                    .expect("within the budget of the prefix"),
+            );
+        }
+        // The next address of the same prefix was never seen, and still finds the budget
+        // exhausted: the slots are counted per prefix, not per address.
+        assert!(
+            budget.try_acquire(in_prefix(0xbeef)).is_none(),
+            "an address of the same /64 must share the budget of its prefix"
+        );
+
+        // Another prefix has a budget of its own...
+        let other_prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1));
+        let other = budget.try_acquire(other_prefix).expect("another /64 has a budget of its own");
+        // ...and the table holds one entry per prefix, however many addresses were seen.
+        assert_eq!(budget.semaphores.lock().unwrap().len(), 2);
+
+        // A released slot is available to the next address of the prefix.
+        drop(held.pop());
+        assert!(
+            budget.try_acquire(in_prefix(0xc0de)).is_some(),
+            "a freed slot must admit the next address of the prefix"
+        );
+        drop(other);
+
+        // The IPv4-mapped form of an address shares the budget of that IPv4 address.
+        let v4 = Ipv4Addr::new(198, 51, 100, 9);
+        let mut v4_held = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_HANDSHAKES_PER_PEER {
+            v4_held.push(
+                budget
+                    .try_acquire(IpAddr::V4(v4))
+                    .expect("within the budget of the address"),
+            );
+        }
+        assert!(
+            budget.try_acquire(IpAddr::V6(v4.to_ipv6_mapped())).is_none(),
+            "the mapped form of an address must share its budget"
+        );
+        drop(v4_held.pop());
+        assert!(budget.try_acquire(IpAddr::V6(v4.to_ipv6_mapped())).is_some());
+    }
+
     #[tokio::test]
     async fn forwards_completed_handshakes_and_cleans_up_on_drop() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -633,6 +770,7 @@ mod tests {
         const LIMITS: HandshakeLimits = HandshakeLimits {
             max_in_flight: 3,
             max_per_peer: 1_000,
+            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
         };
         let dir = tempfile::TempDir::new().unwrap();
         let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path(), LIMITS).await;
@@ -669,6 +807,7 @@ mod tests {
         const LIMITS: HandshakeLimits = HandshakeLimits {
             max_in_flight: 1_000,
             max_per_peer: 2,
+            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
         };
         let dir = tempfile::TempDir::new().unwrap();
         let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path(), LIMITS).await;
@@ -715,6 +854,100 @@ mod tests {
             {
                 admitted = Some(conn);
             }
+        }
+        drop(admitted);
+
+        drop(listener);
+        assert_accept_task_aborted(accept_task).await;
+    }
+
+    #[tokio::test]
+    async fn server_caps_keep_one_peer_to_its_share_of_the_handshakes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (listener, addr, _cert_path, accept_task) =
+            bound_listener(dir.path(), HandshakeLimits::SERVER).await;
+        let mut byte = [0u8; 1];
+
+        // The connections of one address that never send a ClientHello hold its whole budget,
+        // a small share of the global one.
+        let mut stalled = Vec::new();
+        for _ in 0..HandshakeLimits::SERVER.max_per_peer {
+            stalled.push(TcpStream::connect(addr).await.unwrap());
+        }
+        sleep(Duration::from_millis(100)).await;
+
+        // ...so one more from it is closed at once, although the global budget is nearly
+        // untouched.
+        let mut over_budget = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), over_budget.read(&mut byte))
+            .await
+            .expect("a handshake over the budget of its address must be closed without waiting for the timeout")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // The in-budget connections are still parked on their handshake, not closed.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stalled[0].read(&mut byte))
+                .await
+                .is_err()
+        );
+
+        drop(listener);
+        assert_accept_task_aborted(accept_task).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_handshake_is_abandoned_at_the_timeout_and_frees_its_slots() {
+        // One slot per address, and a handshake timeout short enough to wait for.
+        const LIMITS: HandshakeLimits = HandshakeLimits {
+            max_in_flight: MAX_IN_FLIGHT_HANDSHAKES,
+            max_per_peer: 1,
+            handshake_timeout: Duration::from_millis(500),
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let (listener, addr, _cert_path, accept_task) = bound_listener(dir.path(), LIMITS).await;
+        let mut byte = [0u8; 1];
+
+        // One connection of the address that never sends a ClientHello holds its only slot...
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        let parked_at = Instant::now();
+        sleep(Duration::from_millis(100)).await;
+        let mut over_budget = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), over_budget.read(&mut byte))
+            .await
+            .expect("a handshake over the budget of its address must be closed without waiting for the timeout")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+
+        // ...until the handshake timeout abandons it: the peer closed nothing by itself, yet
+        // its connection is closed once the deadline passed, and not before.
+        let read = tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut byte))
+            .await
+            .expect("a stalled handshake must be abandoned at the timeout")
+            .unwrap();
+        assert_eq!(read, 0, "expected EOF");
+        assert!(
+            parked_at.elapsed() >= LIMITS.handshake_timeout / 2,
+            "the handshake was abandoned before the timeout"
+        );
+
+        // Its slots are free again: a new handshake of the address is admitted and, like the
+        // first, stays parked instead of being closed at once.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut admitted = None;
+        while admitted.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the slots of the abandoned handshake must admit a new one"
+            );
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            if timeout(Duration::from_millis(200), conn.read(&mut byte))
+                .await
+                .is_err()
+            {
+                admitted = Some(conn);
+            }
+            sleep(Duration::from_millis(20)).await;
         }
         drop(admitted);
 

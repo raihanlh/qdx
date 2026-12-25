@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,7 +23,8 @@ use qdx_core::{
     ActivityLogStore, ApiKeyRecord, ApiKeyStore, ConnectionHealth, ConnectionManager,
     ConnectionProfile, DriverKind, ExecutionPolicy, ExplainPlan, JoinSuggestion, MutationResult,
     ObjectSchema, ObjectStats, ProfileStore, QdxError, QueryResult, RemoteConnectionInfo, Result,
-    SchemaTree, parse_and_validate_mongo_command, redact_secrets, validate_sql_statements,
+    SchemaTree, SqlDialect, ensure_sql_confined_to_database, parse_and_validate_mongo_command,
+    parse_and_validate_redis_commands, redact_secrets, validate_sql_statements_for_driver,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
@@ -80,22 +81,6 @@ const MAX_CONNECTIONS_PER_PEER: usize = 8;
 /// Age at which a served connection is closed, however active it is. The idle timeout alone
 /// would let a peer keep its slots forever by sending (or asking for) a byte now and then.
 const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(120);
-
-/// Buckets client addresses for per-peer connection limits: exact IPv4 address, or the `/64`
-/// prefix for IPv6 so one host cannot bypass per-peer limits using multiple `/128` addresses.
-fn peer_bucket_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return IpAddr::V4(v4);
-            }
-            let mut octets = v6.octets();
-            octets[8..].fill(0);
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
-    }
-}
 
 /// Epoch seconds of the last `warn!` about a connection refused by the connection limit; see
 /// [`claim_warn_slot`]. Unauthenticated peers reach that branch on every connection attempt.
@@ -696,53 +681,134 @@ fn normalized_database(database: Option<&str>) -> Option<&str> {
 
 /// Rejects a requested database that differs from the profile's own database unless the
 /// profile explicitly allows browsing other databases on the same server.
+///
+/// A file-based driver (SQLite) has no other databases to browse: every path is a database
+/// of its own, so for it an override is accepted only when it is the profile's own file,
+/// whatever `show_all_databases` says.
 fn ensure_database_allowed(
     key: &ApiKeyRecord,
     profile: &ConnectionProfile,
     database: Option<&str>,
 ) -> std::result::Result<(), ApiError> {
-    if profile.show_all_databases {
-        return Ok(());
-    }
     let Some(requested) = normalized_database(database) else {
         return Ok(());
     };
     if profile.database.as_deref() == Some(requested) {
         return Ok(());
     }
+    if profile.show_all_databases && !profile.driver.is_file_based() {
+        return Ok(());
+    }
     Err(database_boundary_violation(key, profile, requested))
 }
 
+/// Database a Redis profile connects to when its URI names no index: database `0`.
+const REDIS_DEFAULT_DATABASE: &str = "0";
+
+/// Database a ClickHouse profile connects to when its URI names none: `default`.
+const CLICKHOUSE_DEFAULT_DATABASE: &str = "default";
+
+/// Database a MySQL or MariaDB profile connects to when its URI names none: there is none,
+/// so only an empty namespace (the connection's own) is the profile's database.
+const MYSQL_DEFAULT_DATABASE: &str = "";
+
 /// Checks the `namespace` of a request and returns the one the driver must be given.
 ///
-/// For MongoDB profiles `namespace` is the database, confined to the profile's database exactly
-/// like an explicit `database` override. The driver opens the whole string as the database (it
-/// never splits at a dot), so a dotted namespace (`<db>.<collection>`) names a different
-/// database and is refused unless `show_all_databases` is set; a profile whose URI names no
-/// database is confined to the driver default, `test`. SQL namespaces are schemas inside the
+/// For MongoDB and Redis profiles `namespace` is the database (a name, or an index), confined
+/// to the profile's database exactly like an explicit `database` override. The driver opens the
+/// whole string as the database (it never splits at a dot), so a dotted namespace
+/// (`<db>.<collection>`, `0.users`) names a different database and is refused unless
+/// `show_all_databases` is set; a profile whose URI names no database is confined to the
+/// driver default (`test` for MongoDB, `0` for Redis). SQL namespaces are schemas inside the
 /// profile database and are never restricted.
 ///
-/// A MongoDB driver is handed the namespace without its surrounding whitespace, which is
-/// exactly the name checked here: a padded one (`" shop "`) must not pass as the profile
-/// database and then be opened as another one. The checked name and the used name are thus
-/// one and the same.
+/// The driver is handed the namespace without its surrounding whitespace, which is exactly the
+/// name checked here: a padded one (`" shop "`) must not pass as the profile database and then
+/// be opened as another one. The checked name and the used name are thus one and the same.
 fn ensure_namespace_allowed<'a>(
     key: &ApiKeyRecord,
     profile: &ConnectionProfile,
     namespace: &'a str,
 ) -> std::result::Result<&'a str, ApiError> {
-    if profile.driver != DriverKind::Mongo {
-        return Ok(namespace);
-    }
+    let default_database = match profile.driver {
+        // SQL namespaces are schemas the driver itself keeps to the ones that exist.
+        DriverKind::Postgres | DriverKind::Sqlite | DriverKind::DuckDb => return Ok(namespace),
+        DriverKind::Mongo => "test",
+        DriverKind::Redis => REDIS_DEFAULT_DATABASE,
+        DriverKind::ClickHouse => CLICKHOUSE_DEFAULT_DATABASE,
+        // A MySQL or MariaDB namespace is a database, confined to the profile's exactly like
+        // a ClickHouse one.
+        DriverKind::Mysql | DriverKind::MariaDb => MYSQL_DEFAULT_DATABASE,
+    };
     let namespace = namespace.trim();
     if !profile.show_all_databases {
-        let is_profile_database =
-            namespace.is_empty() || namespace == profile.database.as_deref().unwrap_or("test");
+        let is_profile_database = namespace.is_empty()
+            || namespace == profile.database.as_deref().unwrap_or(default_database);
         if namespace.contains('.') || !is_profile_database {
             return Err(database_boundary_violation(key, profile, namespace));
         }
     }
     Ok(namespace)
+}
+
+/// SQL dialect a driver reads its queries with, or `None` for the drivers whose queries are not
+/// SQL (MongoDB JSON commands, Redis commands). Every `DriverKind` is listed, so one cannot be
+/// added without deciding whether its queries are confined.
+fn sql_dialect(driver: DriverKind) -> Option<SqlDialect> {
+    match driver {
+        DriverKind::Postgres => Some(SqlDialect::Postgres),
+        DriverKind::Mysql => Some(SqlDialect::Mysql),
+        DriverKind::MariaDb => Some(SqlDialect::Mysql),
+        DriverKind::ClickHouse => Some(SqlDialect::ClickHouse),
+        DriverKind::DuckDb => Some(SqlDialect::DuckDb),
+        DriverKind::Sqlite => Some(SqlDialect::Sqlite),
+        DriverKind::Mongo | DriverKind::Redis => None,
+    }
+}
+
+/// The database a profile is bound to, as its driver names it: the database a server
+/// connects to, or the file a file-based driver opens. `None` when it is bound to none.
+fn profile_database(profile: &ConnectionProfile) -> Option<&str> {
+    profile.database.as_deref().map(str::trim).filter(|database| !database.is_empty())
+}
+
+/// Refuses SQL that is not confined to the database of a profile which does not allow browsing
+/// other ones.
+///
+/// [`ensure_database_allowed`] confines the `database` a request selects and
+/// [`ensure_namespace_allowed`] the namespace of the object it names, but the text of a query
+/// could still name another database of the same server itself (`otherdb.table`,
+/// `ATTACH DATABASE`, a foreign-data wrapper, ...), which then ran with the credentials of the
+/// profile. So, unless `show_all_databases` is set, SQL is confined to the database the profile
+/// is bound to before any driver sees it, whatever the policy of the request. A profile bound
+/// to no database has no boundary to check against (the one its driver defaults to is not known
+/// here), and the commands of the drivers that are not SQL are checked by their own policy
+/// instead.
+fn ensure_sql_confined(
+    key: &ApiKeyRecord,
+    profile: &ConnectionProfile,
+    query: &str,
+) -> std::result::Result<(), ApiError> {
+    if profile.show_all_databases {
+        return Ok(());
+    }
+    let (Some(dialect), Some(allowed_database)) =
+        (sql_dialect(profile.driver), profile_database(profile))
+    else {
+        return Ok(());
+    };
+    ensure_sql_confined_to_database(query, dialect, allowed_database).map_err(|err| {
+        // Debug formatting escapes control characters, so a requester cannot forge or split
+        // log lines.
+        tracing::warn!(
+            key = %key.id,
+            connection = %profile.name,
+            database = ?allowed_database,
+            error = %err,
+            "qdx remote API: refused SQL that is not confined to the database of its connection profile"
+        );
+        ApiError(err)
+    })
 }
 
 fn intersect_policy(
@@ -1038,6 +1104,9 @@ async fn handle_query(
     let started = Instant::now();
     let database = normalized_database(req.database.as_deref());
     let profile = resolve_authorized_profile(&state, &key, &name, database)?;
+    // The text of the query must stay inside the database of the profile too, whatever the
+    // policy of the request: it is checked before any driver sees it.
+    ensure_sql_confined(&key, &profile, &req.query)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     let driver = state
         .manager
@@ -1089,16 +1158,30 @@ async fn handle_explain(
     let started = Instant::now();
     let database = normalized_database(req.database.as_deref());
     let profile = resolve_authorized_profile(&state, &key, &name, database)?;
+    // A plan names the tables and indexes it walks, so the text of the query is confined to the
+    // database of the profile whether or not `analyze` would execute it.
+    ensure_sql_confined(&key, &profile, &req.query)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
-    // `analyze = true` actually executes the query/pipeline, so validate under every policy
-    // (including non-readonly MongoDB cross-database `$out`/`$merge` checks).
+    // `analyze = true` actually executes the query/pipeline/commands, so validate under every
+    // policy (including non-readonly MongoDB cross-database `$out`/`$merge` checks).
     if req.analyze {
         match profile.driver {
-            DriverKind::Postgres => {
-                validate_sql_statements(&req.query, &policy)?;
+            // Each SQL dialect is read with its own grammar and readonly rules.
+            DriverKind::Postgres
+            | DriverKind::Sqlite
+            | DriverKind::DuckDb
+            | DriverKind::ClickHouse
+            | DriverKind::Mysql
+            | DriverKind::MariaDb => {
+                validate_sql_statements_for_driver(profile.driver, &req.query, &policy)?;
             }
             DriverKind::Mongo => {
                 parse_and_validate_mongo_command(&req.query, &policy)?;
+            }
+            // Redis has no plans; the batch is still validated, so `analyze` can never be used
+            // to run a write past the policy. The driver then reports EXPLAIN unsupported.
+            DriverKind::Redis => {
+                parse_and_validate_redis_commands(&req.query, &policy)?;
             }
         }
     }
@@ -1310,9 +1393,10 @@ fn no_tap<I>(_: &mut I) {}
 
 /// [`Listener`] wrapper capping the connections served at the same time, globally at
 /// [`ConnectionLimits::max_active`] and at [`ConnectionLimits::max_per_peer`] for one client
-/// address: every accepted stream holds one slot of each budget (see [`ConnectionSlots`]) until
-/// the connection closes, and a connection that arrives while either is exhausted is closed as
-/// soon as it is accepted instead of being served.
+/// address (an IPv6 one counting for its `/64` prefix, as [`PeerBudget`] buckets every address):
+/// every accepted stream holds one slot of each budget (see [`ConnectionSlots`]) until the
+/// connection closes, and a connection that arrives while either is exhausted is closed as soon
+/// as it is accepted instead of being served.
 struct ConnectionLimitedListener<L> {
     inner: L,
     budget: Arc<Semaphore>,
@@ -1357,7 +1441,7 @@ impl<L: Listener<Addr = SocketAddr> + Send> Listener for ConnectionLimitedListen
                 // `io` is dropped here, which closes the connection at once.
                 continue;
             };
-            let Some(per_peer) = self.per_peer.try_acquire(peer_bucket_ip(addr.ip())) else {
+            let Some(per_peer) = self.per_peer.try_acquire(addr.ip()) else {
                 if claim_warn_slot(&PEER_CONNECTION_LIMIT_WARNED_AT, epoch_secs()) {
                     tracing::warn!(
                         %addr,
@@ -1628,9 +1712,9 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 mod tests {
     use async_trait::async_trait;
     use qdx_core::{
-        AddProfileRequest, BrowseRequest, ContainerKind, CreateApiKeyRequest, DataValue,
-        DatabaseDriver, DriverCapabilities, DriverFactory, DriverRegistry, MemorySecretStore,
-        SecretString, StagedEdit, UpdateApiKeyRequest, hash_api_key,
+        AddProfileRequest, BrowseRequest, CreateApiKeyRequest, DataValue, DatabaseDriver,
+        DriverCapabilities, DriverFactory, DriverRegistry, MemorySecretStore, SecretString,
+        StagedEdit, UpdateApiKeyRequest, hash_api_key,
     };
     use serde::Serialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3056,5 +3140,358 @@ mod tests {
             .await
             .expect("the server must stop once shutdown is requested")
             .unwrap();
+    }
+
+    /// One Redis profile bound to database 2.
+    fn redis_profiles(show_all_databases: bool) -> Vec<AddProfileRequest> {
+        vec![profile_request(
+            "cache",
+            DriverKind::Redis,
+            "redis://:pw@localhost:6379/2",
+            show_all_databases,
+        )]
+    }
+
+    #[test]
+    fn redis_namespace_cannot_select_another_database() {
+        let state = test_state(RemoteServerConfig::default(), redis_profiles(false));
+        let key = test_key("all", &["*"], "raw");
+        let cache = state.store.get_profile("cache").unwrap();
+
+        // A Redis connection is bound to one numbered database: its index is the only
+        // namespace, and the name is trimmed before it is handed on.
+        assert!(matches!(
+            ensure_namespace_allowed(&key, &cache, " 2 "),
+            Ok("2")
+        ));
+        assert!(ensure_namespace_allowed(&key, &cache, "").is_ok());
+        for namespace in ["0", "users", "2.users"] {
+            let err = ensure_namespace_allowed(&key, &cache, namespace).unwrap_err();
+            assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN, "{namespace}");
+        }
+
+        // A `database` override obeys the same boundary ...
+        assert!(ensure_database_allowed(&key, &cache, Some("2")).is_ok());
+        assert!(ensure_database_allowed(&key, &cache, None).is_ok());
+        let err = ensure_database_allowed(&key, &cache, Some("0")).unwrap_err();
+        assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN);
+        // ... unless the profile opted out.
+        let mut wide = cache.clone();
+        wide.show_all_databases = true;
+        assert!(ensure_namespace_allowed(&key, &wide, "0").is_ok());
+        assert!(ensure_database_allowed(&key, &wide, Some("0")).is_ok());
+
+        // A profile whose URI names no index is bound to database 0.
+        let unbound = vec![profile_request(
+            "cache",
+            DriverKind::Redis,
+            "redis://localhost:6379/",
+            false,
+        )];
+        let state = test_state(RemoteServerConfig::default(), unbound);
+        let cache = state.store.get_profile("cache").unwrap();
+        assert_eq!(cache.database, None);
+        assert!(ensure_namespace_allowed(&key, &cache, "0").is_ok());
+        assert!(ensure_namespace_allowed(&key, &cache, "2").is_err());
+
+        // Redis connections advertise the key-value capability and nothing else.
+        assert_eq!(
+            default_capabilities_for_driver(DriverKind::Redis),
+            qdx_core::DriverCapabilities::KEY_VALUE
+        );
+    }
+
+    #[test]
+    fn a_duckdb_profile_opens_its_own_file_and_no_other() {
+        let state = test_state(
+            RemoteServerConfig::default(),
+            vec![profile_request(
+                "app",
+                DriverKind::DuckDb,
+                "duckdb:///data/warehouse.duckdb",
+                false,
+            )],
+        );
+        let key = test_key("all", &["*"], "raw");
+        let app = state.store.get_profile("app").unwrap();
+        assert_eq!(app.database.as_deref(), Some("/data/warehouse.duckdb"));
+
+        // A DuckDB namespace is a schema of that file, which the driver keeps to the ones
+        // the database has; a `database` override is the profile's own file, or nothing.
+        assert!(matches!(
+            ensure_namespace_allowed(&key, &app, "main"),
+            Ok("main")
+        ));
+        assert!(matches!(
+            ensure_namespace_allowed(&key, &app, "analytics"),
+            Ok("analytics")
+        ));
+        assert!(ensure_database_allowed(&key, &app, None).is_ok());
+        assert!(ensure_database_allowed(&key, &app, Some("/data/warehouse.duckdb")).is_ok());
+        for other in ["/etc/passwd", "/data/other.duckdb", ":memory:"] {
+            let err = ensure_database_allowed(&key, &app, Some(other)).unwrap_err();
+            assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN, "{other}");
+        }
+        let mut wide = app.clone();
+        wide.show_all_databases = true;
+        let err = ensure_database_allowed(&key, &wide, Some("/data/other.duckdb")).unwrap_err();
+        assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN);
+
+        // Relational like PostgreSQL: plans, transactions, a strict schema, foreign keys.
+        assert_eq!(
+            default_capabilities_for_driver(DriverKind::DuckDb),
+            default_capabilities_for_driver(DriverKind::Postgres)
+        );
+    }
+
+    #[test]
+    fn a_sqlite_profile_opens_its_own_file_and_no_other() {
+        let state = test_state(
+            RemoteServerConfig::default(),
+            vec![profile_request(
+                "app",
+                DriverKind::Sqlite,
+                "sqlite:///data/app.db",
+                false,
+            )],
+        );
+        let key = test_key("all", &["*"], "raw");
+        let app = state.store.get_profile("app").unwrap();
+        assert_eq!(app.database.as_deref(), Some("/data/app.db"));
+
+        // The namespace is the file's one schema; the driver keeps every object inside it.
+        assert!(matches!(
+            ensure_namespace_allowed(&key, &app, "main"),
+            Ok("main")
+        ));
+        // A `database` override is the profile's own file, or nothing.
+        assert!(ensure_database_allowed(&key, &app, None).is_ok());
+        assert!(ensure_database_allowed(&key, &app, Some("/data/app.db")).is_ok());
+        for other in ["/etc/passwd", "/data/other.db", ":memory:"] {
+            let err = ensure_database_allowed(&key, &app, Some(other)).unwrap_err();
+            assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN, "{other}");
+        }
+        // `show_all_databases` opens no other file either: every path is a database of its own.
+        let mut wide = app.clone();
+        wide.show_all_databases = true;
+        let err = ensure_database_allowed(&key, &wide, Some("/data/other.db")).unwrap_err();
+        assert_eq!(http_error(&err).0, StatusCode::FORBIDDEN);
+
+        // A file is relational like a server: the same capabilities PostgreSQL advertises.
+        assert_eq!(
+            default_capabilities_for_driver(DriverKind::Sqlite),
+            default_capabilities_for_driver(DriverKind::Postgres)
+        );
+        assert_eq!(
+            default_capabilities_for_driver(DriverKind::Sqlite),
+            qdx_core::DriverCapabilities::SQL
+                | qdx_core::DriverCapabilities::EXPLAIN
+                | qdx_core::DriverCapabilities::TRANSACTIONS
+                | qdx_core::DriverCapabilities::SCHEMA_STRICT
+                | qdx_core::DriverCapabilities::FOREIGN_KEYS
+        );
+    }
+
+    #[tokio::test]
+    async fn http_validates_a_redis_explain_whenever_it_would_execute() {
+        let raw = "qdx_ak_redis_secret";
+        let handle = start_test_server(
+            http_config(vec![test_key("all", &["*"], raw)], Vec::new()),
+            redis_profiles(false),
+        )
+        .await;
+        let base = handle.endpoint_url();
+        let client = reqwest::Client::new();
+        let explain = |query: &str, analyze: bool| {
+            serde_json::to_value(ExplainQueryRequest {
+                query: query.into(),
+                analyze,
+                policy: POLICY,
+                database: None,
+            })
+            .unwrap()
+        };
+
+        // `analyze = true` would execute the commands, so every one of them is validated under
+        // the request's (readonly) policy first: nothing reaches a driver.
+        for query in ["FLUSHALL", "KEYS *", "GET k\nDEL k", "SELECT 0"] {
+            let (status, body) =
+                post_json(&client, &base, raw, "cache/explain", &explain(query, true)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{query}: {body}");
+            assert_eq!(body["code"], "readonly_violation", "{query}: {body}");
+        }
+        // A read passes validation and is handed on. No Redis driver is registered here, so
+        // that is where it ends; had the validation been skipped, the writes above would have
+        // ended this same way instead of being refused.
+        let reached_driver = |body: &serde_json::Value| {
+            assert_eq!(body["code"], "connection_error", "{body}");
+            assert_eq!(body["message"], "unsupported driver 'redis'", "{body}");
+        };
+        let (status, body) = post_json(
+            &client,
+            &base,
+            raw,
+            "cache/explain",
+            &explain("GET k", true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        reached_driver(&body);
+
+        // Without `analyze` nothing is executed, so nothing is validated either: even a
+        // destructive command goes straight on to the driver.
+        let (status, body) = post_json(
+            &client,
+            &base,
+            raw,
+            "cache/explain",
+            &explain("FLUSHALL", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        reached_driver(&body);
+
+        // A namespace other than the bound database is refused on every namespace-bearing
+        // route before any driver is involved.
+        let outside = |namespace: &str| {
+            serde_json::to_value(DescribeObjectRequest {
+                namespace: namespace.into(),
+                name: "*".into(),
+                database: None,
+            })
+            .unwrap()
+        };
+        let (status, body) = post_json(&client, &base, raw, "cache/describe", &outside("0")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "forbidden", "{body}");
+        // ... while the bound database itself, padded or not, goes on to the driver.
+        let (status, body) =
+            post_json(&client, &base, raw, "cache/describe", &outside(" 2 ")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        reached_driver(&body);
+    }
+
+    /// MySQL profiles bound to database `shop`, with and without `show_all_databases`.
+    fn mysql_profiles() -> Vec<AddProfileRequest> {
+        vec![
+            profile_request(
+                "shop-mysql",
+                DriverKind::Mysql,
+                "mysql://dev:pw@localhost:3306/shop",
+                false,
+            ),
+            profile_request(
+                "wide-mysql",
+                DriverKind::Mysql,
+                "mysql://dev:pw@localhost:3306/shop",
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn sql_is_confined_to_the_profile_database_unless_show_all_is_set() {
+        let mut profiles = app_profiles();
+        profiles.extend(mysql_profiles());
+        let state = test_state(RemoteServerConfig::default(), profiles);
+        let key = test_key("all", &["*"], "raw");
+        let shop = state.store.get_profile("shop-mysql").unwrap();
+        assert_eq!(shop.database.as_deref(), Some("shop"));
+        // For MySQL a two-part name is a database and a table: another database, named by the
+        // text of the query itself, is refused like a `database` override is.
+        let err = ensure_sql_confined(&key, &shop, "SELECT * FROM otherdb.users").unwrap_err();
+        assert!(http_error(&err).0.is_client_error(), "{:?}", err.0);
+        // Unqualified SQL resolves inside the database of the connection, and SQL naming that
+        // database itself stays inside the boundary.
+        assert!(ensure_sql_confined(&key, &shop, "SELECT * FROM users").is_ok());
+        assert!(ensure_sql_confined(&key, &shop, "SELECT * FROM shop.users").is_ok());
+
+        // `show_all_databases` is the explicit opt-out.
+        let wide = state.store.get_profile("wide-mysql").unwrap();
+        assert!(ensure_sql_confined(&key, &wide, "SELECT * FROM otherdb.users").is_ok());
+
+        // A profile bound to no database, or to a blank name, has no boundary to check against.
+        for database in [None, Some("  ".to_string())] {
+            let mut unbound = shop.clone();
+            unbound.database = database;
+            assert!(ensure_sql_confined(&key, &unbound, "SELECT * FROM otherdb.users").is_ok());
+        }
+
+        // The commands of the drivers that are not SQL are never read as SQL: another MongoDB
+        // database is refused by the MongoDB policy, not here.
+        let mongo = state.store.get_profile("shop-mongo").unwrap();
+        assert_eq!(mongo.database.as_deref(), Some("shop"));
+        assert!(!mongo.show_all_databases);
+        assert!(ensure_sql_confined(&key, &mongo, "SELECT * FROM otherdb.users").is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_query_and_explain_refuse_sql_outside_the_profile_database() {
+        const RAW: &str = "qdx_ak_all_secret";
+        let handle = start_test_server(
+            http_config(vec![test_key("all", &["*"], RAW)], Vec::new()),
+            mysql_profiles(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let base = handle.endpoint_url();
+        // For MySQL a two-part name is a database and a table: the query reads another database
+        // of the same server, with the credentials of the profile.
+        const OUTSIDE: &str = "SELECT * FROM otherdb.users";
+        let query = |query: &str| {
+            serde_json::to_value(ExecuteQueryRequest {
+                query: query.into(),
+                policy: POLICY,
+                database: None,
+            })
+            .unwrap()
+        };
+        let explain = |query: &str, analyze: bool| {
+            serde_json::to_value(ExplainQueryRequest {
+                query: query.into(),
+                analyze,
+                policy: POLICY,
+                database: None,
+            })
+            .unwrap()
+        };
+        // No driver is registered: a query that gets past the boundary ends on the missing
+        // driver, as the requests on the opt-out profile do below.
+        let reached_driver = |status: StatusCode, resp: &serde_json::Value| {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{resp}");
+            assert_eq!(resp["code"], "connection_error", "{resp}");
+        };
+
+        // Both handlers refuse it before any driver hears of it, `analyze` or not.
+        for (action, body) in [
+            ("shop-mysql/query", query(OUTSIDE)),
+            ("shop-mysql/explain", explain(OUTSIDE, false)),
+            ("shop-mysql/explain", explain(OUTSIDE, true)),
+        ] {
+            let (status, resp) = post_json(&client, &base, RAW, action, &body).await;
+            assert!(status.is_client_error(), "{action}: {resp}");
+            assert_ne!(resp["code"], "connection_error", "{action}: {resp}");
+        }
+
+        // SQL inside the database of the profile goes on to the driver, `analyze` or not...
+        for (action, body) in [
+            ("shop-mysql/query", query("SELECT * FROM users")),
+            ("shop-mysql/explain", explain("SELECT * FROM users", false)),
+            ("shop-mysql/explain", explain("SELECT * FROM users", true)),
+        ] {
+            let (status, resp) = post_json(&client, &base, RAW, action, &body).await;
+            reached_driver(status, &resp);
+        }
+        // ...and so does the very same SQL under the explicit opt-out.
+        for (action, body) in [
+            ("wide-mysql/query", query(OUTSIDE)),
+            ("wide-mysql/explain", explain(OUTSIDE, false)),
+            ("wide-mysql/explain", explain(OUTSIDE, true)),
+        ] {
+            let (status, resp) = post_json(&client, &base, RAW, action, &body).await;
+            reached_driver(status, &resp);
+        }
+
+        handle.shutdown();
     }
 }

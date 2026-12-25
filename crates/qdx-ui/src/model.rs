@@ -98,9 +98,16 @@ impl WorkspaceTab {
         container: String,
         title: String,
     ) -> Self {
+        // Every driver opens on the table view: keys and their values are a grid too.
         let view_mode = match driver {
-            DriverKind::Postgres => ViewMode::Table,
-            DriverKind::Mongo => ViewMode::Table,
+            DriverKind::Postgres
+            | DriverKind::Mongo
+            | DriverKind::Redis
+            | DriverKind::Sqlite
+            | DriverKind::ClickHouse
+            | DriverKind::Mysql
+            | DriverKind::MariaDb
+            | DriverKind::DuckDb => ViewMode::Table,
         };
         Self {
             id: Uuid::new_v4(),
@@ -370,6 +377,102 @@ pub fn query_templates(driver: DriverKind) -> Vec<(&'static str, &'static str)> 
                 "{\n  \"aggregate\": \"orders\",\n  \"pipeline\": [\n    { \"$match\": { \"status\": \"paid\" } },\n    { \"$lookup\": {\n      \"from\": \"users\",\n      \"localField\": \"user_id\",\n      \"foreignField\": \"_id\",\n      \"as\": \"customer\"\n    } },\n    { \"$limit\": 50 }\n  ]\n}",
             ),
         ],
+        // SQLite's own SQL, over what every database has (its catalog, JSON, the clock), and
+        // reads only, so a template always runs on a locked connection too.
+        DriverKind::Sqlite => vec![
+            (
+                "Tables and views",
+                "SELECT type, name\nFROM sqlite_master\nWHERE type IN ('table', 'view') AND substr(name, 1, 7) <> 'sqlite_'\nORDER BY type, name;",
+            ),
+            (
+                "How each table was created",
+                "SELECT name, sql\nFROM sqlite_master\nWHERE type = 'table' AND sql IS NOT NULL\nORDER BY name;",
+            ),
+            (
+                "Walk a JSON document",
+                "SELECT key, value, type\nFROM json_each(:document);",
+            ),
+            (
+                "The clock, in SQLite terms",
+                "SELECT date('now') AS today,\n       datetime('now') AS now_utc,\n       unixepoch() AS now_epoch,\n       sqlite_version() AS sqlite_version;",
+            ),
+        ],
+        // DuckDB's own SQL over what every database has: its catalog, the clock and the
+        // session. Reads only, on functions the readonly policy allows, so a template always
+        // runs on a locked connection too.
+        DriverKind::DuckDb => vec![
+            (
+                "Server and session",
+                "SELECT version() AS duckdb_version,\n       current_database() AS database,\n       current_schema() AS schema;",
+            ),
+            (
+                "Tables and their sizes",
+                "SELECT schema_name, table_name, estimated_size AS row_count\nFROM duckdb_tables()\nORDER BY schema_name, table_name;",
+            ),
+            (
+                "Views",
+                "SELECT schema_name, view_name\nFROM duckdb_views()\nORDER BY schema_name, view_name;",
+            ),
+            (
+                "Foreign keys",
+                "SELECT schema_name, table_name, constraint_column_names, referenced_table, referenced_column_names\nFROM duckdb_constraints()\nWHERE constraint_type = 'FOREIGN KEY'\nORDER BY schema_name, table_name;",
+            ),
+        ],
+        // One command per line, and reads only, so a template always runs on a locked
+        // connection too.
+        DriverKind::Redis => vec![
+            (
+                "Server and keyspace",
+                "PING\nINFO server\nINFO keyspace\nDBSIZE",
+            ),
+            ("Find keys by pattern", "SCAN 0 MATCH :pattern COUNT 100"),
+            ("Look at one key", "TYPE :key\nTTL :key\nGET :key"),
+            (
+                "Hash, list, set, sorted set",
+                "HGETALL users:1\nLRANGE queue 0 19\nSMEMBERS tags\nZRANGE leaderboard 0 19 WITHSCORES",
+            ),
+        ],
+        // MySQL and MariaDB read the same `information_schema` catalog. Reads only, on
+        // functions the readonly policy allows, so a template always runs on a locked
+        // connection too.
+        DriverKind::Mysql | DriverKind::MariaDb => vec![
+            (
+                "Server and session",
+                "SELECT VERSION() AS version,\n       DATABASE() AS database,\n       CURRENT_USER() AS current_user;",
+            ),
+            (
+                "Databases",
+                "SELECT SCHEMA_NAME AS `database`\nFROM information_schema.SCHEMATA\nWHERE SCHEMA_NAME NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')\nORDER BY SCHEMA_NAME;",
+            ),
+            (
+                "Tables and their sizes",
+                "SELECT TABLE_SCHEMA AS `database`,\n       TABLE_NAME AS name,\n       TABLE_TYPE AS kind,\n       TABLE_ROWS AS row_count\nFROM information_schema.TABLES\nWHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')\nORDER BY TABLE_SCHEMA, TABLE_NAME;",
+            ),
+            (
+                "Largest tables",
+                "SELECT TABLE_SCHEMA AS `database`, TABLE_NAME AS name, TABLE_ROWS AS row_count\nFROM information_schema.TABLES\nORDER BY TABLE_ROWS DESC\nLIMIT 20;",
+            ),
+        ],
+        // ClickHouse's own SQL over what every server has: its catalog, the clock and the
+        // session. Reads only, so a template always runs on a locked connection too.
+        DriverKind::ClickHouse => vec![
+            (
+                "Server and session",
+                "SELECT version() AS version,\n       currentDatabase() AS database,\n       currentUser() AS \"user\";",
+            ),
+            (
+                "Databases",
+                "SELECT name\nFROM system.databases\nORDER BY name;",
+            ),
+            (
+                "Tables and their sizes",
+                "SELECT database, name, engine, total_rows, total_bytes\nFROM system.tables\nWHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')\nORDER BY database, name;",
+            ),
+            (
+                "Largest tables",
+                "SELECT database, name, total_rows\nFROM system.tables\nORDER BY total_rows DESC\nLIMIT 20;",
+            ),
+        ],
     }
 }
 
@@ -481,5 +584,178 @@ mod tests {
         ];
         assert_eq!(usable_tls_sans(&stored), ["db.internal", "10.0.0.5"]);
         assert!(usable_tls_sans(&[]).is_empty());
+    }
+
+    #[test]
+    fn clickhouse_templates_are_reads_that_run_on_a_locked_connection() {
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        let values = HashMap::new();
+        let templates = query_templates(DriverKind::ClickHouse);
+        assert!(templates.len() >= 2);
+        for (title, template) in templates {
+            let rendered = qdx_core::substitute_named_params(template, &values);
+            assert!(
+                qdx_core::extract_named_params(&rendered).is_empty(),
+                "{title}: a parameter was left unbound"
+            );
+            qdx_core::validate_sql_statements_for_driver(
+                DriverKind::ClickHouse,
+                &rendered,
+                &readonly,
+            )
+            .unwrap_or_else(|err| panic!("{title}: {err}"));
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::ClickHouse,
+                    &rendered,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_templates_are_reads_that_run_on_a_locked_connection() {
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        let mut values = HashMap::new();
+        values.insert("document".to_string(), "[\"a\", 1]".to_string());
+        for (title, template) in query_templates(DriverKind::Sqlite) {
+            let rendered = qdx_core::substitute_named_params(template, &values);
+            assert!(
+                qdx_core::extract_named_params(&rendered).is_empty(),
+                "{title}: a parameter was left unbound"
+            );
+            qdx_core::validate_sql_statements_for_driver(DriverKind::Sqlite, &rendered, &readonly)
+                .unwrap_or_else(|err| panic!("{title}: {err}"));
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::Sqlite,
+                    &rendered,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn duckdb_templates_are_reads_that_run_on_a_locked_connection() {
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        let templates = query_templates(DriverKind::DuckDb);
+        assert!(templates.len() >= 3);
+        for (title, template) in templates {
+            assert!(
+                qdx_core::extract_named_params(template).is_empty(),
+                "{title}: a template takes no parameter"
+            );
+            qdx_core::validate_sql_statements_for_driver(DriverKind::DuckDb, template, &readonly)
+                .unwrap_or_else(|err| panic!("{title}: {err}"));
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::DuckDb,
+                    template,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_and_mariadb_templates_are_reads_that_run_on_a_locked_connection() {
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        let values = HashMap::new();
+        for driver in [DriverKind::Mysql, DriverKind::MariaDb] {
+            let templates = query_templates(driver);
+            assert!(templates.len() >= 3, "{driver}");
+            for (title, template) in templates {
+                let rendered = qdx_core::substitute_named_params(template, &values);
+                assert!(
+                    qdx_core::extract_named_params(&rendered).is_empty(),
+                    "{title}: a parameter was left unbound"
+                );
+                qdx_core::validate_sql_statements_for_driver(driver, &rendered, &readonly)
+                    .unwrap_or_else(|err| panic!("{driver} {title}: {err}"));
+                assert_eq!(
+                    qdx_core::classify_query(driver, &rendered, qdx_core::EnvironmentTag::Local)
+                        .risk,
+                    qdx_core::QueryRiskLevel::SafeRead,
+                    "{driver} {title}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redis_templates_are_reads_that_run_on_a_locked_connection() {
+        let readonly = qdx_core::ExecutionPolicy {
+            readonly: true,
+            max_rows: 10,
+            timeout_ms: 1_000,
+        };
+        let mut values = HashMap::new();
+        values.insert("pattern".to_string(), "users:*".to_string());
+        values.insert("key".to_string(), "users:1".to_string());
+        for (title, template) in query_templates(DriverKind::Redis) {
+            let rendered = qdx_core::substitute_named_params(template, &values);
+            assert!(
+                qdx_core::extract_named_params(&rendered).is_empty(),
+                "{title}: a parameter was left unbound"
+            );
+            qdx_core::parse_and_validate_redis_commands(&rendered, &readonly)
+                .unwrap_or_else(|err| panic!("{title}: {err}"));
+            assert_eq!(
+                qdx_core::classify_query(
+                    DriverKind::Redis,
+                    &rendered,
+                    qdx_core::EnvironmentTag::Local
+                )
+                .risk,
+                qdx_core::QueryRiskLevel::SafeRead,
+                "{title}"
+            );
+        }
+        // Every driver opens on the table view.
+        for driver in [
+            DriverKind::Postgres,
+            DriverKind::Mongo,
+            DriverKind::Redis,
+            DriverKind::Sqlite,
+            DriverKind::ClickHouse,
+            DriverKind::DuckDb,
+        ] {
+            let tab = WorkspaceTab::new_browse(
+                "c".into(),
+                None,
+                driver,
+                "0".into(),
+                "users".into(),
+                "users".into(),
+            );
+            assert_eq!(tab.view_mode, ViewMode::Table);
+        }
     }
 }

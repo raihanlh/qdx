@@ -201,7 +201,12 @@ impl IntoResponse for ApiError {
 pub fn default_capabilities_for_driver(driver: DriverKind) -> qdx_core::DriverCapabilities {
     use qdx_core::DriverCapabilities;
     match driver {
-        DriverKind::Postgres => {
+        // Relational either way: a server, or a single file (SQLite, DuckDB).
+        DriverKind::Postgres
+        | DriverKind::Sqlite
+        | DriverKind::DuckDb
+        | DriverKind::Mysql
+        | DriverKind::MariaDb => {
             DriverCapabilities::SQL
                 | DriverCapabilities::EXPLAIN
                 | DriverCapabilities::TRANSACTIONS
@@ -209,5 +214,48 @@ pub fn default_capabilities_for_driver(driver: DriverKind) -> qdx_core::DriverCa
                 | DriverCapabilities::FOREIGN_KEYS
         }
         DriverKind::Mongo => DriverCapabilities::DOCUMENT | DriverCapabilities::EXPLAIN,
+        // Tables of an OLAP store: plans to explain and a strict schema, but no
+        // transactions over HTTP and no foreign keys.
+        DriverKind::ClickHouse => {
+            DriverCapabilities::SQL
+                | DriverCapabilities::EXPLAIN
+                | DriverCapabilities::SCHEMA_STRICT
+        }
+        // A keyspace: no plans to explain, no transactions, no schema or foreign keys.
+        DriverKind::Redis => DriverCapabilities::KEY_VALUE,
+    }
+}
+
+#[cfg(test)]
+mod default_capabilities_tests {
+    use super::*;
+    use qdx_core::DriverCapabilities;
+
+    /// What the driver of each server reports live; the listing must promise the same
+    /// before any connection is opened.
+    #[test]
+    fn every_driver_is_listed_with_the_capabilities_its_driver_advertises() {
+        let relational = DriverCapabilities::SQL
+            | DriverCapabilities::EXPLAIN
+            | DriverCapabilities::TRANSACTIONS
+            | DriverCapabilities::SCHEMA_STRICT
+            | DriverCapabilities::FOREIGN_KEYS;
+        for driver in [
+            qdx_core::DriverKind::Postgres,
+            qdx_core::DriverKind::Sqlite,
+            qdx_core::DriverKind::DuckDb,
+            qdx_core::DriverKind::Mysql,
+            qdx_core::DriverKind::MariaDb,
+        ] {
+            assert_eq!(
+                default_capabilities_for_driver(driver),
+                relational,
+                "{driver}"
+            );
+        }
+        assert_eq!(
+            default_capabilities_for_driver(qdx_core::DriverKind::Mysql),
+            default_capabilities_for_driver(qdx_core::DriverKind::MariaDb)
+        );
     }
 }

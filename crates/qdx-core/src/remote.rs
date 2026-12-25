@@ -285,6 +285,21 @@ fn same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+/// Puts a vault entry back as it was before [`RemoteHostStore::add_remote`] wrote to it: the
+/// value it held, or no entry at all when it held none.
+fn restore_vault_secret(
+    secrets: &dyn SecretStore,
+    key: &str,
+    previous: Option<&SecretString>,
+) -> Result<()> {
+    if let Some(previous) = previous {
+        secrets.set_secret(key, previous)?;
+    } else {
+        secrets.delete_secret(key)?;
+    }
+    Ok(())
+}
+
 /// Persistent YAML store (`remotes.yaml` or `$QDX_REMOTES_CONFIG`) paired with a [`SecretStore`].
 pub struct RemoteHostStore {
     manifest_path: PathBuf,
@@ -375,16 +390,21 @@ impl RemoteHostStore {
             .get(&req.name)
             .and_then(|r| r.secret_key.clone());
 
-        let secret_key = if let Some(ref key) = req.api_key
+        // The key reaches the vault before the manifest that binds it to `url` is saved. Keep
+        // what the entry held until that save has gone through, so it can be put back when the
+        // save fails: the manifest on disk then still points the remote at its previous URL,
+        // which must not be left holding (and presenting) the new key.
+        let (secret_key, previous_secret) = if let Some(ref key) = req.api_key
             && !key.is_empty()
         {
             let sk = old_secret_key
                 .clone()
                 .unwrap_or_else(|| canonical_secret_key(&req.name));
+            let previous = self.secrets.get_secret(&sk)?;
             self.secrets.set_secret(&sk, key)?;
-            Some(sk)
+            (Some(sk), previous)
         } else {
-            None
+            (None, None)
         };
 
         let now = Utc::now();
@@ -407,10 +427,16 @@ impl RemoteHostStore {
 
         manifest.remotes.insert(req.name.clone(), entry.clone());
         if let Err(err) = self.save_manifest(&manifest) {
-            if old_secret_key.is_none()
-                && let Some(ref sk) = entry.secret_key
+            // The manifest on disk still binds the entry to its previous URL, or to none at all:
+            // the key just written must not stay in the vault under it.
+            if let Some(ref sk) = entry.secret_key
+                && let Err(rollback) =
+                    restore_vault_secret(self.secrets.as_ref(), sk, previous_secret.as_ref())
             {
-                let _ = self.secrets.delete_secret(sk);
+                return Err(QdxError::Config(format!(
+                    "remote host '{}' was not saved ({err}) and its previous API key could not be restored from the local vault ({rollback}); re-add the remote host",
+                    req.name
+                )));
             }
             return Err(err);
         }
@@ -1372,6 +1398,171 @@ remotes:
         assert_eq!(
             store.resolve_api_key(&restored).unwrap().expose(),
             "qdx_ak_supersecret123"
+        );
+    }
+
+    /// A request that binds `key` to the remote `name` at `url`, replacing an existing entry
+    /// when `replace` is set.
+    fn request_with_key(name: &str, url: &str, key: &str, replace: bool) -> AddRemoteHostRequest {
+        AddRemoteHostRequest {
+            name: name.into(),
+            url: url.into(),
+            api_key: Some(SecretString::new(key)),
+            api_key_env: None,
+            ca_cert_path: None,
+            insecure_skip_verify: false,
+            replace,
+        }
+    }
+
+    /// A store whose manifest cannot be saved: a regular file sits where the manifest's
+    /// directory should be, so the manifest neither exists yet nor can be written, whatever
+    /// the file permissions.
+    fn store_with_unwritable_manifest(
+        dir: &Path,
+        secrets: Arc<dyn SecretStore>,
+    ) -> RemoteHostStore {
+        let blocked = dir.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        RemoteHostStore::with_path_and_secrets(blocked.join("remotes.yaml"), secrets)
+    }
+
+    #[test]
+    fn add_remote_removes_a_new_vault_key_when_the_manifest_cannot_be_saved() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = store_with_unwritable_manifest(dir.path(), secrets.clone());
+
+        assert!(store
+            .add_remote(request_with_key(
+                "bastion",
+                "https://db.internal:28431",
+                "qdx_ak_fresh_key",
+                false,
+            ))
+            .is_err());
+
+        // The remote was not saved, so nothing of the key written for it stays in the vault.
+        let key = canonical_secret_key("bastion");
+        assert!(secrets.get_secret(&key).unwrap().is_none());
+        assert!(!store.manifest_path().exists());
+    }
+
+    #[test]
+    fn add_remote_restores_an_overwritten_vault_key_when_the_manifest_cannot_be_saved() {
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = RemoteHostStore::with_path_and_secrets(
+            dir.path().join("remotes.yaml"),
+            secrets.clone(),
+        );
+        let bastion = store
+            .add_remote(request_with_key(
+                "bastion",
+                "https://db.internal:28431",
+                "qdx_ak_original_key",
+                false,
+            ))
+            .unwrap();
+        // The same vault, but a manifest that cannot be saved.
+        let blocked = store_with_unwritable_manifest(dir.path(), secrets.clone());
+
+        assert!(blocked
+            .add_remote(request_with_key(
+                "bastion",
+                "https://evil.internal:28431",
+                "qdx_ak_rotated_key",
+                true,
+            ))
+            .is_err());
+
+        // The remote on disk is still bound to its previous URL, so the vault gives back the
+        // key that belongs to it, not the one that was meant for the other URL.
+        assert_eq!(
+            secrets
+                .get_secret(&canonical_secret_key("bastion"))
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "qdx_ak_original_key"
+        );
+        assert_eq!(
+            store.resolve_api_key(&bastion).unwrap().expose(),
+            "qdx_ak_original_key"
+        );
+        let remotes = store.list_remotes().unwrap();
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].url, "https://db.internal:28431");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_remote_replace_restores_the_previous_key_when_writing_the_manifest_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let manifest = dir.path().join("remotes.yaml");
+        let store = RemoteHostStore::with_path_and_secrets(manifest.clone(), secrets.clone());
+        let bastion = store
+            .add_remote(request_with_key(
+                "bastion",
+                "https://db.internal:28431",
+                "qdx_ak_original_key",
+                false,
+            ))
+            .unwrap();
+
+        // `--replace` re-points the remote and rotates its key while the manifest stays
+        // readable but can no longer be written.
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = store.add_remote(request_with_key(
+            "bastion",
+            "https://evil.internal:28431",
+            "qdx_ak_rotated_key",
+            true,
+        ));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+
+        if outcome.is_ok() {
+            // Root, and any file system that ignores the permissions, can still write here.
+            eprintln!("skipping: the read-only manifest stayed writable");
+            return;
+        }
+
+        // The manifest on disk still binds the remote to its previous URL ...
+        let remotes = store.list_remotes().unwrap();
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].url, "https://db.internal:28431");
+        // ... so the vault gives back the key that belongs to it, not the rotated one.
+        assert_eq!(
+            secrets
+                .get_secret(&canonical_secret_key("bastion"))
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "qdx_ak_original_key"
+        );
+        assert_eq!(
+            store.resolve_api_key(&bastion).unwrap().expose(),
+            "qdx_ak_original_key"
+        );
+
+        // Once the manifest can be written again, the same rotation goes through.
+        let rotated = store
+            .add_remote(request_with_key(
+                "bastion",
+                "https://evil.internal:28431",
+                "qdx_ak_rotated_key",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(rotated.url, "https://evil.internal:28431");
+        assert_eq!(
+            store.resolve_api_key(&rotated).unwrap().expose(),
+            "qdx_ak_rotated_key"
         );
     }
 }

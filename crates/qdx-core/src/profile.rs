@@ -21,6 +21,18 @@ use crate::secret::{
 pub enum DriverKind {
     Postgres,
     Mongo,
+    /// Redis, and the wire-compatible Valkey and Dragonfly servers.
+    Redis,
+    /// SQLite: one database in a single local file (or `:memory:`).
+    Sqlite,
+    /// ClickHouse over its HTTP interface.
+    ClickHouse,
+    /// MySQL over its native protocol.
+    Mysql,
+    /// MariaDB, which speaks the same protocol as MySQL.
+    MariaDb,
+    /// DuckDB: an analytical database in a single local file (or `:memory:`).
+    DuckDb,
 }
 
 impl DriverKind {
@@ -29,6 +41,12 @@ impl DriverKind {
         match self {
             Self::Postgres => "postgres",
             Self::Mongo => "mongo",
+            Self::Redis => "redis",
+            Self::Sqlite => "sqlite",
+            Self::ClickHouse => "clickhouse",
+            Self::Mysql => "mysql",
+            Self::MariaDb => "mariadb",
+            Self::DuckDb => "duckdb",
         }
     }
 
@@ -37,6 +55,12 @@ impl DriverKind {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::Mongo => "MongoDB",
+            Self::Redis => "Redis",
+            Self::Sqlite => "SQLite",
+            Self::ClickHouse => "ClickHouse",
+            Self::Mysql => "MySQL",
+            Self::MariaDb => "MariaDB",
+            Self::DuckDb => "DuckDB",
         }
     }
 
@@ -45,7 +69,21 @@ impl DriverKind {
         match self {
             Self::Postgres => 5432,
             Self::Mongo => 27017,
+            Self::Redis => 6379,
+            Self::Sqlite => 0,
+            // The native TCP port (9000) speaks ClickHouse's own protocol; qdx uses HTTP.
+            Self::ClickHouse => 8123,
+            Self::Mysql | Self::MariaDb => 3306,
+            // No port: a DuckDB database is a file, or `:memory:`.
+            Self::DuckDb => 0,
         }
+    }
+
+    /// True for a driver whose "database" is a local file rather than a server: the profile
+    /// holds a path instead of host, port, credentials and TLS settings.
+    #[must_use]
+    pub fn is_file_based(&self) -> bool {
+        matches!(self, Self::Sqlite | Self::DuckDb)
     }
 }
 
@@ -62,6 +100,12 @@ impl FromStr for DriverKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "postgres" | "postgresql" | "pg" => Ok(Self::Postgres),
             "mongo" | "mongodb" => Ok(Self::Mongo),
+            "redis" | "valkey" | "dragonfly" => Ok(Self::Redis),
+            "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "clickhouse" | "ch" => Ok(Self::ClickHouse),
+            "mysql" => Ok(Self::Mysql),
+            "mariadb" | "maria" => Ok(Self::MariaDb),
+            "duckdb" | "duck" => Ok(Self::DuckDb),
             other => Err(QdxError::UnsupportedDriver(other.to_string())),
         }
     }
@@ -86,8 +130,8 @@ impl DriverCatalogEntry {
     }
 }
 
-/// Returns the driver catalog matching `docs/DESIGN.md` (`PostgreSQL` & `MongoDB` active in v0.1,
-/// plus extensible slots for SQLite, MySQL, MariaDB, Redis, ClickHouse, DuckDB).
+/// Returns the driver catalog matching `docs/DESIGN.md` (`PostgreSQL`, `MongoDB`, `Redis`,
+/// `SQLite`, `MySQL`, `MariaDB`, `ClickHouse` and `DuckDB`, all active).
 #[must_use]
 pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
     &[
@@ -116,7 +160,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: None,
             uri_scheme: "sqlite://",
             svg_asset_path: "drivers/sqlite.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::Sqlite),
         },
         DriverCatalogEntry {
             id: "mysql",
@@ -125,7 +169,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: Some(3306),
             uri_scheme: "mysql://",
             svg_asset_path: "drivers/mysql.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::Mysql),
         },
         DriverCatalogEntry {
             id: "mariadb",
@@ -134,7 +178,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: Some(3306),
             uri_scheme: "mariadb://",
             svg_asset_path: "drivers/mariadb.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::MariaDb),
         },
         DriverCatalogEntry {
             id: "redis",
@@ -143,7 +187,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: Some(6379),
             uri_scheme: "redis://",
             svg_asset_path: "drivers/redis.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::Redis),
         },
         DriverCatalogEntry {
             id: "clickhouse",
@@ -152,7 +196,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: Some(8123),
             uri_scheme: "clickhouse://",
             svg_asset_path: "drivers/clickhouse.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::ClickHouse),
         },
         DriverCatalogEntry {
             id: "duckdb",
@@ -161,7 +205,7 @@ pub fn driver_catalog() -> &'static [DriverCatalogEntry] {
             default_port: None,
             uri_scheme: "duckdb://",
             svg_asset_path: "drivers/duckdb.svg",
-            driver_kind: None,
+            driver_kind: Some(DriverKind::DuckDb),
         },
     ]
 }
@@ -396,8 +440,19 @@ pub fn split_federated_name(name: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Parses non-secret metadata from a PostgreSQL or MongoDB connection URI.
+/// Parses non-secret metadata from a PostgreSQL, MongoDB, Redis, ClickHouse, MySQL, or
+/// MariaDB connection URI, or from the `sqlite://` or `duckdb://` form that names a database
+/// file (see [`parse_file_uri`]).
+///
+/// A ClickHouse URI is `clickhouse://`, `clickhouses://` (TLS), `http://` or `https://` (TLS),
+/// with an optional database path segment (`/analytics`). A MySQL URI is `mysql://`; a MariaDB
+/// URI is `mariadb://`, or `mysql://` as the tools for it write it. Both name an optional
+/// database in the path (`/shop`), and carry their TLS mode in `ssl-mode`, `sslmode`, or
+/// `tls=true|false`.
 pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedUriMetadata> {
+    if driver.is_file_based() {
+        return parse_file_uri(driver, raw_uri);
+    }
     let parsed = Url::parse(raw_uri.trim()).map_err(|err| QdxError::InvalidUri(err.to_string()))?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -416,6 +471,34 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
                 )));
             }
         }
+        DriverKind::Redis => {
+            if !is_redis_scheme(&scheme) {
+                return Err(QdxError::InvalidUri(format!(
+                    "expected redis://, rediss://, valkey:// or valkeys:// URI, got {scheme}://"
+                )));
+            }
+            validate_redis_uri(&parsed)?;
+        }
+        DriverKind::ClickHouse => {
+            if !is_clickhouse_scheme(&scheme) {
+                return Err(QdxError::InvalidUri(format!(
+                    "expected clickhouse://, clickhouses://, http:// or https:// URI, got \
+                     {scheme}://"
+                )));
+            }
+        }
+        DriverKind::Mysql | DriverKind::MariaDb => {
+            if !is_mysql_scheme(driver, &scheme) {
+                return Err(QdxError::InvalidUri(format!(
+                    "expected {} URI, got {scheme}://",
+                    mysql_uri_schemes(driver)
+                )));
+            }
+        }
+        // Kept exhaustive without `unreachable!`: the dispatch above already sent every
+        // file-based driver to its own parser, and this arm reaches it again should that ever
+        // change.
+        DriverKind::Sqlite | DriverKind::DuckDb => return parse_file_uri(driver, raw_uri),
     }
 
     let host = parsed
@@ -425,17 +508,35 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
         .to_string();
 
     let port = parsed.port();
-    let database = parsed
-        .path()
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let database = match driver {
+        // The path of a Redis URI is a numeric database index, not a name.
+        DriverKind::Redis => redis_database_index(parsed.path())?,
+        DriverKind::Postgres
+        | DriverKind::Mongo
+        | DriverKind::ClickHouse
+        | DriverKind::Mysql
+        | DriverKind::MariaDb => parsed
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        // Never reached: a file-based driver returned through `parse_file_uri` above.
+        DriverKind::Sqlite | DriverKind::DuckDb => None,
+    };
 
     let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
 
-    let mut tls_mode = None;
+    // `rediss://` and `valkeys://` turn TLS on, exactly like `mongodb+srv://`; so do
+    // `clickhouses://` and `https://`.
+    let scheme_tls_mode = match driver {
+        DriverKind::Redis => redis_scheme_uses_tls(&scheme),
+        DriverKind::ClickHouse => clickhouse_scheme_uses_tls(&scheme),
+        _ => false,
+    }
+    .then_some(TlsMode::Require);
+    let mut tls_mode = scheme_tls_mode;
     for (k, v) in parsed.query_pairs() {
         let key = k.to_ascii_lowercase();
         let val = v.to_ascii_lowercase();
@@ -457,9 +558,10 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
             tls_mode = Some(TlsMode::Disable);
         }
     }
-
-    if scheme == "mongodb+srv" && tls_mode.is_none() {
-        tls_mode = Some(TlsMode::Require);
+    // A Redis URI carries TLS in its scheme, so a query pair that says nothing usable
+    // (`?sslmode=bogus`) must not turn the `rediss://` scheme back into plaintext.
+    if scheme_tls_mode.is_some() && tls_mode.is_none() {
+        tls_mode = scheme_tls_mode;
     }
 
     Ok(ParsedUriMetadata {
@@ -471,15 +573,315 @@ pub fn parse_connection_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedU
     })
 }
 
+/// Whether `scheme` is one a Redis profile connects with.
+fn is_redis_scheme(scheme: &str) -> bool {
+    matches!(scheme, "redis" | "rediss" | "valkey" | "valkeys")
+}
+
+/// Whether a Redis scheme encrypts the connection (`rediss://`, `valkeys://`).
+fn redis_scheme_uses_tls(scheme: &str) -> bool {
+    matches!(scheme, "rediss" | "valkeys")
+}
+
+/// Refuses the parts of a Redis URI qdx does not support, so nothing in it is silently
+/// ignored: any fragment other than `#insecure` (the only one the client understands), a
+/// fragment on a plaintext scheme, and `?protocol=resp3`, whose reply shapes (maps, sets,
+/// doubles) differ from the RESP2 ones the driver decodes.
+/// Whether `scheme` is one a ClickHouse profile connects with: its own `clickhouse(s)://`
+/// forms or plain HTTP(S), which is the protocol the driver speaks either way.
+fn is_clickhouse_scheme(scheme: &str) -> bool {
+    matches!(scheme, "clickhouse" | "clickhouses" | "http" | "https")
+}
+
+/// Whether a ClickHouse scheme connects over TLS: `clickhouses://` and `https://`.
+fn clickhouse_scheme_uses_tls(scheme: &str) -> bool {
+    scheme == "clickhouses" || scheme == "https"
+}
+
+/// The schemes a MySQL or MariaDB profile connects with, for the errors that reject one.
+fn mysql_uri_schemes(driver: DriverKind) -> &'static str {
+    match driver {
+        DriverKind::Mysql => "mysql://",
+        _ => "mariadb:// or mysql://",
+    }
+}
+
+/// Whether `scheme` is one a MySQL or MariaDB profile connects with. Both speak one protocol,
+/// so a MariaDB profile accepts the `mysql://` URI every tool writes for it as well as its
+/// own scheme; a MySQL profile keeps to `mysql://`, so a URI saved for MariaDB is not run
+/// against a MySQL server by mistake.
+fn is_mysql_scheme(driver: DriverKind, scheme: &str) -> bool {
+    match driver {
+        DriverKind::Mysql => scheme == "mysql",
+        DriverKind::MariaDb => scheme == "mariadb" || scheme == "mysql",
+        _ => false,
+    }
+}
+
+fn validate_redis_uri(parsed: &Url) -> Result<()> {
+    match (
+        redis_scheme_uses_tls(&parsed.scheme().to_ascii_lowercase()),
+        parsed.fragment(),
+    ) {
+        (true, None | Some("insecure")) => {}
+        (true, Some(_)) => {
+            return Err(QdxError::InvalidUri(
+                "only '#insecure' is supported as a Redis URI fragment".into(),
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(QdxError::InvalidUri(
+                "'#insecure' requires a rediss:// or valkeys:// URI".into(),
+            ));
+        }
+        (false, None) => {}
+    }
+    for (key, value) in parsed.query_pairs() {
+        if key.eq_ignore_ascii_case("protocol")
+            && !matches!(value.to_ascii_lowercase().as_str(), "2" | "resp2")
+        {
+            return Err(QdxError::InvalidUri(
+                "Redis URI parameter 'protocol' must be resp2: RESP3 is not supported".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Database index named by the path of a Redis URI: `/0`, `/2`, ... (stored in canonical
+/// decimal form), or `None` for no path at all, which connects to database 0.
+fn redis_database_index(path: &str) -> Result<Option<String>> {
+    let raw = path.strip_prefix('/').unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(QdxError::InvalidUri(
+            "Redis URI path must be a numeric database index such as /0 or /2".into(),
+        ));
+    }
+    raw.parse::<u32>()
+        .map(|index| Some(index.to_string()))
+        .map_err(|_| QdxError::InvalidUri("Redis database index is out of range".into()))
+}
+
+/// In-memory database: it exists only for as long as a connection keeps it open.
+const MEMORY_PATH: &str = ":memory:";
+
+/// What a `sqlite://` URI may look like, for the errors that reject one.
+const SQLITE_URI_HELP: &str =
+    "expected sqlite:///path/to/database, sqlite://relative/path or sqlite://:memory:";
+
+/// What a `duckdb://` URI may look like, for the errors that reject one.
+const DUCKDB_URI_HELP: &str =
+    "expected duckdb:///path/to/database.duckdb, duckdb://relative/path or duckdb://:memory:";
+
+/// The scheme a file-based driver's URI is written with, the error listing what such a URI
+/// may look like, and the engine's name for the errors that reject one.
+fn file_uri_words(driver: DriverKind) -> (&'static str, &'static str, &'static str) {
+    match driver {
+        DriverKind::Sqlite => ("sqlite", SQLITE_URI_HELP, "SQLite"),
+        DriverKind::DuckDb => ("duckdb", DUCKDB_URI_HELP, "DuckDB"),
+        // A server driver has no file URI; it is named by its own scheme and refused as one.
+        other => (other.as_str(), SQLITE_URI_HELP, "file-based"),
+    }
+}
+
+/// Parses the URI of a file-based driver (`driver.is_file_based()`): a `sqlite://` or a
+/// `duckdb://` URI, into the path of the database file it names.
+///
+/// Accepted forms: `scheme:///abs/path/db.sqlite`, `scheme://rel/path` (relative to the
+/// working directory), `scheme://:memory:` and `scheme::memory:`. Nothing else about a URI is
+/// honoured on purpose: credentials, a port, a query string and a fragment are refused rather
+/// than silently dropped, and so is an engine's own `file:` URI syntax. The parameters of such
+/// a URI (SQLite's `vfs`, `mode`, `cache`, `immutable`, ...) decide how a file is opened, and
+/// DuckDB opens whatever file a path names, so none of them may reach an engine through a
+/// profile.
+///
+/// The path comes back as `database`; `host` is the fixed placeholder `"local"`, and the TLS
+/// mode is `Disable` because nothing travels over a network.
+fn parse_file_uri(driver: DriverKind, raw_uri: &str) -> Result<ParsedUriMetadata> {
+    let (scheme, help, engine) = file_uri_words(driver);
+    let uri = raw_uri.trim();
+    let (given, rest) = uri
+        .split_once(':')
+        .ok_or_else(|| QdxError::InvalidUri(help.into()))?;
+    if !given.eq_ignore_ascii_case(scheme) {
+        return Err(QdxError::InvalidUri(format!(
+            "expected {scheme}:// URI for {engine}, got {given}://"
+        )));
+    }
+
+    let path = if rest.eq_ignore_ascii_case(MEMORY_PATH) {
+        MEMORY_PATH.to_string()
+    } else if let Some(after_slashes) = rest.strip_prefix("//") {
+        if after_slashes.eq_ignore_ascii_case(MEMORY_PATH) {
+            MEMORY_PATH.to_string()
+        } else {
+            file_path_from_uri_tail(driver, after_slashes)?
+        }
+    } else {
+        return Err(QdxError::InvalidUri(help.into()));
+    };
+
+    Ok(ParsedUriMetadata {
+        host: "local".into(),
+        port: None,
+        database: Some(path),
+        username: None,
+        tls_mode: Some(TlsMode::Disable),
+    })
+}
+
+/// The database file named by what follows the `//` of a file URI: an absolute path
+/// (`scheme:///abs/path` keeps its leading slash), or a path relative to the working
+/// directory (`scheme://rel/path`, `scheme://./rel.db`). The text is read as exactly that, a
+/// file name, and never through the rules of a network URL: there a `?` or `#` would start a
+/// query or a fragment, an `@` in the first segment credentials, and a `:` in it a port
+/// (which would also drop the colon from the file name: `file:/tmp/x.db` reading back as
+/// `file/tmp/x.db`). Each of those is refused in the position a URL would give it a meaning.
+fn file_path_from_uri_tail(driver: DriverKind, tail: &str) -> Result<String> {
+    let (_, _, engine) = file_uri_words(driver);
+    let invalid = |detail: &str| QdxError::InvalidUri(format!("invalid {engine} URI: {detail}"));
+    if tail.contains('?') {
+        return Err(invalid(&format!(
+            "{engine} URIs carry no query parameters: the engine's own URI and configuration \
+             parameters are never passed through; give the plain path of the database file"
+        )));
+    }
+    if tail.contains('#') {
+        return Err(invalid(&format!("{engine} URIs carry no fragment")));
+    }
+    // Only the first segment of a relative path is where a URL would look for these; in an
+    // absolute path, and after the first slash, both are ordinary bytes of a file name.
+    let first_segment_end = tail.find('/').unwrap_or(tail.len());
+    if !tail.starts_with('/') {
+        let first_segment = &tail[..first_segment_end];
+        if first_segment.contains('@') {
+            return Err(invalid(&format!(
+                "{engine} URIs carry no credentials (user:password@ is not supported)"
+            )));
+        }
+        if first_segment.contains(':') {
+            return Err(invalid(&format!("{engine} URIs carry no port")));
+        }
+    }
+
+    // Spaces and non-ASCII bytes may arrive percent-encoded, as a URL would write them.
+    let path = percent_decode_strict(tail).map_err(|detail| invalid(&detail))?;
+    if path.is_empty() || path.ends_with('/') {
+        return Err(invalid("the URI names no database file"));
+    }
+    if path.bytes().any(|byte| byte == 0) {
+        return Err(invalid("the database path must not contain NUL bytes"));
+    }
+    if path
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return Err(invalid(
+            "URI filenames (`file:...`) are not supported; give the plain path of the database \
+             file",
+        ));
+    }
+    Ok(path)
+}
+
+/// Decodes the `%XX` escapes of `value`. A `%` that starts no escape is kept as written (the
+/// URL parser already accepted it); bytes that do not decode to valid UTF-8 are refused, since
+/// qdx could not carry such a file name in a profile.
+fn percent_decode_strict(value: &str) -> std::result::Result<String, String> {
+    if !value.contains('%') {
+        return Ok(value.to_string());
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes.get(i..i + 3) {
+            Some([b'%', hi, lo]) => match (sqlite_hex_digit(*hi), sqlite_hex_digit(*lo)) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            _ => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| "the database path does not decode to valid UTF-8".to_string())
+}
+
+fn sqlite_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+/// The `sqlite://` URI naming the database file `path`; see [`build_file_uri`].
+fn build_sqlite_uri(path: &str) -> Result<SecretString> {
+    build_file_uri(DriverKind::Sqlite, path)
+}
+
+/// The URI of a file-based driver that names the database file `path`, whatever form it takes
+/// (absolute, relative, or `:memory:`). The URI is parsed again before it is returned, so a
+/// path that would not survive the round trip (`?`, `#`, a `:` or `@` in the first segment of
+/// a relative path, a leading `file:` ...) is refused here instead of naming a different file
+/// than the one asked for.
+fn build_file_uri(driver: DriverKind, path: &str) -> Result<SecretString> {
+    let (scheme, _, _) = file_uri_words(driver);
+    let uri = format!("{scheme}://{path}");
+    match parse_file_uri(driver, &uri) {
+        Ok(parsed) if parsed.database.as_deref() == Some(path) => Ok(SecretString::new(uri)),
+        _ => Err(QdxError::InvalidUri(format!(
+            "the database path {path:?} cannot be written as a {scheme}:// URI: use an absolute \
+             path, a plain relative path, or :memory:"
+        ))),
+    }
+}
+
+/// The name DuckDB gives the database a stored path names: `memory` for the in-memory
+/// database, otherwise the file name without its last extension (`/data/probe.duckdb` is the
+/// database `probe`), which is what `duckdb_databases()` lists it under.
+fn duckdb_database_name(path: &str) -> String {
+    if path.eq_ignore_ascii_case(MEMORY_PATH) {
+        return "memory".to_string();
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    match file.rsplit_once('.') {
+        // A dot file (`.db`) or a bare dot has no extension to strip.
+        Some((stem, _)) if !stem.is_empty() && !stem.starts_with('.') => stem.to_string(),
+        _ => file.to_string(),
+    }
+}
+
 /// Canonical query pair that makes a connection URI carry `tls_mode` for `driver`:
-/// `sslmode=<mode>` for PostgreSQL and `tls=true|false` for MongoDB. MongoDB `Prefer` has no
-/// canonical pair (returns `None`), so existing `tls`/`ssl` pairs are kept as saved.
+/// `sslmode=<mode>` for PostgreSQL, `ssl-mode=<mode>` for MySQL and MariaDB (the parameter
+/// their own tools use), and `tls=true|false` for MongoDB. MongoDB `Prefer` has no canonical
+/// pair (returns `None`), so existing `tls`/`ssl` pairs are kept as saved. A Redis or
+/// ClickHouse URI carries the mode in its scheme instead, so it never gets a pair, and a
+/// file-based driver has no transport to encrypt at all.
 fn tls_query_pair(driver: DriverKind, tls_mode: TlsMode) -> Option<(&'static str, &'static str)> {
     match (driver, tls_mode) {
         (DriverKind::Postgres, mode) => Some(("sslmode", mode.as_str())),
+        (DriverKind::Mysql | DriverKind::MariaDb, mode) => Some(("ssl-mode", mode.as_str())),
         (DriverKind::Mongo, TlsMode::Disable) => Some(("tls", "false")),
         (DriverKind::Mongo, TlsMode::Require | TlsMode::VerifyFull) => Some(("tls", "true")),
-        (DriverKind::Mongo, TlsMode::Prefer) => None,
+        (DriverKind::Mongo, TlsMode::Prefer)
+        | (DriverKind::Redis | DriverKind::Sqlite | DriverKind::ClickHouse | DriverKind::DuckDb, _) => {
+            None
+        }
     }
 }
 
@@ -487,19 +889,70 @@ fn tls_query_pair(driver: DriverKind, tls_mode: TlsMode) -> Option<(&'static str
 /// owned by [`TlsMode`] instead of being preserved. Certificate parameters such as
 /// `sslrootcert`, `sslcert`, `sslkey` or `tlsCAFile` are never matched.
 fn is_tls_mode_query_key(driver: DriverKind, key: &str) -> bool {
+    let libpq_hint = ["sslmode", "ssl-mode", "ssl_mode"]
+        .iter()
+        .any(|known| key.eq_ignore_ascii_case(known));
+    let tls_hint = key.eq_ignore_ascii_case("tls") || key.eq_ignore_ascii_case("ssl");
     match driver {
-        DriverKind::Postgres => ["sslmode", "ssl-mode", "ssl_mode"]
-            .iter()
-            .any(|known| key.eq_ignore_ascii_case(known)),
-        DriverKind::Mongo => key.eq_ignore_ascii_case("tls") || key.eq_ignore_ascii_case("ssl"),
+        DriverKind::Postgres => libpq_hint,
+        // A Redis URI is read with every hint; the mode is then written into its scheme and
+        // fragment, so the hints themselves are always dropped rather than left to disagree.
+        // A ClickHouse URI is read the same way: its mode is written into its scheme.
+        DriverKind::Redis | DriverKind::ClickHouse => libpq_hint || tls_hint,
+        // MySQL tools write `ssl-mode`, but `sslmode` and `tls` are read too, so all three
+        // belong to `TlsMode` and are replaced by the canonical pair.
+        DriverKind::Mysql | DriverKind::MariaDb => libpq_hint || tls_hint,
+        DriverKind::Mongo => tls_hint,
+        // A file-based URI has no query at all, so no key of one belongs to `TlsMode`.
+        DriverKind::Sqlite | DriverKind::DuckDb => false,
+    }
+}
+
+/// Makes a Redis URI carry `tls_mode` in its scheme and fragment: the scheme says whether the
+/// connection is encrypted and `#insecure` says whether the server certificate is verified.
+/// `Require` encrypts without authenticating the server (the usual self-signed deployment),
+/// `VerifyFull` verifies the certificate chain and host name, `Disable` is plaintext, and
+/// `valkey(s)://` is written back in its canonical `redis(s)://` form. `Prefer` keeps whatever
+/// the URI already says, as it does for every other parameter.
+fn rewrite_redis_tls(parsed: &mut Url, tls_mode: TlsMode) {
+    let (encrypted, fragment) = match tls_mode {
+        TlsMode::Prefer => return,
+        TlsMode::Disable => (false, None),
+        TlsMode::Require => (true, Some("insecure")),
+        TlsMode::VerifyFull => (true, None),
+    };
+    let _ = parsed.set_scheme(if encrypted { "rediss" } else { "redis" });
+    parsed.set_fragment(fragment);
+}
+
+/// Whether a Redis URI already carries `tls_mode` in its scheme and fragment, so that applying
+/// the mode again would only re-serialize it. The other drivers carry it in a query pair, which
+/// the caller looks for itself.
+fn redis_uri_carries_tls_mode(driver: DriverKind, parsed: &Url, tls_mode: TlsMode) -> bool {
+    if driver != DriverKind::Redis {
+        return true;
+    }
+    let encrypted = redis_scheme_uses_tls(&parsed.scheme().to_ascii_lowercase());
+    match tls_mode {
+        TlsMode::Prefer => true,
+        TlsMode::Disable => !encrypted && parsed.fragment().is_none(),
+        TlsMode::Require => encrypted && parsed.fragment() == Some("insecure"),
+        TlsMode::VerifyFull => encrypted && parsed.fragment().is_none(),
     }
 }
 
 /// Rewrites the query of `parsed` so the URI carries `tls_mode` for `driver`: every non-TLS
 /// pair is kept in order, existing TLS mode pairs are dropped and the canonical pair from
 /// [`tls_query_pair`] is appended. `(MongoDB, Prefer)` has no canonical pair, so its existing
-/// `tls`/`ssl` pairs are kept rather than silently adding or removing TLS.
+/// `tls`/`ssl` pairs are kept rather than silently adding or removing TLS. A Redis URI has no
+/// pair at all (its scheme and fragment are rewritten instead), and neither has a ClickHouse
+/// URI (its scheme is rewritten instead). MySQL and MariaDB have a pair for every mode.
 fn rewrite_tls_query(driver: DriverKind, parsed: &mut Url, tls_mode: TlsMode) {
+    match driver {
+        DriverKind::Redis => rewrite_redis_tls(parsed, tls_mode),
+        DriverKind::ClickHouse => rewrite_clickhouse_tls(parsed, tls_mode),
+        _ => {}
+    }
     let keep_tls_pairs = matches!((driver, tls_mode), (DriverKind::Mongo, TlsMode::Prefer));
     let preserved_pairs: Vec<(String, String)> = parsed
         .query_pairs()
@@ -523,20 +976,25 @@ fn rewrite_tls_query(driver: DriverKind, parsed: &mut Url, tls_mode: TlsMode) {
 }
 
 /// Normalizes a connection URI so the driver's own URI parsing always agrees with `tls_mode`
-/// (`sslmode=<mode>` for PostgreSQL, `tls=true|false` for MongoDB) while every other query
-/// parameter (certificate paths, `channel_binding`, `authSource`, `replicaSet`, ...) is
-/// preserved. A URI that cannot be parsed is returned unchanged (trimmed).
+/// (`sslmode=<mode>` for PostgreSQL, `tls=true|false` for MongoDB, the scheme and `#insecure`
+/// fragment for Redis, the `clickhouse:` / `clickhouses:` scheme for ClickHouse,
+/// `ssl-mode=<mode>` for MySQL and MariaDB) while every
+/// other query parameter (certificate paths, `channel_binding`, `authSource`, `replicaSet`,
+/// ...) is preserved. A URI that cannot be parsed is returned unchanged (trimmed).
 fn apply_tls_mode_to_uri(driver: DriverKind, uri: &str, tls_mode: TlsMode) -> SecretString {
     let trimmed = uri.trim();
     let Ok(mut parsed) = Url::parse(trimmed) else {
         return SecretString::new(trimmed.to_string());
     };
 
-    // Nothing to append and no TLS pair present: the URI is already normalized, keep it verbatim.
+    // Nothing to append, no TLS pair present, and the scheme already right: the URI is
+    // normalized, keep it verbatim.
     if tls_query_pair(driver, tls_mode).is_none()
         && !parsed
             .query_pairs()
             .any(|(k, _)| is_tls_mode_query_key(driver, &k))
+        && redis_uri_carries_tls_mode(driver, &parsed, tls_mode)
+        && clickhouse_uri_carries_tls_mode(driver, &parsed, tls_mode)
     {
         return SecretString::new(trimmed.to_string());
     }
@@ -545,7 +1003,51 @@ fn apply_tls_mode_to_uri(driver: DriverKind, uri: &str, tls_mode: TlsMode) -> Se
     SecretString::new(parsed.to_string())
 }
 
+/// Makes a ClickHouse URI carry `tls_mode` in its scheme, within the family it is written
+/// in: `Require` and `VerifyFull` encrypt (`clickhouses://`, or `https://` for a URI written
+/// as HTTP(S)), `Disable` is plaintext (`clickhouse://` / `http://`), and `Prefer` keeps
+/// whatever the URI already says. Whether the server certificate is verified is read from the
+/// profile's mode by the driver, never from the URI.
+fn rewrite_clickhouse_tls(parsed: &mut Url, tls_mode: TlsMode) {
+    let encrypted = match tls_mode {
+        TlsMode::Prefer => return,
+        TlsMode::Disable => false,
+        TlsMode::Require | TlsMode::VerifyFull => true,
+    };
+    let current = parsed.scheme().to_ascii_lowercase();
+    let base = if current == "http" || current == "https" {
+        "http"
+    } else {
+        "clickhouse"
+    };
+    let scheme = if encrypted {
+        format!("{base}s")
+    } else {
+        base.to_string()
+    };
+    let _ = parsed.set_scheme(&scheme);
+}
+
+/// Whether a ClickHouse URI already carries `tls_mode` in its scheme, so that applying the
+/// mode again would only re-serialize it (see [`rewrite_clickhouse_tls`]). The other drivers
+/// carry it in a query pair, which the caller looks for itself.
+fn clickhouse_uri_carries_tls_mode(driver: DriverKind, parsed: &Url, tls_mode: TlsMode) -> bool {
+    if driver != DriverKind::ClickHouse {
+        return true;
+    }
+    let encrypted = clickhouse_scheme_uses_tls(&parsed.scheme().to_ascii_lowercase());
+    match tls_mode {
+        TlsMode::Prefer => true,
+        TlsMode::Disable => !encrypted,
+        TlsMode::Require | TlsMode::VerifyFull => encrypted,
+    }
+}
+
 /// Builds a connection URI from individual form fields for local testing or keychain storage.
+///
+/// A file-based driver needs nothing but the database path: it is read from `database`, or
+/// from `host` when the form kept it there (`"local"` being the placeholder a parsed URI
+/// stores, never a file name), and host, port, credentials and TLS play no part.
 pub fn build_uri_from_fields(
     driver: DriverKind,
     host: &str,
@@ -555,14 +1057,43 @@ pub fn build_uri_from_fields(
     password: Option<&str>,
     tls_mode: TlsMode,
 ) -> Result<SecretString> {
+    if driver.is_file_based() {
+        let path = database
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .or_else(|| Some(host.trim()))
+            .filter(|path| !path.is_empty() && *path != "local")
+            .ok_or_else(|| QdxError::InvalidUri("database path must not be empty".into()))?;
+        return build_file_uri(driver, path);
+    }
+
     let host = host.trim();
     if host.is_empty() {
         return Err(QdxError::InvalidUri("host must not be empty".into()));
     }
 
-    let scheme = match driver {
-        DriverKind::Postgres => "postgres",
-        DriverKind::Mongo => "mongodb",
+    // A Redis URI says nothing about TLS in a query pair: `rediss://` encrypts and `#insecure`
+    // skips certificate verification, so both come straight from `tls_mode`.
+    let (scheme, fragment) = match driver {
+        DriverKind::Postgres => ("postgres", None),
+        DriverKind::Mongo => ("mongodb", None),
+        DriverKind::Redis => match tls_mode {
+            TlsMode::Require => ("rediss", Some("insecure")),
+            TlsMode::VerifyFull => ("rediss", None),
+            TlsMode::Prefer | TlsMode::Disable => ("redis", None),
+        },
+        // A ClickHouse URI is built in its own scheme: `clickhouses://` encrypts, and the
+        // profile's mode says whether the certificate is verified.
+        DriverKind::ClickHouse => match tls_mode {
+            TlsMode::Require | TlsMode::VerifyFull => ("clickhouses", None),
+            TlsMode::Prefer | TlsMode::Disable => ("clickhouse", None),
+        },
+        // A MySQL URI is written in `mysql://`, a MariaDB URI in its own `mariadb://`. Both
+        // keep their profile's TLS mode in a query pair, so the scheme never changes with it.
+        DriverKind::Mysql => ("mysql", None),
+        DriverKind::MariaDb => ("mariadb", None),
+        // Never reached: a file-based driver built its URI from the path alone above.
+        DriverKind::Sqlite | DriverKind::DuckDb => ("sqlite", None),
     };
 
     let mut url = Url::parse(&format!("{scheme}://{host}"))
@@ -576,14 +1107,22 @@ pub fn build_uri_from_fields(
     if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
         url.set_username(user)
             .map_err(|()| QdxError::InvalidUri("invalid username".into()))?;
-        if let Some(pass) = password.filter(|p| !p.is_empty()) {
-            url.set_password(Some(pass))
-                .map_err(|()| QdxError::InvalidUri("invalid password".into()))?;
-        }
+    }
+    // Redis authenticates with a password alone (`redis://:password@host`) more often than
+    // with a username, so for it the password is kept even when the username is blank.
+    if let Some(pass) = password.filter(|p| !p.is_empty())
+        && (driver == DriverKind::Redis || !url.username().is_empty())
+    {
+        url.set_password(Some(pass))
+            .map_err(|()| QdxError::InvalidUri("invalid password".into()))?;
     }
 
     if let Some(db) = database.map(str::trim).filter(|d| !d.is_empty()) {
         url.set_path(&format!("/{db}"));
+    }
+
+    if let Some(fragment) = fragment {
+        url.set_fragment(Some(fragment));
     }
 
     if let Some((key, value)) = tls_query_pair(driver, tls_mode) {
@@ -595,6 +1134,12 @@ pub fn build_uri_from_fields(
 
 /// Rewrites the database path segment of a connection URI in memory while preserving
 /// host, port, credentials, TLS parameters, and (for MongoDB) authentication database.
+/// For Redis the segment is the numeric database index, and nothing but an index is accepted.
+/// A file-based driver has one database per URI: the override is the path of another file.
+/// `main` (the default schema every SQLite and DuckDB database has) names the database
+/// already connected to, and so does the name DuckDB gives that database (see
+/// [`duckdb_database_name`]), so that picking the one database a DuckDB file holds from a
+/// list of its databases opens that file again instead of a new one of the same name.
 pub fn with_uri_database(
     driver: DriverKind,
     raw_uri: &str,
@@ -606,6 +1151,33 @@ pub fn with_uri_database(
             "database name must not be empty".into(),
         ));
     }
+    if driver.is_file_based() {
+        let connected = parse_file_uri(driver, raw_uri)
+            .ok()
+            .and_then(|parsed| parsed.database)
+            .is_some_and(|path| {
+                db.eq_ignore_ascii_case("main")
+                    || (driver == DriverKind::DuckDb
+                        && db.eq_ignore_ascii_case(&duckdb_database_name(&path)))
+            });
+        if connected {
+            return Ok(SecretString::new(raw_uri.trim().to_string()));
+        }
+        return build_file_uri(driver, db);
+    }
+    // The override names a database index (`0`, `2`), never a name; it is written in canonical
+    // decimal form so `"0"` and `"007"` cannot pass as two different databases.
+    let db = match driver {
+        DriverKind::Redis => redis_database_index(&format!("/{db}"))?.unwrap_or_default(),
+        // The file-based arm returned above; reaching this far, the override is a plain name.
+        DriverKind::Postgres
+        | DriverKind::Mongo
+        | DriverKind::Sqlite
+        | DriverKind::DuckDb
+        | DriverKind::ClickHouse
+        | DriverKind::Mysql
+        | DriverKind::MariaDb => db.to_string(),
+    };
 
     let mut parsed =
         Url::parse(raw_uri.trim()).map_err(|err| QdxError::InvalidUri(err.to_string()))?;
@@ -633,7 +1205,7 @@ pub fn with_uri_database(
         .path_segments_mut()
         .map_err(|()| QdxError::InvalidUri("URI cannot carry a database path segment".into()))?
         .clear()
-        .push(db);
+        .push(&db);
 
     Ok(SecretString::new(parsed.to_string()))
 }
@@ -657,6 +1229,24 @@ pub fn update_uri_preserving_password(
     new_password: Option<&str>,
     tls_mode: TlsMode,
 ) -> Result<SecretString> {
+    if driver.is_file_based() {
+        // There are no parameters to preserve: the URI is the path. An empty path keeps the
+        // saved URI, as a blank password does for the other drivers.
+        return match database.map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => build_file_uri(driver, path),
+            None => {
+                let trimmed = existing_uri.trim();
+                if parse_file_uri(driver, trimmed).is_ok() {
+                    Ok(SecretString::new(trimmed.to_string()))
+                } else {
+                    Err(QdxError::InvalidUri(
+                        "database path must not be empty".into(),
+                    ))
+                }
+            }
+        };
+    }
+
     let trimmed_host = host.trim();
     if trimmed_host.is_empty() {
         return Err(QdxError::InvalidUri("host must not be empty".into()));
@@ -666,6 +1256,12 @@ pub fn update_uri_preserving_password(
     let scheme_matches = |scheme: &str| match driver {
         DriverKind::Postgres => scheme == "postgres" || scheme == "postgresql",
         DriverKind::Mongo => scheme == "mongodb" || scheme == "mongodb+srv",
+        DriverKind::Redis => is_redis_scheme(scheme),
+        DriverKind::ClickHouse => is_clickhouse_scheme(scheme),
+        DriverKind::Mysql | DriverKind::MariaDb => is_mysql_scheme(driver, scheme),
+        DriverKind::Sqlite | DriverKind::DuckDb => {
+            scheme.eq_ignore_ascii_case(file_uri_words(driver).0)
+        }
     };
     let Some(mut parsed) = Url::parse(existing_uri.trim())
         .ok()
@@ -706,7 +1302,19 @@ pub fn update_uri_preserving_password(
         }
         None => {
             let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
+            // A Redis password stands on its own (`redis://:password@host`), so a blank
+            // username keeps the saved one and a new one still replaces it.
+            match (driver, new_password) {
+                (DriverKind::Redis, Some(pw)) => {
+                    parsed
+                        .set_password(Some(pw))
+                        .map_err(|()| QdxError::InvalidUri("invalid password".into()))?;
+                }
+                (DriverKind::Redis, None) => {}
+                _ => {
+                    let _ = parsed.set_password(None);
+                }
+            }
         }
     }
 
@@ -912,11 +1520,16 @@ impl ProfileStore {
             .get(&req.name)
             .map_or(now, |existing| existing.created_at);
         let readonly = req.readonly.unwrap_or(req.env == EnvironmentTag::Prod);
-        // Explicit request flag > URI parameter > fail-closed environment default.
-        let tls_mode = req
-            .tls_mode
-            .or(parsed.tls_mode)
-            .unwrap_or_else(|| TlsMode::default_for_env(req.env));
+        // Explicit request flag > URI parameter > fail-closed environment default. A
+        // file-based driver reads a local file: there is no transport to encrypt, so no flag
+        // or environment can give it a TLS mode.
+        let tls_mode = if req.driver.is_file_based() {
+            TlsMode::Disable
+        } else {
+            req.tls_mode
+                .or(parsed.tls_mode)
+                .unwrap_or_else(|| TlsMode::default_for_env(req.env))
+        };
         // The drivers take the TLS decision from the URI, so make it carry the effective mode.
         let secret_uri = apply_tls_mode_to_uri(req.driver, req.uri.expose(), tls_mode);
 
@@ -983,11 +1596,15 @@ impl ProfileStore {
             return Err(QdxError::ProfileAlreadyExists(req.name));
         }
 
-        // Explicit request flag > URI parameter > fail-closed environment default.
-        let tls_mode = req
-            .tls_mode
-            .or(parsed.tls_mode)
-            .unwrap_or_else(|| TlsMode::default_for_env(req.env));
+        // Explicit request flag > URI parameter > fail-closed environment default, except
+        // for a file-based driver, which never has a TLS mode.
+        let tls_mode = if req.driver.is_file_based() {
+            TlsMode::Disable
+        } else {
+            req.tls_mode
+                .or(parsed.tls_mode)
+                .unwrap_or_else(|| TlsMode::default_for_env(req.env))
+        };
         // The drivers take the TLS decision from the URI, so make it carry the effective mode.
         let secret_uri = apply_tls_mode_to_uri(req.driver, req.uri.expose(), tls_mode);
 
@@ -2167,6 +2784,1447 @@ updated_at = "2026-01-01T00:00:00Z"
         assert_eq!(
             stored_uri(&store, "dev-pg"),
             "postgres://dev:dev_pw@dev.internal:5432/app?sslmode=prefer"
+        );
+    }
+
+    #[test]
+    fn redis_driver_kind_aliases_and_catalog_entry() {
+        for alias in ["redis", "VALKEY", " dragonfly "] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::Redis,
+                "{alias}"
+            );
+        }
+        assert!("rediss".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::Redis.as_str(), "redis");
+        assert_eq!(DriverKind::Redis.to_string(), "redis");
+        assert_eq!(DriverKind::Redis.display_name(), "Redis");
+        assert_eq!(DriverKind::Redis.default_port(), 6379);
+        // The stored manifest and the remote API both use the lowercase name.
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            driver: DriverKind,
+        }
+        assert_eq!(
+            toml::from_str::<Manifest>("driver = \"redis\"")
+                .unwrap()
+                .driver,
+            DriverKind::Redis
+        );
+        assert_eq!(
+            serde_json::to_value(DriverKind::Redis).unwrap(),
+            serde_json::json!("redis")
+        );
+
+        let redis = driver_catalog()
+            .iter()
+            .find(|d| d.id == "redis")
+            .expect("redis catalog slot");
+        assert_eq!(redis.driver_kind, Some(DriverKind::Redis));
+        assert!(redis.is_active());
+        assert_eq!(redis.svg_asset_path, "drivers/redis.svg");
+    }
+
+    #[test]
+    fn duckdb_driver_kind_aliases_and_catalog_entry() {
+        for alias in ["duckdb", "DUCK", " DuckDB "] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::DuckDb,
+                "{alias}"
+            );
+        }
+        assert!("duck".parse::<DriverKind>().is_ok());
+        assert!("duckdbx".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::DuckDb.as_str(), "duckdb");
+        assert_eq!(DriverKind::DuckDb.to_string(), "duckdb");
+        assert_eq!(DriverKind::DuckDb.display_name(), "DuckDB");
+        assert_eq!(DriverKind::DuckDb.default_port(), 0);
+        // A file-based driver like SQLite; every server driver still answers false.
+        assert!(DriverKind::DuckDb.is_file_based());
+        for server in [
+            DriverKind::Postgres,
+            DriverKind::Mongo,
+            DriverKind::Redis,
+            DriverKind::ClickHouse,
+            DriverKind::Mysql,
+            DriverKind::MariaDb,
+        ] {
+            assert!(!server.is_file_based(), "{server}");
+        }
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            driver: DriverKind,
+        }
+        assert_eq!(
+            toml::from_str::<Manifest>("driver = \"duckdb\"").unwrap().driver,
+            DriverKind::DuckDb
+        );
+        assert_eq!(
+            serde_json::to_value(DriverKind::DuckDb).unwrap(),
+            serde_json::json!("duckdb")
+        );
+        let duckdb = driver_catalog()
+            .iter()
+            .find(|d| d.id == "duckdb")
+            .expect("duckdb catalog slot");
+        assert_eq!(duckdb.driver_kind, Some(DriverKind::DuckDb));
+        assert!(duckdb.is_active());
+        assert_eq!(duckdb.uri_scheme, "duckdb://");
+        assert_eq!(duckdb.default_port, None);
+        assert_eq!(duckdb.svg_asset_path, "drivers/duckdb.svg");
+        // Every slot of the catalog is an active driver now.
+        assert!(driver_catalog().iter().all(|entry| entry.is_active()));
+    }
+
+    #[test]
+    fn a_duckdb_uri_is_read_like_a_sqlite_uri() {
+        for (uri, path) in [
+            ("duckdb:///abs/app.duckdb", "/abs/app.duckdb"),
+            ("duckdb://rel/app.duckdb", "rel/app.duckdb"),
+            ("duckdb://./app.duckdb", "./app.duckdb"),
+            ("duckdb://:memory:", ":memory:"),
+            ("duckdb::memory:", ":memory:"),
+            (" duckdb:///My%20Folder/caf%C3%A9.db ", "/My Folder/café.db"),
+            ("DUCKDB:///App.duckdb", "/App.duckdb"),
+        ] {
+            let parsed = parse_connection_uri(DriverKind::DuckDb, uri).unwrap();
+            assert_eq!(parsed.database.as_deref(), Some(path), "{uri}");
+            assert_eq!(parsed.host, "local", "{uri}");
+            assert_eq!(parsed.port, None, "{uri}");
+            assert_eq!(parsed.tls_mode, Some(TlsMode::Disable), "{uri}");
+        }
+        // The same strictness as a SQLite URI: no credentials, port, query or fragment, no
+        // `file:` form, and no NUL; and it is read with its own scheme, never SQLite's.
+        for (uri, refused_by) in [
+            ("sqlite:///app.db", "expected duckdb:// URI for DuckDB"),
+            ("duckdb://", "names no database file"),
+            ("duckdb:", "expected duckdb:///path/to/database.duckdb, duckdb://relative/path"),
+            ("duckdb://user:pw@host/p", "carry no credentials"),
+            ("duckdb://host:123/x", "carry no port"),
+            ("duckdb:///tmp/x.db?access_mode=read_write", "carry no query parameters"),
+            ("duckdb:///tmp/x.db#frag", "carry no fragment"),
+            ("duckdb:///tmp/%ff.db", "valid UTF-8"),
+            ("duckdb:///tmp/x\0.db", "NUL"),
+            ("duckdb://file:/tmp/x.db", "carry no port"),
+            ("duckdb:///tmp/a\0b", "NUL"),
+        ] {
+            let err = parse_connection_uri(DriverKind::DuckDb, uri)
+                .err()
+                .unwrap_or_else(|| panic!("{uri} went through"));
+            assert!(err.to_string().contains(refused_by), "{uri}: {err}");
+        }
+        for (path, uri) in [
+            ("/abs/path/db.duckdb", "duckdb:///abs/path/db.duckdb"),
+            ("./rel.duckdb", "duckdb://./rel.duckdb"),
+            (":memory:", "duckdb://:memory:"),
+        ] {
+            assert_eq!(
+                build_uri_from_fields(DriverKind::DuckDb, "local", None, Some(path), None, None, TlsMode::Require)
+                    .unwrap()
+                    .expose(),
+                uri
+            );
+            // Host, port, credentials and TLS play no part for a file-based driver.
+            assert_eq!(
+                build_uri_from_fields(DriverKind::DuckDb, "db.internal", Some(9999), Some(path), Some("u"), Some("pw"), TlsMode::VerifyFull)
+                    .unwrap()
+                    .expose(),
+                uri
+            );
+        }
+        // A database override names the file already connected to, or another file.
+        let original = "duckdb:///abs/path/probe.duckdb";
+        for same in ["main", "MAIN", "probe", "Probe"] {
+            assert_eq!(
+                with_uri_database(DriverKind::DuckDb, original, same)
+                    .unwrap()
+                    .expose(),
+                original,
+                "{same}"
+            );
+        }
+        assert_eq!(
+            with_uri_database(DriverKind::DuckDb, original, "/other/x.duckdb")
+                .unwrap()
+                .expose(),
+            "duckdb:///other/x.duckdb"
+        );
+        assert_eq!(
+            with_uri_database(DriverKind::DuckDb, "duckdb://:memory:", "memory")
+                .unwrap()
+                .expose(),
+            "duckdb://:memory:"
+        );
+        assert!(with_uri_database(DriverKind::DuckDb, original, "/other/x.db?vfs=1").is_err());
+        assert_eq!(
+            update_uri_preserving_password(DriverKind::DuckDb, original, "", None, None, None, None, TlsMode::Disable)
+                .unwrap()
+                .expose(),
+            original
+        );
+        assert_eq!(
+            update_uri_preserving_password(DriverKind::DuckDb, original, "", None, Some(":memory:"), None, None, TlsMode::Disable)
+                .unwrap()
+                .expose(),
+            "duckdb://:memory:"
+        );
+        assert_eq!(duckdb_database_name("/data/probe.duckdb"), "probe");
+        assert_eq!(duckdb_database_name("/data/archive.db"), "archive");
+        assert_eq!(duckdb_database_name("x.y.duckdb"), "x.y");
+        assert_eq!(duckdb_database_name(":memory:"), "memory");
+    }
+
+    #[test]
+    fn sqlite_driver_kind_aliases_and_catalog_entry() {
+        for alias in ["sqlite", "SQLITE3", " sqlite "] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::Sqlite,
+                "{alias}"
+            );
+        }
+        assert!("sqlitedb".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::Sqlite.as_str(), "sqlite");
+        assert_eq!(DriverKind::Sqlite.to_string(), "sqlite");
+        assert_eq!(DriverKind::Sqlite.display_name(), "SQLite");
+        assert_eq!(DriverKind::Sqlite.default_port(), 0);
+        // Only the file-based drivers answer true: the others still connect to a server.
+        assert!(DriverKind::Sqlite.is_file_based());
+        for server in [DriverKind::Postgres, DriverKind::Mongo, DriverKind::Redis] {
+            assert!(!server.is_file_based(), "{server}");
+        }
+        // The stored manifest and the remote API both use the lowercase name.
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            driver: DriverKind,
+        }
+        assert_eq!(
+            toml::from_str::<Manifest>("driver = \"sqlite\"")
+                .unwrap()
+                .driver,
+            DriverKind::Sqlite
+        );
+        assert_eq!(
+            serde_json::to_value(DriverKind::Sqlite).unwrap(),
+            serde_json::json!("sqlite")
+        );
+
+        let sqlite = driver_catalog()
+            .iter()
+            .find(|d| d.id == "sqlite")
+            .expect("sqlite catalog slot");
+        assert_eq!(sqlite.driver_kind, Some(DriverKind::Sqlite));
+        assert!(sqlite.is_active());
+        assert_eq!(sqlite.uri_scheme, "sqlite://");
+        assert_eq!(sqlite.default_port, None);
+        assert_eq!(sqlite.svg_asset_path, "drivers/sqlite.svg");
+    }
+
+    #[test]
+    fn mysql_and_mariadb_driver_kinds_aliases_and_catalog_entries() {
+        for alias in ["mysql", "MySQL ", " MYSQL"] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::Mysql,
+                "{alias}"
+            );
+        }
+        for alias in ["mariadb", "maria", " MariaDB "] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::MariaDb,
+                "{alias}"
+            );
+        }
+        assert!("maria2".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::Mysql.as_str(), "mysql");
+        assert_eq!(DriverKind::Mysql.display_name(), "MySQL");
+        assert_eq!(DriverKind::MariaDb.as_str(), "mariadb");
+        assert_eq!(DriverKind::MariaDb.display_name(), "MariaDB");
+        assert_eq!(DriverKind::Mysql.default_port(), 3306);
+        assert_eq!(DriverKind::MariaDb.default_port(), 3306);
+        assert!(!DriverKind::Mysql.is_file_based());
+        assert!(!DriverKind::MariaDb.is_file_based());
+        assert_eq!(
+            serde_json::to_value(DriverKind::Mysql).unwrap(),
+            serde_json::json!("mysql")
+        );
+        assert_eq!(
+            serde_json::to_value(DriverKind::MariaDb).unwrap(),
+            serde_json::json!("mariadb")
+        );
+
+        for (id, kind, scheme) in [
+            ("mysql", DriverKind::Mysql, "mysql://"),
+            ("mariadb", DriverKind::MariaDb, "mariadb://"),
+        ] {
+            let entry = driver_catalog()
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("{id} catalog slot"));
+            assert_eq!(entry.driver_kind, Some(kind));
+            assert!(entry.is_active(), "{id}");
+            assert_eq!(entry.uri_scheme, scheme);
+            assert_eq!(entry.default_port, Some(3306));
+            assert_eq!(entry.svg_asset_path, format!("drivers/{id}.svg"));
+        }
+    }
+
+    #[test]
+    fn parse_connection_uri_reads_mysql_and_mariadb_hosts_databases_and_schemes() {
+        for driver in [DriverKind::Mysql, DriverKind::MariaDb] {
+            let parsed = parse_connection_uri(driver, "mysql://db.internal:3307/shop").unwrap();
+            assert_eq!(parsed.host, "db.internal");
+            assert_eq!(parsed.port, Some(3307));
+            assert_eq!(parsed.database.as_deref(), Some("shop"));
+            assert_eq!(parsed.username, None);
+            assert_eq!(parsed.tls_mode, None);
+            // Percent-decoded credentials, and the TLS mode from any of the three spellings.
+            let parsed = parse_connection_uri(
+                driver,
+                "mysql://root:p%40ss@db.internal/shop?ssl-mode=verify-full",
+            )
+            .unwrap();
+            assert_eq!(parsed.username.as_deref(), Some("root"));
+            assert_eq!(parsed.tls_mode, Some(TlsMode::VerifyFull));
+            assert_eq!(
+                parse_connection_uri(driver, "mysql://db.internal/shop?tls=unknown")
+                    .unwrap()
+                    .tls_mode,
+                None
+            );
+            for (query, mode) in [
+                ("sslmode=require", TlsMode::Require),
+                ("ssl-mode=prefer", TlsMode::Prefer),
+                ("ssl_mode=disable", TlsMode::Disable),
+                ("ssl-mode=verify-ca", TlsMode::VerifyFull),
+                ("ssl-mode=verify_full", TlsMode::VerifyFull),
+                ("tls=true", TlsMode::Require),
+                ("ssl=false", TlsMode::Disable),
+            ] {
+                let parsed =
+                    parse_connection_uri(driver, &format!("mysql://db.internal/shop?{query}"))
+                        .unwrap();
+                assert_eq!(parsed.tls_mode, Some(mode), "{query}");
+            }
+            // What says nothing usable leaves the mode unset, as it does for the others.
+            let parsed =
+                parse_connection_uri(driver, "mysql://db.internal?ssl-mode=bogus").unwrap();
+            assert_eq!(parsed.tls_mode, None);
+            // Both name an optional database, and nothing but a host will do.
+            assert_eq!(
+                parse_connection_uri(driver, "mysql://db.internal")
+                    .unwrap()
+                    .database,
+                None
+            );
+            assert!(parse_connection_uri(driver, "mysql:///shop").is_err());
+            assert!(parse_connection_uri(driver, "postgresql://db.internal/shop").is_err());
+        }
+        // MariaDB speaks the MySQL protocol, so a MariaDB profile also takes the `mysql://`
+        // URI every tool writes for it; a MySQL profile keeps to its own scheme.
+        assert!(parse_connection_uri(DriverKind::MariaDb, "mariadb://db.internal/shop").is_ok());
+        assert!(parse_connection_uri(DriverKind::MariaDb, "MARIADB://db.internal/shop").is_ok());
+        let err =
+            parse_connection_uri(DriverKind::Mysql, "mariadb://db.internal/shop").unwrap_err();
+        assert!(err.to_string().contains("expected mysql:// URI"), "{err}");
+        let err =
+            parse_connection_uri(DriverKind::MariaDb, "mariadbs://db.internal/shop").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected mariadb:// or mysql:// URI"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn mysql_tls_mode_is_carried_in_a_query_pair() {
+        for driver in [DriverKind::Mysql, DriverKind::MariaDb] {
+            let scheme = driver.as_str();
+            for (uri, mode, expected) in [
+                (None, TlsMode::Disable, "?ssl-mode=disable"),
+                (None, TlsMode::Prefer, "?ssl-mode=prefer"),
+                (None, TlsMode::Require, "?ssl-mode=require"),
+                (None, TlsMode::VerifyFull, "?ssl-mode=verify-full"),
+                // The other spellings of the mode belong to `TlsMode` too, and are replaced.
+                (
+                    Some("?sslmode=require"),
+                    TlsMode::Disable,
+                    "?ssl-mode=disable",
+                ),
+                (
+                    Some("?ssl-mode=disable"),
+                    TlsMode::VerifyFull,
+                    "?ssl-mode=verify-full",
+                ),
+                (Some("?tls=true"), TlsMode::Disable, "?ssl-mode=disable"),
+            ] {
+                let full = format!("{scheme}://host/db{}", uri.unwrap_or_default());
+                let normalized = apply_tls_mode_to_uri(driver, &full, mode)
+                    .expose()
+                    .to_string();
+                assert_eq!(
+                    normalized,
+                    format!("{scheme}://host/db{expected}"),
+                    "{full}"
+                );
+                // Applying the mode again leaves the normalized URI as it is.
+                assert_eq!(
+                    apply_tls_mode_to_uri(driver, &normalized, mode).expose(),
+                    normalized
+                );
+            }
+            // Every other parameter is preserved, in order, before the canonical pair.
+            assert_eq!(
+                apply_tls_mode_to_uri(
+                    driver,
+                    &format!(
+                        "{scheme}://root:pw@host:3307/a?charset=utf8mb4&tls=true&connect_timeout=5"
+                    ),
+                    TlsMode::VerifyFull
+                )
+                .expose(),
+                format!(
+                    "{scheme}://root:pw@host:3307/a?charset=utf8mb4&connect_timeout=5&ssl-mode=verify-full"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_uris_are_built_and_rewritten_in_their_own_scheme() {
+        for (driver, scheme) in [
+            (DriverKind::Mysql, "mysql"),
+            (DriverKind::MariaDb, "mariadb"),
+        ] {
+            assert_eq!(
+                build_uri_from_fields(
+                    driver,
+                    " h ",
+                    None,
+                    Some("app"),
+                    None,
+                    None,
+                    TlsMode::Require
+                )
+                .unwrap()
+                .expose(),
+                format!("{scheme}://h/app?ssl-mode=require")
+            );
+            assert_eq!(
+                build_uri_from_fields(
+                    driver,
+                    "db.internal",
+                    Some(3307),
+                    Some("shop"),
+                    Some("root"),
+                    Some("p@ss"),
+                    TlsMode::VerifyFull
+                )
+                .unwrap()
+                .expose(),
+                format!("{scheme}://root:p%40ss@db.internal:3307/shop?ssl-mode=verify-full")
+            );
+            assert!(
+                build_uri_from_fields(driver, "  ", None, None, None, None, TlsMode::Prefer)
+                    .is_err()
+            );
+
+            let stored =
+                format!("{scheme}://root:pw@old.internal:3306/a?charset=utf8mb4&sslmode=require");
+            // The database is swapped and everything else, the TLS pair included, survives.
+            assert_eq!(
+                with_uri_database(driver, &stored, " shop ")
+                    .unwrap()
+                    .expose(),
+                format!(
+                    "{scheme}://root:pw@old.internal:3306/shop?charset=utf8mb4&sslmode=require"
+                )
+            );
+            assert!(with_uri_database(driver, &stored, "  ").is_err());
+
+            // Edited fields are applied to the saved URI, the saved password is kept when no
+            // new one is given, and the profile's TLS mode replaces whatever pair was there.
+            assert_eq!(
+                update_uri_preserving_password(
+                    driver,
+                    &stored,
+                    "new.internal",
+                    Some(3307),
+                    Some("b"),
+                    Some("root"),
+                    None,
+                    TlsMode::Disable,
+                )
+                .unwrap()
+                .expose(),
+                format!("{scheme}://root:pw@new.internal:3307/b?charset=utf8mb4&ssl-mode=disable")
+            );
+            assert_eq!(
+                update_uri_preserving_password(
+                    driver,
+                    &stored,
+                    "new.internal",
+                    None,
+                    Some("b"),
+                    Some("root"),
+                    Some("n3w"),
+                    TlsMode::Require,
+                )
+                .unwrap()
+                .expose(),
+                // A blank port drops the port, as it does for every other driver.
+                format!("{scheme}://root:n3w@new.internal/b?charset=utf8mb4&ssl-mode=require")
+            );
+            // A saved URI of the other kind is not edited: the URI is rebuilt from the fields.
+            let other = format!(
+                "{}://root:pw@old.internal:3306/a",
+                if driver == DriverKind::Mysql {
+                    "mariadb"
+                } else {
+                    "postgresql"
+                }
+            );
+            assert_eq!(
+                update_uri_preserving_password(
+                    driver,
+                    &other,
+                    "new.internal",
+                    None,
+                    Some("b"),
+                    Some("root"),
+                    None,
+                    TlsMode::Prefer,
+                )
+                .unwrap()
+                .expose(),
+                format!("{scheme}://root@new.internal/b?ssl-mode=prefer")
+            );
+        }
+    }
+
+    #[test]
+    fn clickhouse_driver_kind_aliases_and_catalog_entry() {
+        for alias in ["clickhouse", "CH", " ClickHouse "] {
+            assert_eq!(
+                alias.parse::<DriverKind>().unwrap(),
+                DriverKind::ClickHouse,
+                "{alias}"
+            );
+        }
+        assert!("click".parse::<DriverKind>().is_err());
+        assert_eq!(DriverKind::ClickHouse.as_str(), "clickhouse");
+        assert_eq!(DriverKind::ClickHouse.display_name(), "ClickHouse");
+        // The HTTP port, which is the one the driver speaks.
+        assert_eq!(DriverKind::ClickHouse.default_port(), 8123);
+        assert!(!DriverKind::ClickHouse.is_file_based());
+        assert_eq!(
+            serde_json::to_value(DriverKind::ClickHouse).unwrap(),
+            serde_json::json!("clickhouse")
+        );
+
+        let clickhouse = driver_catalog()
+            .iter()
+            .find(|d| d.id == "clickhouse")
+            .expect("clickhouse catalog slot");
+        assert_eq!(clickhouse.driver_kind, Some(DriverKind::ClickHouse));
+        assert!(clickhouse.is_active());
+        assert_eq!(clickhouse.uri_scheme, "clickhouse://");
+        assert_eq!(clickhouse.default_port, Some(8123));
+        assert_eq!(clickhouse.svg_asset_path, "drivers/clickhouse.svg");
+    }
+
+    #[test]
+    fn parse_connection_uri_reads_clickhouse_hosts_databases_and_schemes() {
+        for (uri, host, port, database, username, tls_mode) in [
+            (
+                "clickhouse://ch.internal:8123/analytics",
+                "ch.internal",
+                Some(8123),
+                Some("analytics"),
+                None,
+                None,
+            ),
+            // The `s` turns TLS on when nothing says otherwise.
+            (
+                "clickhouses://ch.internal/analytics",
+                "ch.internal",
+                None,
+                Some("analytics"),
+                None,
+                Some(TlsMode::Require),
+            ),
+            (
+                "https://alice:pw@ch.internal:8443/analytics?secure=true",
+                "ch.internal",
+                Some(8443),
+                Some("analytics"),
+                Some("alice"),
+                Some(TlsMode::Require),
+            ),
+            ("http://ch.internal", "ch.internal", None, None, None, None),
+            (
+                "CLICKHOUSE://ch.internal/a/b",
+                "ch.internal",
+                None,
+                Some("a"),
+                None,
+                None,
+            ),
+            // A hint that names a usable mode wins over the scheme.
+            (
+                "clickhouses://ch.internal/db?sslmode=disable",
+                "ch.internal",
+                None,
+                Some("db"),
+                None,
+                Some(TlsMode::Disable),
+            ),
+            // One that does not must not turn an encrypted scheme back to plaintext.
+            (
+                "clickhouses://ch.internal/db?sslmode=bogus",
+                "ch.internal",
+                None,
+                Some("db"),
+                None,
+                Some(TlsMode::Require),
+            ),
+        ] {
+            let parsed = parse_connection_uri(DriverKind::ClickHouse, uri).unwrap();
+            assert_eq!(parsed.host, host, "{uri}");
+            assert_eq!(parsed.port, port, "{uri}");
+            assert_eq!(parsed.database.as_deref(), database, "{uri}");
+            assert_eq!(parsed.username.as_deref(), username, "{uri}");
+            assert_eq!(parsed.tls_mode, tls_mode, "{uri}");
+        }
+        for other in [
+            "postgres://localhost/app",
+            "mongodb://localhost/db",
+            "redis://localhost/0",
+            "sqlite:///app.db",
+            "clickhouse://",
+            "ftp://ch.internal/db",
+        ] {
+            assert!(
+                parse_connection_uri(DriverKind::ClickHouse, other).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn clickhouse_tls_mode_is_carried_by_the_scheme() {
+        for (uri, mode, expected) in [
+            (
+                "clickhouse://host/db",
+                TlsMode::Disable,
+                "clickhouse://host/db",
+            ),
+            (
+                "clickhouse://host/db",
+                TlsMode::Require,
+                "clickhouses://host/db",
+            ),
+            (
+                "clickhouse://host/db",
+                TlsMode::VerifyFull,
+                "clickhouses://host/db",
+            ),
+            // `Prefer` keeps the scheme, and so does a URI already saying the right thing.
+            (
+                "clickhouse://host/db",
+                TlsMode::Prefer,
+                "clickhouse://host/db",
+            ),
+            (
+                "clickhouses://host/db",
+                TlsMode::Prefer,
+                "clickhouses://host/db",
+            ),
+            // A URI written as HTTP(S) stays in that family.
+            (
+                "http://host:8123/db",
+                TlsMode::Require,
+                "https://host:8123/db",
+            ),
+            ("https://host/db", TlsMode::Disable, "http://host/db"),
+            // Hints are dropped rather than left to disagree with the scheme.
+            (
+                "clickhouse://u:p@host/db?sslmode=require&compression=1",
+                TlsMode::Prefer,
+                "clickhouse://u:p@host/db?compression=1",
+            ),
+        ] {
+            assert_eq!(
+                apply_tls_mode_to_uri(DriverKind::ClickHouse, uri, mode).expose(),
+                expected,
+                "{uri} under {mode:?}"
+            );
+        }
+
+        assert_eq!(
+            build_uri_from_fields(
+                DriverKind::ClickHouse,
+                "host",
+                Some(8123),
+                Some("analytics"),
+                Some("default"),
+                Some("pw"),
+                TlsMode::VerifyFull
+            )
+            .unwrap()
+            .expose(),
+            "clickhouses://default:pw@host:8123/analytics"
+        );
+        assert_eq!(
+            build_uri_from_fields(
+                DriverKind::ClickHouse,
+                "host",
+                None,
+                None,
+                None,
+                None,
+                TlsMode::Disable
+            )
+            .unwrap()
+            .expose(),
+            "clickhouse://host"
+        );
+        // Host, port, credentials and every other parameter survive a change of database.
+        assert_eq!(
+            with_uri_database(
+                DriverKind::ClickHouse,
+                "clickhouses://default:pw@host:8443/a?compression=1",
+                "b"
+            )
+            .unwrap()
+            .expose(),
+            "clickhouses://default:pw@host:8443/b?compression=1"
+        );
+        assert_eq!(
+            update_uri_preserving_password(
+                DriverKind::ClickHouse,
+                "clickhouses://default:pw@host:8443/a?compression=1",
+                "other",
+                Some(9443),
+                Some("b"),
+                Some("default"),
+                None,
+                TlsMode::VerifyFull
+            )
+            .unwrap()
+            .expose(),
+            "clickhouses://default:pw@other:9443/b?compression=1"
+        );
+        // A URI of another driver is rebuilt from the fields instead.
+        assert_eq!(
+            update_uri_preserving_password(
+                DriverKind::ClickHouse,
+                "postgres://host/a",
+                "host",
+                Some(8123),
+                Some("a"),
+                Some("u"),
+                Some("pw"),
+                TlsMode::Disable
+            )
+            .unwrap()
+            .expose(),
+            "clickhouse://u:pw@host:8123/a"
+        );
+    }
+
+    #[test]
+    fn parse_connection_uri_reads_sqlite_paths_and_refuses_everything_else() {
+        for (uri, path) in [
+            ("sqlite:///abs/path/db.sqlite", "/abs/path/db.sqlite"),
+            (" sqlite:///abs/path/db.sqlite ", "/abs/path/db.sqlite"),
+            ("sqlite://./rel.db", "./rel.db"),
+            ("sqlite://rel/path", "rel/path"),
+            ("sqlite://rel.db", "rel.db"),
+            ("sqlite://:memory:", ":memory:"),
+            ("sqlite::memory:", ":memory:"),
+            ("SQLITE:///tmp/X.db", "/tmp/X.db"),
+            ("sqlite://my db/x.db", "my db/x.db"),
+            ("sqlite:////tmp/x.db", "//tmp/x.db"),
+            ("sqlite:///tmp/a:b@c", "/tmp/a:b@c"),
+            // Spaces and non-ASCII bytes come back decoded, whatever the URL parser made of them.
+            ("sqlite:///My%20Folder/caf%C3%A9.db", "/My Folder/café.db"),
+            ("sqlite://r%C3%A9p/x.db", "rép/x.db"),
+            ("sqlite:///tmp/a%2Fb", "/tmp/a/b"),
+        ] {
+            let parsed = parse_connection_uri(DriverKind::Sqlite, uri)
+                .unwrap_or_else(|err| panic!("{uri}: {err}"));
+            assert_eq!(
+                parsed,
+                ParsedUriMetadata {
+                    host: "local".into(),
+                    port: None,
+                    database: Some(path.into()),
+                    username: None,
+                    tls_mode: Some(TlsMode::Disable),
+                },
+                "{uri}"
+            );
+        }
+
+        // Refused rather than silently dropped: credentials, a port, parameters, a fragment,
+        // SQLite's own URI syntax, and anything that is no database file at all.
+        for (uri, fragment) in [
+            ("postgres:///tmp/x.db", "expected sqlite:// URI"),
+            ("sqlite3:///x", "expected sqlite:// URI"),
+            ("sqlite://user:pw@host/p", "carry no credentials"),
+            ("sqlite://user@host/p", "carry no credentials"),
+            ("sqlite://:pw@host/p", "carry no credentials"),
+            ("sqlite://host:123/x", "carry no port"),
+            ("sqlite:///tmp/x.db?mode=ro", "carry no query parameters"),
+            (
+                "sqlite:///tmp/x.db?vfs=unix-none",
+                "carry no query parameters",
+            ),
+            (
+                "sqlite://file:/tmp/x.db?mode=memory",
+                "carry no query parameters",
+            ),
+            ("sqlite:///tmp/x.db#frag", "carry no fragment"),
+            ("sqlite://", "names no database file"),
+            ("sqlite:///", "names no database file"),
+            ("sqlite:", "expected sqlite:///path/to/database"),
+            ("sqlite", "expected sqlite:///path/to/database"),
+            ("sqlite:other", "expected sqlite:///path/to/database"),
+            ("sqlite://host:123", "carry no port"),
+            ("sqlite://host:/x.db", "carry no port"),
+            ("sqlite://rel@host/x.db", "carry no credentials"),
+            ("sqlite://rel/path#", "carry no fragment"),
+            ("sqlite:///tmp/%ff.db", "valid UTF-8"),
+            ("sqlite://file:/tmp/x.db", "carry no port"),
+            (
+                "sqlite://file/tmp/x.db?mode=memory",
+                "carry no query parameters",
+            ),
+            ("sqlite://FILE:/tmp/x.db", "carry no port"),
+        ] {
+            let err = parse_connection_uri(DriverKind::Sqlite, uri)
+                .err()
+                .unwrap_or_else(|| panic!("{uri} must be refused"));
+            assert!(err.to_string().contains(fragment), "{uri}: {err}");
+        }
+    }
+
+    #[test]
+    fn sqlite_uri_helpers_need_only_a_path() {
+        // The path is all a file-based URI is built from; credentials, port and TLS are ignored.
+        for (path, uri) in [
+            ("/abs/path/db.sqlite", "sqlite:///abs/path/db.sqlite"),
+            ("./rel.db", "sqlite://./rel.db"),
+            ("rel/path", "sqlite://rel/path"),
+            (":memory:", "sqlite://:memory:"),
+        ] {
+            assert_eq!(
+                build_uri_from_fields(
+                    DriverKind::Sqlite,
+                    "ignored.internal",
+                    Some(9999),
+                    Some(path),
+                    Some("user"),
+                    Some("ignored-password"),
+                    TlsMode::VerifyFull,
+                )
+                .unwrap()
+                .expose(),
+                uri,
+                "{path}"
+            );
+            // A path kept in the `host` field is used when `database` names none, and the
+            // placeholder a parsed URI stores there is not mistaken for a file name.
+            assert_eq!(
+                build_uri_from_fields(
+                    DriverKind::Sqlite,
+                    path,
+                    None,
+                    None,
+                    None,
+                    None,
+                    TlsMode::Disable
+                )
+                .unwrap()
+                .expose(),
+                uri,
+                "{path}"
+            );
+            assert_eq!(
+                build_uri_from_fields(
+                    DriverKind::Sqlite,
+                    "  ",
+                    None,
+                    Some(&format!("  {path}  ")),
+                    None,
+                    None,
+                    TlsMode::Disable
+                )
+                .unwrap()
+                .expose(),
+                uri,
+                "{path}"
+            );
+            // The TLS modes are not written into the URI of a file-based driver.
+            for mode in [
+                TlsMode::Prefer,
+                TlsMode::Require,
+                TlsMode::Disable,
+                TlsMode::VerifyFull,
+            ] {
+                assert_eq!(
+                    apply_tls_mode_to_uri(DriverKind::Sqlite, uri, mode).expose(),
+                    uri
+                );
+            }
+        }
+        for empty in ["", "  ", "local", " local "] {
+            assert!(
+                build_uri_from_fields(
+                    DriverKind::Sqlite,
+                    empty,
+                    None,
+                    Some(""),
+                    None,
+                    None,
+                    TlsMode::Disable
+                )
+                .is_err(),
+                "{empty:?}"
+            );
+        }
+
+        // Spaces and punctuation an absolute path may hold are fine.
+        for path in ["/tmp/my db/x.db", "/tmp/a:b@c"] {
+            assert!(build_sqlite_uri(path).is_ok(), "{path}");
+        }
+        // A path that would not survive the round trip is refused instead of naming another file.
+        for path in [
+            "a?b",
+            "a#b",
+            "u@h",
+            "h:1",
+            "h:",
+            "file:/tmp/x.db",
+            "file:/tmp/x.db?mode=memory",
+            // Decodes to another name, so it cannot round-trip.
+            "/tmp/a%20b",
+            "/tmp/a%2Fb",
+            "dir/",
+        ] {
+            let err = build_uri_from_fields(
+                DriverKind::Sqlite,
+                "",
+                None,
+                Some(path),
+                None,
+                None,
+                TlsMode::Disable,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{path:?} must be refused"));
+            assert!(
+                err.to_string()
+                    .contains("cannot be written as a sqlite:// URI"),
+                "{path:?}: {err}"
+            );
+        }
+
+        // `with_uri_database` keeps the URI for the schema every SQLite database has, and
+        // replaces the path for any other file.
+        let original = "sqlite:///abs/path/db.sqlite";
+        for same in ["main", "MAIN", " main "] {
+            assert_eq!(
+                with_uri_database(DriverKind::Sqlite, original, same)
+                    .unwrap()
+                    .expose(),
+                original
+            );
+        }
+        assert_eq!(
+            with_uri_database(DriverKind::Sqlite, original, "/other/x.db")
+                .unwrap()
+                .expose(),
+            "sqlite:///other/x.db"
+        );
+        assert_eq!(
+            with_uri_database(DriverKind::Sqlite, original, ":memory:")
+                .unwrap()
+                .expose(),
+            "sqlite://:memory:"
+        );
+        assert_eq!(
+            with_uri_database(
+                DriverKind::Sqlite,
+                "sqlite:///abs/path/db.sqlite",
+                "./rel.db"
+            )
+            .unwrap()
+            .expose(),
+            "sqlite://./rel.db"
+        );
+        for bad in ["", "  ", "a?b", "file:/tmp/x.db"] {
+            assert!(
+                with_uri_database(DriverKind::Sqlite, original, bad).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        // Fields-mode edits need only the path too; an empty one keeps the saved URI.
+        let edited = update_uri_preserving_password(
+            DriverKind::Sqlite,
+            original,
+            "",
+            None,
+            Some(":memory:"),
+            None,
+            Some("ignored"),
+            TlsMode::VerifyFull,
+        )
+        .unwrap();
+        assert_eq!(edited.expose(), "sqlite://:memory:");
+        let kept = update_uri_preserving_password(
+            DriverKind::Sqlite,
+            " sqlite://rel/path ",
+            "",
+            None,
+            Some("  "),
+            None,
+            None,
+            TlsMode::Disable,
+        )
+        .unwrap();
+        assert_eq!(kept.expose(), "sqlite://rel/path");
+        assert!(
+            update_uri_preserving_password(
+                DriverKind::Sqlite,
+                "postgres://u@h:5432/app",
+                "",
+                None,
+                None,
+                None,
+                None,
+                TlsMode::Disable
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sqlite_stored_uri_is_the_path_and_tls_is_disabled() {
+        let (_dir, store) = memory_store();
+
+        // The file path is not a secret: it lives in the TOML metadata, and the vaulted URI is
+        // the same path, whichever TLS mode a caller asks for.
+        let local = store
+            .add_profile(add_request(
+                "app-sqlite",
+                DriverKind::Sqlite,
+                "sqlite:///data/app/db.sqlite",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(local.driver, DriverKind::Sqlite);
+        assert!(!local.readonly);
+        assert_eq!(local.host, "local");
+        assert_eq!(local.port, None);
+        assert_eq!(local.database.as_deref(), Some("/data/app/db.sqlite"));
+        assert_eq!(local.username, None);
+        assert_eq!(local.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "app-sqlite"),
+            "sqlite:///data/app/db.sqlite"
+        );
+        let on_disk = fs::read_to_string(store.manifest_path()).unwrap();
+        assert!(on_disk.contains("driver = \"sqlite\""));
+        assert!(on_disk.contains("database = \"/data/app/db.sqlite\""));
+
+        // A production file-based profile defaults to readonly like any other, and no
+        // environment or flag can invent a TLS mode for it.
+        let prod = store
+            .add_profile(add_request(
+                "prod-sqlite",
+                DriverKind::Sqlite,
+                "sqlite:///data/prod/db.sqlite",
+                EnvironmentTag::Prod,
+                None,
+            ))
+            .unwrap();
+        assert!(prod.readonly);
+        assert_eq!(prod.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "prod-sqlite"),
+            "sqlite:///data/prod/db.sqlite"
+        );
+        let forced = store
+            .add_profile(add_request(
+                "forced-sqlite",
+                DriverKind::Sqlite,
+                "sqlite://:memory:",
+                EnvironmentTag::Prod,
+                Some(TlsMode::VerifyFull),
+            ))
+            .unwrap();
+        assert_eq!(forced.tls_mode, TlsMode::Disable);
+        assert_eq!(forced.database.as_deref(), Some(":memory:"));
+        assert_eq!(stored_uri(&store, "forced-sqlite"), "sqlite://:memory:");
+
+        // Duplicating keeps the path as well.
+        let copy = store.duplicate_profile("app-sqlite").unwrap();
+        assert_eq!(copy.name, "app-sqlite-copy");
+        assert_eq!(
+            copy.database.as_deref(),
+            Some("/data/app/db.sqlite"),
+            "{copy:?}"
+        );
+
+        // Nothing that is not a plain path is stored.
+        for uri in [
+            "sqlite://u:pw@h/p",
+            "sqlite:///tmp/x.db?mode=ro",
+            "sqlite://file:/tmp/x.db",
+            "postgres://u:pw@h:5432/app",
+        ] {
+            assert!(
+                store
+                    .add_profile(add_request(
+                        "refused",
+                        DriverKind::Sqlite,
+                        uri,
+                        EnvironmentTag::Local,
+                        None
+                    ))
+                    .is_err(),
+                "{uri}"
+            );
+            assert!(store.get_profile("refused").is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn parse_connection_uri_accepts_redis_schemes_and_numeric_db_index() {
+        for (uri, database, username, tls_mode) in [
+            ("redis://cache.internal:6379", None, None, None),
+            ("valkey://cache.internal/", None, None, None),
+            (" redis://cache.internal/0 ", Some("0"), None, None),
+            // Stored in canonical decimal form, so `007` and `7` are one database.
+            ("redis://cache.internal/007", Some("7"), None, None),
+            (
+                "valkey://app:pw@cache.internal:6380/15",
+                Some("15"),
+                Some("app"),
+                None,
+            ),
+            ("redis://:pw@cache.internal/2", Some("2"), None, None),
+            (
+                "rediss://cache.internal",
+                None,
+                None,
+                Some(TlsMode::Require),
+            ),
+            (
+                "valkeys://cache.internal/#insecure",
+                None,
+                None,
+                Some(TlsMode::Require),
+            ),
+            (
+                "redis://cache.internal?sslmode=verify-full",
+                None,
+                None,
+                Some(TlsMode::VerifyFull),
+            ),
+            (
+                "redis://cache.internal/?tls=true",
+                None,
+                None,
+                Some(TlsMode::Require),
+            ),
+            // An explicit hint wins over the scheme ...
+            (
+                "rediss://cache.internal?sslmode=disable",
+                None,
+                None,
+                Some(TlsMode::Disable),
+            ),
+            (
+                "redis://cache.internal?ssl=false",
+                None,
+                None,
+                Some(TlsMode::Disable),
+            ),
+            // ... but one that says nothing usable never turns `rediss://` back into plaintext.
+            (
+                "rediss://cache.internal?sslmode=bogus",
+                None,
+                None,
+                Some(TlsMode::Require),
+            ),
+            (
+                "rediss://cache.internal?protocol=resp2",
+                None,
+                None,
+                Some(TlsMode::Require),
+            ),
+        ] {
+            let parsed = parse_connection_uri(DriverKind::Redis, uri)
+                .unwrap_or_else(|err| panic!("{uri}: {err}"));
+            assert_eq!(parsed.host, "cache.internal", "{uri}");
+            assert_eq!(parsed.database.as_deref(), database, "{uri}");
+            assert_eq!(parsed.username.as_deref(), username, "{uri}");
+            assert_eq!(parsed.tls_mode, tls_mode, "{uri}");
+        }
+
+        for (uri, fragment) in [
+            ("postgres://cache.internal:5432/app", "expected redis://"),
+            ("mongodb://cache.internal:27017", "expected redis://"),
+            // Unix sockets and RESP3 are not supported; refused rather than ignored.
+            ("redis+unix:///tmp/redis.sock", "expected redis://"),
+            ("unix:///tmp/redis.sock", "expected redis://"),
+            ("redis://cache.internal/app", "numeric database index"),
+            ("redis://cache.internal/-1", "numeric database index"),
+            ("redis://cache.internal/1/extra", "numeric database index"),
+            ("redis://cache.internal/999999999999", "out of range"),
+            ("rediss://cache.internal#foo", "only '#insecure'"),
+            ("redis://cache.internal#insecure", "requires a rediss://"),
+            (
+                "redis://cache.internal?protocol=resp3",
+                "RESP3 is not supported",
+            ),
+            (
+                "valkeys://cache.internal/?protocol=3",
+                "RESP3 is not supported",
+            ),
+            ("redis://:pw@/2", "host"),
+        ] {
+            let err = parse_connection_uri(DriverKind::Redis, uri)
+                .err()
+                .unwrap_or_else(|| panic!("{uri} must be refused"));
+            assert!(err.to_string().contains(fragment), "{uri}: {err}");
+            assert!(!err.to_string().contains("pw"), "{uri}: {err}");
+        }
+    }
+
+    #[test]
+    fn redis_stored_uri_carries_the_tls_mode_in_its_scheme_and_fragment() {
+        let (_dir, store) = memory_store();
+
+        for (mode, expected) in [
+            (
+                TlsMode::Require,
+                "rediss://dev:pw@localhost:6379/0#insecure",
+            ),
+            (TlsMode::VerifyFull, "rediss://dev:pw@localhost:6379/0"),
+            (TlsMode::Disable, "redis://dev:pw@localhost:6379/0"),
+            (TlsMode::Prefer, "redis://dev:pw@localhost:6379/0"),
+        ] {
+            let name = format!("cache-{}", mode.as_str());
+            let profile = store
+                .add_profile(add_request(
+                    &name,
+                    DriverKind::Redis,
+                    "redis://dev:pw@localhost:6379/0",
+                    EnvironmentTag::Local,
+                    Some(mode),
+                ))
+                .unwrap();
+            assert_eq!(profile.tls_mode, mode);
+            assert_eq!(profile.database.as_deref(), Some("0"));
+            assert_eq!(stored_uri(&store, &name), expected);
+        }
+
+        // Without a flag the scheme decides, as it does for `mongodb+srv://`: a TLS scheme is
+        // `Require`, and is written back in its canonical `rediss://` form.
+        let by_scheme = store
+            .add_profile(add_request(
+                "cache-tls",
+                DriverKind::Redis,
+                "valkeys://dev:pw@cache.internal:6380/2",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(by_scheme.tls_mode, TlsMode::Require);
+        assert_eq!(by_scheme.port, Some(6380));
+        assert_eq!(
+            stored_uri(&store, "cache-tls"),
+            "rediss://dev:pw@cache.internal:6380/2#insecure"
+        );
+
+        // A plaintext scheme with no flag takes the fail-closed environment default, and a
+        // profile verifying the server drops the weakening fragment. (As for every driver, a
+        // mode the URI already carries outranks the environment default, so `rediss://` on a
+        // production profile stays `Require` until `verify-full` is asked for explicitly.)
+        let local = store
+            .add_profile(add_request(
+                "cache-plain",
+                DriverKind::Redis,
+                "redis://dev:pw@localhost:6379/0",
+                EnvironmentTag::Local,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(local.tls_mode, TlsMode::Require);
+        assert_eq!(
+            stored_uri(&store, "cache-plain"),
+            "rediss://dev:pw@localhost:6379/0#insecure"
+        );
+        let prod = store
+            .add_profile(add_request(
+                "prod-cache",
+                DriverKind::Redis,
+                "rediss://ro:pw@cache.internal:6379/0#insecure",
+                EnvironmentTag::Prod,
+                Some(TlsMode::VerifyFull),
+            ))
+            .unwrap();
+        assert!(prod.readonly);
+        assert_eq!(prod.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            stored_uri(&store, "prod-cache"),
+            "rediss://ro:pw@cache.internal:6379/0"
+        );
+
+        // An explicit flag wins over a hint in the URI, and the stale hint does not survive
+        // to disagree with the scheme.
+        let overridden = store
+            .add_profile(add_request(
+                "cache-override",
+                DriverKind::Redis,
+                "redis://dev:pw@localhost:6379/0?sslmode=verify-full&protocol=resp2",
+                EnvironmentTag::Local,
+                Some(TlsMode::Disable),
+            ))
+            .unwrap();
+        assert_eq!(overridden.tls_mode, TlsMode::Disable);
+        assert_eq!(
+            stored_uri(&store, "cache-override"),
+            "redis://dev:pw@localhost:6379/0?protocol=resp2"
+        );
+    }
+
+    #[test]
+    fn redis_uri_helpers_build_and_rewrite_the_db_index() {
+        // Redis says nothing about TLS in a query pair: the scheme and fragment carry it.
+        for (mode, expected) in [
+            (
+                TlsMode::Require,
+                "rediss://:s3cr3t@localhost:6379/2#insecure",
+            ),
+            (TlsMode::VerifyFull, "rediss://:s3cr3t@localhost:6379/2"),
+            (TlsMode::Disable, "redis://:s3cr3t@localhost:6379/2"),
+            (TlsMode::Prefer, "redis://:s3cr3t@localhost:6379/2"),
+        ] {
+            let uri = build_uri_from_fields(
+                DriverKind::Redis,
+                "localhost",
+                Some(6379),
+                Some("2"),
+                None,
+                Some("s3cr3t"),
+                mode,
+            )
+            .unwrap();
+            assert_eq!(uri.expose(), expected);
+        }
+        assert_eq!(
+            build_uri_from_fields(
+                DriverKind::Redis,
+                "cache.internal",
+                None,
+                None,
+                Some("default"),
+                Some("pw"),
+                TlsMode::VerifyFull
+            )
+            .unwrap()
+            .expose(),
+            "rediss://default:pw@cache.internal"
+        );
+
+        // The index is rewritten in place; credentials, query and fragment are kept.
+        let rewritten = with_uri_database(
+            DriverKind::Redis,
+            "rediss://:pw@cache.internal:6380/0?protocol=resp2#insecure",
+            " 3 ",
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten.expose(),
+            "rediss://:pw@cache.internal:6380/3?protocol=resp2#insecure"
+        );
+        assert_eq!(
+            with_uri_database(DriverKind::Redis, "redis://cache.internal:6379", "0")
+                .unwrap()
+                .expose(),
+            "redis://cache.internal:6379/0"
+        );
+        for name in ["app", "-1", "1/2", "", "  ", "1e3"] {
+            assert!(
+                with_uri_database(DriverKind::Redis, "redis://cache.internal:6379/0", name)
+                    .is_err(),
+                "{name:?}"
+            );
+        }
+
+        // Fields-mode edits keep a password that stands without a username and re-apply TLS.
+        let kept = update_uri_preserving_password(
+            DriverKind::Redis,
+            "redis://:s3cr3t@old.internal:6379/0",
+            "new.internal",
+            Some(6380),
+            Some("4"),
+            Some(""),
+            None,
+            TlsMode::VerifyFull,
+        )
+        .unwrap();
+        assert_eq!(kept.expose(), "rediss://:s3cr3t@new.internal:6380/4");
+        let rotated = update_uri_preserving_password(
+            DriverKind::Redis,
+            "valkey://app:s3cr3t@old.internal:6379/0",
+            "new.internal",
+            None,
+            None,
+            None,
+            Some("n3w"),
+            TlsMode::Require,
+        )
+        .unwrap();
+        assert_eq!(rotated.expose(), "rediss://:n3w@new.internal#insecure");
+        let prefer = update_uri_preserving_password(
+            DriverKind::Redis,
+            "valkeys://app:s3cr3t@old.internal:6379/0",
+            "new.internal",
+            Some(6379),
+            Some("0"),
+            Some("app"),
+            None,
+            TlsMode::Prefer,
+        )
+        .unwrap();
+        // `Prefer` owns no setting: the URI's own scheme is kept exactly as it was.
+        assert_eq!(prefer.expose(), "valkeys://app:s3cr3t@new.internal:6379/0");
+
+        // The PostgreSQL and MongoDB rules are unchanged: without a username there is no password.
+        assert_eq!(
+            build_uri_from_fields(
+                DriverKind::Postgres,
+                "h",
+                None,
+                Some("app"),
+                None,
+                Some("pw"),
+                TlsMode::Require
+            )
+            .unwrap()
+            .expose(),
+            "postgres://h/app?sslmode=require"
         );
     }
 }

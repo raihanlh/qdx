@@ -12,6 +12,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{QdxError, Result};
+use crate::profile::DriverKind;
 
 /// Service identifier used in the OS keychain for all `qdx` credentials.
 pub const KEYCHAIN_SERVICE: &str = "com.qdx.credentials";
@@ -460,13 +461,20 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
-/// Exact query-parameter names, all lowercase, that carry secrets for the PostgreSQL (`libpq`)
-/// and MongoDB drivers. They are matched case-insensitively after the URI parser has
-/// percent-decoded the key.
+/// Exact query-parameter names, all lowercase, that carry secrets for the PostgreSQL (`libpq`),
+/// MongoDB, MySQL, and MariaDB drivers. They are matched case-insensitively after the URI
+/// parser has percent-decoded the key.
 ///
 /// `authMechanismProperties` embeds credentials such as an AWS session token, and
 /// `tlsCertificateKeyFile`, `sslkey`, `passfile` and `pgpassfile` point at private key material
-/// or password files, so their values are redacted as well.
+/// or password files, so their values are redacted as well. The MySQL and MariaDB tools spell
+/// their TLS key and certificate parameters with a dash, an underscore, or neither
+/// (`ssl-key`, `ssl_key`, `sslkey`), so each spelling is listed; the certificates are redacted
+/// with the keys they belong to.
+///
+/// Redis (and Valkey) credentials travel in the userinfo instead, most often with no username
+/// at all (`redis://:password@host/0`); the password of that block is replaced like any other,
+/// so nothing here is specific to the `redis://` and `rediss://` schemes.
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
     // PostgreSQL (libpq).
     "password",
@@ -481,6 +489,23 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "tlscertificatekeyfilepassword",
     "tlscertificatekeyfile",
     "authmechanismproperties",
+    // ClickHouse (HTTP interface).
+    "x-clickhouse-key",
+    // MySQL and MariaDB.
+    "sslkey",
+    "ssl-key",
+    "ssl_key",
+    "sslpassword",
+    "ssl-password",
+    "ssl-cert",
+    "ssl_cert",
+    "ssl-ca",
+    "server-key",
+    "server-key-password",
+    "server-cert",
+    "client-key",
+    "client-key-password",
+    "client-cert",
     // Generic bearer credentials.
     "token",
     "authtoken",
@@ -521,8 +546,34 @@ fn is_sensitive_query_key(name: &str) -> bool {
 /// The password of the `user:password@` block and the value of every secret-bearing query
 /// parameter (see `SENSITIVE_QUERY_KEYS` and `SENSITIVE_QUERY_KEY_FRAGMENTS`, matched
 /// case-insensitively) are replaced with `***`; every other parameter is preserved.
+///
+/// A `sqlite:` or `duckdb:` URI is a file path behind a scheme, never a credential or a
+/// query. It is shown as written when it is a valid one and withheld entirely when it is not:
+/// one that carries a `user:password@` block or query parameters is never valid (nothing of it
+/// is kept for a URL reading to miss), and the shortest form of the in-memory database,
+/// `sqlite::memory:`, is valid where a URL reading cannot parse it.
 #[must_use]
 pub fn sanitize_uri(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    let file_driver = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite:"))
+    {
+        Some(DriverKind::Sqlite)
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("duckdb:"))
+    {
+        Some(DriverKind::DuckDb)
+    } else {
+        None
+    };
+    if let Some(driver) = file_driver {
+        return match crate::profile::parse_connection_uri(driver, raw) {
+            Ok(_) => raw.trim().to_string(),
+            Err(_) => "[INVALID_OR_REDACTED_URI]".to_string(),
+        };
+    }
     let Ok(mut parsed) = Url::parse(raw) else {
         return "[INVALID_OR_REDACTED_URI]".to_string();
     };
@@ -841,7 +892,53 @@ mod tests {
         assert!(sanitized.contains("alice:***@db.internal:5432/app"));
     }
 
-    /// Secret-bearing PostgreSQL and MongoDB driver query keys that must always be redacted.
+    #[test]
+    fn sanitize_uri_redacts_clickhouse_credentials_in_the_url_and_the_query() {
+        let sanitized = sanitize_uri(
+            "https://default:s3cr3t@ch.internal:8443/analytics?x-clickhouse-key=leak1&password=leak2&compression=1&user=default",
+        );
+        for leaked in ["s3cr3t", "leak1", "leak2"] {
+            assert!(!sanitized.contains(leaked), "{sanitized}");
+        }
+        assert!(
+            sanitized.contains("default:***@ch.internal:8443/analytics"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("compression=1") && sanitized.contains("user=default"),
+            "{sanitized}"
+        );
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_mysql_and_mariadb_secret_parameters() {
+        for uri in [
+            "mysql://root:s3cr3t@db.internal:3306/shop?ssl-mode=verify-full&ssl-key=/tmp/k.pem&ssl_key=/tmp/k2.pem&ssl-password=leak1&sslpassword=leak2&ssl-cert=/tmp/c.pem&token=leak3&secret=leak4&api_key=leak5&charset=utf8mb4",
+            "mariadb://root:s3cr3t@db.internal:3306/shop?ssl-key=/tmp/k.pem&ssl-cert=/tmp/c.pem&ssl-password=leak1&sslpassword=leak2&token=leak3&secret=leak4&api_key=leak5&charset=utf8mb4",
+        ] {
+            let sanitized = sanitize_uri(uri);
+            for leaked in [
+                "s3cr3t", "/tmp/k", "leak1", "leak2", "leak3", "leak4", "leak5",
+            ] {
+                assert!(!sanitized.contains(leaked), "{sanitized}");
+            }
+            assert!(
+                sanitized.contains("root:***@db.internal:3306/shop"),
+                "{sanitized}"
+            );
+            assert!(sanitized.contains("charset=utf8mb4"), "{sanitized}");
+            // The TLS mode is not a secret and stays readable; keys, passwords and the
+            // certificates beside them do not.
+            assert!(sanitized.contains("ssl-key=***"), "{sanitized}");
+            assert!(sanitized.contains("ssl-cert=***"), "{sanitized}");
+        }
+        assert!(
+            sanitize_uri("mysql://db.internal/shop?ssl-mode=verify-full")
+                .contains("ssl-mode=verify-full")
+        );
+    }
+
+    /// Secret-bearing driver query keys that must always be redacted.
     const REQUIRED_SENSITIVE_QUERY_KEYS: &[&str] = &[
         "password",
         "pass",
@@ -853,6 +950,18 @@ mod tests {
         "tlscertificatekeyfilepassword",
         "tlscertificatekeyfile",
         "authmechanismproperties",
+        "x-clickhouse-key",
+        "sslkey",
+        "ssl-key",
+        "ssl_key",
+        "sslpassword",
+        "ssl-password",
+        "ssl-cert",
+        "ssl_cert",
+        "server-key",
+        "server-key-password",
+        "client-key",
+        "client-key-password",
         "token",
         "access_token",
         "id_token",
@@ -962,6 +1071,112 @@ mod tests {
         assert!(sanitized.contains("application_name=qdx"), "{sanitized}");
         assert!(sanitized.contains("target_session_attrs=read-write"), "{sanitized}");
         assert!(sanitized.contains("options=-c+search_path%3Dqdx"), "{sanitized}");
+    }
+
+    #[test]
+    fn sanitize_uri_redacts_redis_valkey_and_dragonfly_uris() {
+        // A Redis credential usually stands without a username (`redis://:password@host`).
+        for scheme in ["redis", "rediss", "valkey", "valkeys"] {
+            let uri =
+                format!("{scheme}://:leaked-pw@cache.internal:6379/2?protocol=resp2#insecure");
+            let sanitized = sanitize_uri(&uri);
+            assert!(!sanitized.contains("leaked"), "{sanitized}");
+            assert!(
+                sanitized.contains("://:***@cache.internal:6379/2"),
+                "{sanitized}"
+            );
+            // The database index, query and TLS fragment are not secret and stay readable.
+            assert!(
+                sanitized.ends_with("/2?protocol=resp2#insecure"),
+                "{sanitized}"
+            );
+            assert_eq!(
+                sanitize_uri(&format!("{scheme}://default:leaked-pw@cache.internal/0")),
+                format!("{scheme}://default:***@cache.internal/0")
+            );
+        }
+
+        // Secret-bearing query parameters are redacted on these schemes like on any other.
+        let sanitized = sanitize_uri(
+            "rediss://cache.internal:6379/0?password=leaked1&token=leaked2&pass=leaked3&protocol=resp2",
+        );
+        assert!(!sanitized.contains("leaked"), "{sanitized}");
+        assert!(sanitized.contains("password=***"), "{sanitized}");
+        assert!(sanitized.contains("token=***"), "{sanitized}");
+        assert!(sanitized.contains("pass=***"), "{sanitized}");
+        assert!(sanitized.contains("protocol=resp2"), "{sanitized}");
+
+        // A percent-encoded password goes the same way, and a URI that does not parse is
+        // never echoed back.
+        assert_eq!(
+            sanitize_uri("redis://:leaked%40pw@cache.internal:6379/0"),
+            "redis://:***@cache.internal:6379/0"
+        );
+        assert_eq!(
+            sanitize_uri("redis://:leaked-pw@"),
+            "[INVALID_OR_REDACTED_URI]"
+        );
+        assert_eq!(
+            RedactedUri::from_raw("rediss://:leaked-pw@cache.internal#insecure").as_str(),
+            "rediss://:***@cache.internal#insecure"
+        );
+    }
+
+    #[test]
+    fn sanitize_uri_shows_a_valid_sqlite_path_and_withholds_anything_else() {
+        // A file path is no credential and carries no query: a valid URI is shown as written.
+        for uri in [
+            "sqlite:///Users/me/app/db.sqlite3",
+            " SQLITE:///tmp/app.db ",
+            "sqlite://relative/app.db",
+            "sqlite://:memory:",
+            "sqlite::memory:",
+        ] {
+            assert_eq!(sanitize_uri(uri), uri.trim(), "{uri}");
+        }
+        // What a SQLite URI may never hold is not redacted piece by piece, where a reading
+        // could miss one: the whole URI is withheld.
+        for uri in [
+            "sqlite:///app.db?password=leaked&mode=rw",
+            "sqlite:///app.db#leaked",
+            "sqlite://user:leaked@/app.db",
+            "sqlite:pass:leaked@/app.db",
+            "sqlite://",
+        ] {
+            assert_eq!(sanitize_uri(uri), "[INVALID_OR_REDACTED_URI]", "{uri}");
+            assert!(!sanitize_uri(uri).contains("leaked"), "{uri}");
+        }
+        // A `file:` URL is not a qdx SQLite URI; its secret parameters are redacted like any
+        // other URL's.
+        assert_eq!(
+            sanitize_uri("file:///app.db?password=leaked&cache=shared"),
+            "file:///app.db?password=***&cache=shared"
+        );
+    }
+
+    #[test]
+    fn sanitize_uri_shows_a_valid_duckdb_path_and_withholds_anything_else() {
+        for uri in [
+            "duckdb:///Users/me/app/db.duckdb",
+            " DUCKDB:///tmp/app.db ",
+            "duckdb://relative/app.duckdb",
+            "duckdb://:memory:",
+            "duckdb::memory:",
+        ] {
+            assert_eq!(sanitize_uri(uri), uri.trim(), "{uri}");
+        }
+        // Same as a SQLite URI: what it may never hold is withheld whole, never redacted in
+        // pieces a reading could miss.
+        for uri in [
+            "duckdb:///app.duckdb?access_mode=read_write&password=leaked",
+            "duckdb:///app.duckdb#leaked",
+            "duckdb://user:leaked@/app.duckdb",
+            "duckdb:pass:leaked@/app.duckdb",
+            "duckdb://",
+        ] {
+            assert_eq!(sanitize_uri(uri), "[INVALID_OR_REDACTED_URI]", "{uri}");
+            assert!(!sanitize_uri(uri).contains("leaked"), "{uri}");
+        }
     }
 
     #[test]

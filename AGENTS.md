@@ -51,3 +51,20 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 - **Rust 2024** reserves `gen` as a keyword.
 - **Disambiguate `.sum()`** on `usize` iterators with `.sum::<usize>()`.
 - **Verify offline**: always run `CARGO_NET_OFFLINE=true cargo test --workspace --no-fail-fast` before finishing changes.
+
+## 7. Multi-Database Security Invariants (ClickHouse, DuckDB, MySQL, Redis, SQLite)
+
+1. **DuckDB (`qdx-core/src/policy.rs`, `qdx-duckdb/src/query.rs`)**:
+   - Count `{` / `}` in `sql_paren_depth_in` and `LAMBDA` in `SQL_KEYWORD_OPERATORS` before parsing.
+   - Refuse `INSTALL`, `LOAD`, `ATTACH`, `DETACH`, `COPY`, `CREATE SECRET`, and external-access/extension `SET` settings under **every** policy (readonly and read-write).
+   - Check `text.len() > MAX_CELL_BYTES` *before* `serde_json::from_str` for JSON cells, measure composite `DuckValue`s iteratively before building JSON, and charge `DataValue::Json` by in-memory tree estimate (not serialized length).
+2. **ClickHouse (`qdx-core/src/policy.rs`)**:
+   - Check forbidden functions on rendered SQL (including `INSERT ... SELECT` and `CREATE ... AS SELECT`) under **every** policy.
+   - Enforce a strict local-engine allow-list (`Memory`, `MergeTree`, `TinyLog`, etc.) and refuse external `CREATE DICTIONARY SOURCE(...)` and `INTO OUTFILE` / `FROM INFILE`.
+3. **Cross-driver database confinement (`qdx-core`, `qdx-remote`, `qdx-mcp`)**:
+   - When `show_all_databases == false` and a profile configures a database, enforce `ensure_sql_confined_to_database` on `/query`, `/explain`, `run_query`, `explain_query`, and `export_query_result`.
+4. **MySQL / SQLite / Redis / DBeaver / TLS**:
+   - **MySQL**: `Prefer` falls back to plaintext **only** on `NoClientSslFlagFromServer` (with logging); `EXPLAIN` outline parsing is iterative and capped (`MAX_OUTLINE_DEPTH`, `MAX_OUTLINE_LINES`).
+   - **SQLite**: charge `ByteBudget` *per cell* during `decode_row` before copying, and cap `SQLITE_LIMIT_COLUMN`.
+   - **Redis**: enforce `MAX_REPLY_DEPTH` (64) across reply decoding; refuse `KEYS` and bound/preflight bulk reads (`LRANGE`/`ZRANGE`/`GETRANGE`/`XRANGE`/`MGET`/`HGETALL`/`SMEMBERS`/`GET`).
+   - **DBeaver & Remote**: map Connector/J SSL spellings and fail closed to `VerifyFull` on unrecognized mode values; roll back the vault secret if `add_remote --replace` fails to save `remotes.yaml`; bucket TLS pre-handshake connections by IPv6 `/64`.
