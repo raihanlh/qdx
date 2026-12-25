@@ -298,9 +298,66 @@ enum Sizing {
     Sets(Vec<String>),
     /// `ZCARD` of every sorted set an algebra of them is computed from, likewise.
     SortedSets(Vec<String>),
+    /// `MEMORY USAGE` of each collection key checked against `MAX_RESULT_BYTES`.
+    Memory(Vec<String>),
 }
 
 impl Sizing {
+    /// Checks every probe for this sizing rule: count probes first (when applicable), plus
+    /// `MEMORY USAGE` byte probes against `MAX_RESULT_BYTES` so collection reads cannot buffer
+    /// arbitrarily large elements before `shape_reply` trims them (`F-5f150793e4`).
+    async fn check(
+        &self,
+        driver: &RedisDriver,
+        deadline: Instant,
+        timeout_ms: u64,
+        max_rows: usize,
+    ) -> Result<()> {
+        let mut total = 0usize;
+        for probe in self.probes() {
+            let size = driver
+                .execute(&command(&probe), deadline, timeout_ms)
+                .await?;
+            let bytes = match (self, size) {
+                (Self::Memory(_), Value::Nil) => 0,
+                (_, other) => self.measured(other)?,
+            };
+            total = total.saturating_add(bytes);
+        }
+        self.ensure_within(total, max_rows)?;
+
+        // For count-measured collections, also cap total engine memory bytes at MAX_RESULT_BYTES.
+        let mem_keys: Option<Vec<&str>> = match self {
+            Self::Hash(k) | Self::Set(k) => Some(vec![k.as_str()]),
+            Self::Sets(ks) | Self::SortedSets(ks) => {
+                Some(ks.iter().map(String::as_str).collect())
+            }
+            Self::String(_) | Self::Strings(_) | Self::Field { .. } | Self::Fields { .. } | Self::Memory(_) => None,
+        };
+        if let Some(keys) = mem_keys {
+            let mut mem_total = 0usize;
+            for key in keys {
+                let probe = vec!["MEMORY".to_string(), "USAGE".to_string(), key.to_string()];
+                let reply = driver
+                    .execute(&command(&probe), deadline, timeout_ms)
+                    .await?;
+                let bytes = match reply {
+                    Value::Nil => 0,
+                    Value::Int(n) => usize::try_from(n).map_err(|_| self.unreadable())?,
+                    _ => return Err(self.unreadable()),
+                };
+                mem_total = mem_total.saturating_add(bytes);
+            }
+            if mem_total > decode::MAX_RESULT_BYTES {
+                return Err(refused(format!(
+                    "{} use(s) {mem_total} bytes, over the {} MiB result-size limit",
+                    self.subject(),
+                    decode::MAX_RESULT_BYTES / (1024 * 1024)
+                )));
+            }
+        }
+        Ok(())
+    }
     /// The sizing commands to run first, in order: one for each collection measured.
     fn probes(&self) -> Vec<Vec<String>> {
         let probe = |name: &str, key: &str| vec![name.to_string(), key.to_string()];
@@ -318,6 +375,10 @@ impl Sizing {
                 .collect(),
             Self::Sets(keys) => keys.iter().map(|key| probe("SCARD", key.as_str())).collect(),
             Self::SortedSets(keys) => keys.iter().map(|key| probe("ZCARD", key.as_str())).collect(),
+            Self::Memory(keys) => keys
+                .iter()
+                .map(|key| vec!["MEMORY".into(), "USAGE".into(), key.clone()])
+                .collect(),
         }
     }
 
@@ -344,6 +405,7 @@ impl Sizing {
             Self::Field { .. } => ("has", "bytes", None, decode::MAX_CELL_BYTES),
             // An algebra of collections is as large as all of them together.
             Self::Sets(_) | Self::SortedSets(_) => ("have", "members", None, max_rows),
+            Self::Memory(_) => ("use", "bytes", None, decode::MAX_RESULT_BYTES),
         };
         if total <= limit {
             return Ok(());
@@ -378,6 +440,7 @@ impl Sizing {
             ),
             Self::Sets(keys) => format!("the sets {}", listed(keys)),
             Self::SortedSets(keys) => format!("the sorted sets {}", listed(keys)),
+            Self::Memory(keys) => format!("the keys {}", listed(keys)),
         }
     }
 
@@ -675,14 +738,18 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
             let start = integer(&name, argument(command, 2)?)?;
             let end = integer(&name, argument(command, 3)?)?;
             ensure_window(&name, key, start, end, max_rows)?;
-            Ok(None)
+            if matches!(name.as_str(), "LRANGE" | "ZREVRANGE") {
+                Ok(Some(Sizing::Memory(vec![key.to_string()])))
+            } else {
+                Ok(None)
+            }
         }
         "ZRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" => {
             ensure_zrange_bounded(command, max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![argument(command, 1)?.to_string()])))
         }
         "XRANGE" | "XREVRANGE" => {
-            argument(command, 1)?;
+            let key = argument(command, 1)?.to_string();
             argument(command, 2)?;
             argument(command, 3)?;
             // `XRANGE key start end [COUNT count]`: without COUNT, every entry in the range.
@@ -697,12 +764,15 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
             };
             let count = integer(&name, count)?;
             ensure_count(&name, "COUNT", Some(count), max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![key])))
         }
         "MGET" | "HMGET" => {
             let (first_named, named) = if name == "MGET" {
+                argument(command, 1)?;
                 (1, "keys")
             } else {
+                argument(command, 1)?;
+                argument(command, 2)?;
                 (2, "fields")
             };
             let most = max_rows.min(MAX_BATCH_KEYS);
@@ -712,9 +782,6 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
                     "{name} was refused: it names {count} {named}, over the limit of {most}; \
                      fetch them in smaller batches"
                 )));
-            }
-            if count == 0 {
-                return Ok(None);
             }
             if name == "MGET" {
                 Ok(Some(Sizing::Strings(command[1..].to_vec())))
@@ -750,22 +817,32 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
                 .into(),
         )),
         // A page of a collection is as long as the server chooses unless COUNT says otherwise.
-        "SCAN" | "SSCAN" | "HSCAN" | "ZSCAN" => {
+        "SCAN" => {
             ensure_scan_bounded(command, max_rows)?;
             Ok(None)
         }
+        "SSCAN" | "HSCAN" | "ZSCAN" => {
+            ensure_scan_bounded(command, max_rows)?;
+            Ok(Some(Sizing::Memory(vec![argument(command, 1)?.to_string()])))
+        }
         "XREAD" | "XREADGROUP" => {
             ensure_xread_bounded(command, max_rows)?;
-            Ok(None)
+            let streams_pos = command
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case("STREAMS"))
+                .map_or(command.len(), |i| i + 1);
+            let named = command.len().saturating_sub(streams_pos) / 2;
+            let keys: Vec<String> = command[streams_pos..streams_pos + named].to_vec();
+            Ok(Some(Sizing::Memory(keys)))
         }
         "SORT" | "SORT_RO" => {
             ensure_sort_bounded(command, max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![argument(command, 1)?.to_string()])))
         }
         // A read of some of a collection's elements, which says how many.
         "LPOP" | "RPOP" | "SRANDMEMBER" => {
             ensure_counted(command, &[], max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![argument(command, 1)?.to_string()])))
         }
         "HRANDFIELD" | "ZRANDMEMBER" => {
             let tail: &[&str] = if name == "HRANDFIELD" {
@@ -774,14 +851,14 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
                 &["WITHSCORES"]
             };
             ensure_counted(command, tail, max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![argument(command, 1)?.to_string()])))
         }
         "LINDEX" => {
-            argument(command, 1)?;
+            let key = argument(command, 1)?.to_string();
             integer(&name, argument(command, 2)?)?;
             // One element or none, which the row limit still has to allow.
             ensure_count(&name, "COUNT", None, max_rows)?;
-            Ok(None)
+            Ok(Some(Sizing::Memory(vec![key])))
         }
         "LPOS" => {
             argument(command, 1)?;
@@ -900,14 +977,9 @@ pub(crate) async fn execute_query(
             // Measuring and fetching are one round trip apart, so a collection that grows in
             // between is still trimmed on arrival, as every reply is.
             if let Some(sizing) = &sizings[index] {
-                let mut total = 0usize;
-                for probe in sizing.probes() {
-                    let size = driver
-                        .execute(&command(&probe), deadline, policy.timeout_ms)
-                        .await?;
-                    total = total.saturating_add(sizing.measured(size)?);
-                }
-                sizing.ensure_within(total, policy.max_rows)?;
+                sizing
+                    .check(driver, deadline, policy.timeout_ms, policy.max_rows)
+                    .await?;
             }
             let started = Instant::now();
             let value = driver
@@ -1018,9 +1090,27 @@ fn shape_reply(
             budget,
         )),
         "TIME" => rows(time_row(value, budget)),
-        "MGET" => rows(labeled(&command[1..], value, "key", max_rows, budget)),
-        "HMGET" => rows(labeled(&command[2..], value, "field", max_rows, budget)),
-        "SMISMEMBER" => rows(labeled(&command[2..], value, "member", max_rows, budget)),
+        "MGET" => rows(labeled(
+            command.get(1..).unwrap_or(&[]),
+            value,
+            "key",
+            max_rows,
+            budget,
+        )),
+        "HMGET" => rows(labeled(
+            command.get(2..).unwrap_or(&[]),
+            value,
+            "field",
+            max_rows,
+            budget,
+        )),
+        "SMISMEMBER" => rows(labeled(
+            command.get(2..).unwrap_or(&[]),
+            value,
+            "member",
+            max_rows,
+            budget,
+        )),
         "HGETALL" => rows(pairs(value, "field", "value", max_rows, budget)),
         "CONFIG" if subcommand.as_deref() == Some("GET") => {
             rows(pairs(value, "parameter", "value", max_rows, budget))
@@ -1479,15 +1569,17 @@ pub(crate) async fn browse_object(
                     limit,
                     ByteBudget::new(MAX_RESULT_BYTES),
                 );
-                for key in scan::describe_keys(driver, &page).await? {
-                    let cells = vec![
-                        key.key,
-                        DataValue::String(key.kind),
-                        DataValue::Int(key.ttl_seconds),
-                        key.value,
-                    ];
-                    if !rows.keep(cells) {
-                        break;
+                'chunks: for chunk in page.chunks(scan::DESCRIBE_CHUNK) {
+                    for key in scan::describe_keys(driver, chunk).await? {
+                        let cells = vec![
+                            key.key,
+                            DataValue::String(key.kind),
+                            DataValue::Int(key.ttl_seconds),
+                            key.value,
+                        ];
+                        if !rows.keep(cells) {
+                            break 'chunks;
+                        }
                     }
                 }
                 let (mut tabular, mut warnings, _) = rows.into_result(limit);
@@ -2071,7 +2163,10 @@ mod tests {
     fn range_reads_are_bounded_by_their_indexes() {
         // A window of at most `max_rows` elements, however long the list is.
         for line in ["LRANGE l 0 99", "LRANGE l -10 9", "LRANGE l 9 0", "lrange l 5 5"] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         let detail = refusal("LRANGE l 0 100", 100);
         assert!(
@@ -2087,7 +2182,10 @@ mod tests {
         }
 
         // A sorted set by rank is a window too.
-        assert!(bounded("ZREVRANGE z 0 9 WITHSCORES", 10).unwrap().is_none());
+        assert!(matches!(
+            bounded("ZREVRANGE z 0 9 WITHSCORES", 10).unwrap(),
+            Some(Sizing::Memory(_))
+        ));
         assert!(refusal("ZREVRANGE z 0 10", 10).contains("11 elements"));
         assert!(refusal("ZREVRANGE z 0 -1", 100).contains("counts from the end"));
 
@@ -2122,7 +2220,10 @@ mod tests {
             "ZRANGE z 0 9 REV",
             "ZRANGE z -5 9",
         ] {
-            assert!(bounded(line, 10).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 10).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         assert!(refusal("ZRANGE z 0 10", 10).contains("11 elements"));
         assert!(refusal("ZRANGE z 0 -1", 100).contains("counts from the end"));
@@ -2144,7 +2245,10 @@ mod tests {
             "ZRANGE z -inf +inf BYSCORE REV LIMIT 50 10 WITHSCORES",
             "ZRANGE z - + BYLEX LIMIT 0 0",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         assert!(refusal("ZRANGE z -inf +inf BYSCORE LIMIT 0 101", 100).contains("101"));
         // A negative count reads every member from the offset on.
@@ -2171,7 +2275,10 @@ mod tests {
             "ZRANGEBYSCORE z -inf +inf LIMIT 0 100 WITHSCORES",
             "ZREVRANGEBYSCORE z +inf -inf WITHSCORES LIMIT 10 100",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         assert!(refusal("ZRANGEBYSCORE z -inf +inf LIMIT 0 -1", 100).contains("-1"));
         assert!(refusal("ZRANGEBYSCORE z -inf +inf LIMIT 0 101", 100).contains("101"));
@@ -2187,7 +2294,10 @@ mod tests {
             "XRANGE s 1526919030474-55 + COUNT 10",
             "XREVRANGE s + - COUNT 10",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         // Over the row limit, zero, or negative: none of them is a bound qdx can rely on.
         for count in ["101", "1000000", "0", "-1"] {
@@ -2250,16 +2360,21 @@ mod tests {
             vec![vec!["STRLEN".to_string(), "k".to_string()]]
         );
 
-        // A read bounded by its own arguments is not sized, nor is anything else.
+        // Scalar reads, keyspace SCAN, GETRANGE, and writes do not run a MEMORY USAGE probe.
         for line in [
             "SCAN 0 MATCH * COUNT 10",
-            "LPOP l 5",
             "PING",
-            "LRANGE l 0 9",
             "GETRANGE k 0 9",
             "SET k v",
         ] {
             assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+        }
+        // Collection reads run a MEMORY USAGE byte probe before being sent.
+        for line in ["LPOP l 5", "LRANGE l 0 9"] {
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         // A command too short to name its key is refused, as is an empty one.
         assert!(is_refused("HGETALL", 100));
@@ -2316,7 +2431,12 @@ mod tests {
             // A key is not an option, whatever it is called.
             "SSCAN COUNT 0 COUNT 10",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            let s = bounded(line, 100).unwrap();
+            if line.to_ascii_uppercase().starts_with("SCAN ") {
+                assert!(s.is_none(), "{line}");
+            } else {
+                assert!(matches!(s, Some(Sizing::Memory(_))), "{line}");
+            }
         }
 
         // Without COUNT a page is as long as the server chooses.
@@ -2508,7 +2628,10 @@ mod tests {
             // The offset only skips elements, so it does not change how many come back.
             "SORT l LIMIT -5 10",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         // Without LIMIT the whole collection is returned.
         for line in ["SORT l", "SORT l BY w->*", "SORT_RO l ALPHA", "SORT l ASC DESC"] {
@@ -2554,7 +2677,10 @@ mod tests {
             // A stream is not an option, whatever it is called.
             "XREAD COUNT 5 STREAMS COUNT 0",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
 
         // BLOCK would hold the shared connection until an entry arrives.
@@ -2648,7 +2774,10 @@ mod tests {
             "LINDEX l 0",
             "LINDEX l -1",
         ] {
-            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+            assert!(
+                matches!(bounded(line, 100).unwrap(), Some(Sizing::Memory(_))),
+                "{line}"
+            );
         }
         // Zero, negative, or over the limit: none is a bound. To the server a negative count is
         // "as many as there are", and to a pop, a block until one comes.

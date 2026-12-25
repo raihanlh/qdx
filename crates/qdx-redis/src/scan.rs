@@ -23,7 +23,7 @@ pub const PREVIEW_MEMBERS: i64 = 100;
 pub const PREVIEW_STREAM_ENTRIES: i64 = 10;
 
 /// Keys described per pipelined round trip.
-const DESCRIBE_CHUNK: usize = 100;
+pub(crate) const DESCRIBE_CHUNK: usize = 100;
 
 /// What ended a `SCAN` walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +197,7 @@ struct KeyFacts {
     set_len: i64,
     zset_len: i64,
     stream_len: i64,
+    memory_bytes: Option<i64>,
 }
 
 async fn describe_chunk(driver: &RedisDriver, chunk: &[Vec<u8>]) -> Result<Vec<KeyRow>> {
@@ -210,11 +211,12 @@ async fn describe_chunk(driver: &RedisDriver, chunk: &[Vec<u8>]) -> Result<Vec<K
         probes.cmd("SCARD").arg(key.as_slice());
         probes.cmd("ZCARD").arg(key.as_slice());
         probes.cmd("XLEN").arg(key.as_slice());
+        probes.cmd("MEMORY").arg("USAGE").arg(key.as_slice());
     }
-    // Eight probes per key, in the order they were sent.
+    // Nine probes per key, in the order they were sent.
     let replies = driver.read_pipeline(&probes).await?;
-    let (probe_rows, remainder) = replies.as_chunks::<8>();
-    debug_assert!(remainder.is_empty(), "eight probes were sent for every key");
+    let (probe_rows, remainder) = replies.as_chunks::<9>();
+    debug_assert!(remainder.is_empty(), "nine probes were sent for every key");
     let facts: Vec<KeyFacts> = probe_rows
         .iter()
         .map(|probe| {
@@ -231,17 +233,23 @@ async fn describe_chunk(driver: &RedisDriver, chunk: &[Vec<u8>]) -> Result<Vec<K
                 set_len: int(5).unwrap_or(0),
                 zset_len: int(6).unwrap_or(0),
                 stream_len: int(7).unwrap_or(0),
+                memory_bytes: int(8),
             }
         })
         .collect();
 
     // The preview, by type: one bounded read per key, all in one pipeline.
+    // Skip collection reads whose engine memory exceeds MAX_CELL_BYTES (`F-f6b826d4fd`).
+    let max_preview = i64::try_from(MAX_CELL_BYTES).unwrap_or(i64::MAX);
     let mut reads = redis::pipe();
     let mut preview_asked = Vec::with_capacity(chunk.len());
     for (key, facts) in chunk.iter().zip(&facts) {
         let key = key.as_slice();
         let before = reads.len();
-        match facts.kind.as_str() {
+        let too_large = facts.kind != "string"
+            && facts.memory_bytes.is_some_and(|b| b > max_preview);
+        if !too_large {
+            match facts.kind.as_str() {
             "string" => {
                 reads
                     .cmd("GETRANGE")
@@ -297,6 +305,7 @@ async fn describe_chunk(driver: &RedisDriver, chunk: &[Vec<u8>]) -> Result<Vec<K
             }
             // A key that vanished needs no read, and a module type has none qdx could bound.
             _ => {}
+            }
         }
         preview_asked.push(reads.len() > before);
     }
@@ -356,6 +365,13 @@ fn preview(facts: &KeyFacts, reply: Option<Value>) -> DataValue {
         ("none", _) => DataValue::Null,
         (module, _) if read_kind(module).is_none() => {
             DataValue::String(format!("<{module} value>"))
+        }
+        (kind, None) if kind != "string" => {
+            if let Some(bytes) = facts.memory_bytes {
+                DataValue::String(format!("<{bytes} bytes, too large to preview>"))
+            } else {
+                DataValue::Null
+            }
         }
         (_, None) => DataValue::Null,
         // The key changed type between the two pipelines, or its read was refused.
@@ -480,6 +496,7 @@ mod tests {
             set_len: len,
             zset_len: len,
             stream_len: len,
+            memory_bytes: None,
         }
     }
 

@@ -3943,16 +3943,67 @@ fn validate_sql_statements_in(
     Ok(rendered)
 }
 
+fn is_forbidden_postgres_function(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "dblink"
+        || lower.starts_with("dblink_")
+        || lower.contains("_fdw_")
+        || matches!(
+            lower.as_str(),
+            "pg_read_file"
+                | "pg_read_binary_file"
+                | "pg_ls_dir"
+                | "pg_ls_logdir"
+                | "pg_ls_waldir"
+                | "pg_ls_tmpdir"
+                | "pg_ls_archive_statusdir"
+                | "pg_stat_file"
+                | "lo_import"
+                | "lo_export"
+                | "pg_execute_server_program"
+        )
+}
+
 fn ensure_postgres_statement_safe(stmt: &Statement, rendered: &str) -> Result<()> {
-    let first_word = rendered
+    let words: Vec<String> = rendered
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .find(|w| !w.is_empty())
-        .map(str::to_ascii_uppercase);
-    if matches!(stmt, Statement::Copy { .. }) || first_word.as_deref() == Some("COPY") {
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if matches!(stmt, Statement::Copy { .. })
+        || words.first().map(String::as_str) == Some("COPY")
+    {
         return Err(QdxError::ReadOnlyViolation(
             "PostgreSQL COPY is not permitted because it accesses files or programs on the database host"
                 .into(),
         ));
+    }
+    if (words.first().map(String::as_str) == Some("CREATE")
+        && matches!(
+            words.get(1).map(String::as_str),
+            Some("FOREIGN" | "SERVER" | "USER")
+        )
+        && (words.get(1).map(String::as_str) == Some("SERVER")
+            || (words.get(1).map(String::as_str) == Some("FOREIGN")
+                && matches!(words.get(2).map(String::as_str), Some("DATA" | "TABLE")))
+            || (words.get(1).map(String::as_str) == Some("USER")
+                && words.get(2).map(String::as_str) == Some("MAPPING"))))
+        || (words.first().map(String::as_str) == Some("IMPORT")
+            && words.get(1).map(String::as_str) == Some("FOREIGN")
+            && words.get(2).map(String::as_str) == Some("SCHEMA"))
+    {
+        return Err(QdxError::ReadOnlyViolation(
+            "PostgreSQL foreign-data-wrapper DDL is not permitted".into(),
+        ));
+    }
+    if let Some(name) = called_function_names(rendered)
+        .into_iter()
+        .find(|name| is_forbidden_postgres_function(name))
+    {
+        return Err(QdxError::ReadOnlyViolation(format!(
+            "PostgreSQL function '{name}' is not permitted because it crosses database or host boundaries"
+        )));
     }
     Ok(())
 }
@@ -4216,28 +4267,52 @@ fn ensure_clickhouse_statement_safe(rendered: &str) -> Result<()> {
         ));
     }
 
-    // Strict allow-list on `ENGINE = <name>`
-    let mut rest = upper.as_str();
-    while let Some(pos) = rest.find("ENGINE") {
-        let after_kw = &rest[pos + "ENGINE".len()..];
-        let trimmed = after_kw.trim_start();
-        if let Some(after_eq) = trimmed.strip_prefix('=') {
-            let eng_start = after_eq.trim_start();
+    // Strict allow-list on `ENGINE = <name>` (and `ENGINE <name>` on CREATE/ATTACH).
+    // Fail closed when the engine name is quoted, parenthesised, or otherwise non-bare.
+    let leading_word = upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|w| !w.is_empty());
+    let is_ddl = matches!(leading_word, Some("CREATE" | "ATTACH"));
+    let mut offset = 0usize;
+    while let Some(rel) = upper[offset..].find("ENGINE") {
+        let pos = offset + rel;
+        let prev_is_ident = upper[..pos]
+            .bytes()
+            .next_back()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let after_pos = pos + "ENGINE".len();
+        let next_is_ident = upper[after_pos..]
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+        offset = after_pos;
+        if prev_is_ident || next_is_ident {
+            continue;
+        }
+        let trimmed = upper[after_pos..].trim_start();
+        let eng_start = if let Some(after_eq) = trimmed.strip_prefix('=') {
+            Some(after_eq.trim_start())
+        } else if is_ddl {
+            Some(trimmed)
+        } else {
+            None
+        };
+        if let Some(eng_start) = eng_start {
             let eng_len = eng_start
                 .bytes()
                 .position(|b| !b.is_ascii_alphanumeric() && b != b'_')
                 .unwrap_or(eng_start.len());
-            if eng_len > 0 {
-                let engine = &eng_start[..eng_len];
-                if !CLICKHOUSE_ALLOWED_ENGINES.contains(&engine.to_ascii_lowercase().as_str()) {
-                    return Err(QdxError::ReadOnlyViolation(format!(
-                        "ClickHouse table engine '{engine}' is not permitted; only local storage engines are allowed"
-                    )));
-                }
+            if eng_len == 0 {
+                return Err(QdxError::ReadOnlyViolation(
+                    "ClickHouse table engine must be a bare local storage engine identifier".into(),
+                ));
             }
-            rest = eng_start;
-        } else {
-            rest = after_kw;
+            let engine = &eng_start[..eng_len];
+            if !CLICKHOUSE_ALLOWED_ENGINES.contains(&engine.to_ascii_lowercase().as_str()) {
+                return Err(QdxError::ReadOnlyViolation(format!(
+                    "ClickHouse table engine '{engine}' is not permitted; only local storage engines are allowed"
+                )));
+            }
         }
     }
     Ok(())
@@ -4761,6 +4836,59 @@ pub fn ensure_sql_confined_to_database(
                 if let Some(having) = &select.having {
                     walk_expr_names(having, depth + 1, allowed, check_db_ident, check_name)?;
                 }
+                if let Some(Distinct::On(exprs)) = &select.distinct {
+                    for e in exprs {
+                        walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                    }
+                }
+                if let Some(TopQuantity::Expr(expr)) =
+                    select.top.as_ref().and_then(|top| top.quantity.as_ref())
+                {
+                    walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+                for cb in &select.connect_by {
+                    match cb {
+                        ConnectByKind::ConnectBy { relationships, .. } => {
+                            for e in relationships {
+                                walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                            }
+                        }
+                        ConnectByKind::StartWith { condition, .. } => {
+                            walk_expr_names(
+                                condition,
+                                depth + 1,
+                                allowed,
+                                check_db_ident,
+                                check_name,
+                            )?;
+                        }
+                    }
+                }
+                for e in &select.cluster_by {
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+                for e in &select.distribute_by {
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+                for o in &select.sort_by {
+                    walk_expr_names(&o.expr, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+                for def in &select.named_window {
+                    if let NamedWindowExpr::WindowSpec(spec) = &def.1 {
+                        for e in &spec.partition_by {
+                            walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                        }
+                        for o in &spec.order_by {
+                            walk_expr_names(
+                                &o.expr,
+                                depth + 1,
+                                allowed,
+                                check_db_ident,
+                                check_name,
+                            )?;
+                        }
+                    }
+                }
                 if let Some(qualify) = &select.qualify {
                     walk_expr_names(qualify, depth + 1, allowed, check_db_ident, check_name)?;
                 }
@@ -4994,6 +5122,16 @@ pub fn ensure_sql_confined_to_database(
             }
             Statement::AlterTable(at) => {
                 check_name(&at.name)?;
+                for op in &at.operations {
+                    if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } = op {
+                        match table_name {
+                            sqlparser::ast::RenameTableNameKind::To(name)
+                            | sqlparser::ast::RenameTableNameKind::As(name) => {
+                                check_name(name)?;
+                            }
+                        }
+                    }
+                }
             }
             Statement::CreateIndex(ci) => {
                 if let Some(name) = &ci.name {
@@ -12691,5 +12829,52 @@ mod mysql_tests {
                 "DuckDB write policy must refuse: {sql}"
             );
         }
+        // Run 13: ClickHouse quoted/bare engine bypass, PG dblink/FDW, SELECT named_window & ALTER RENAME.
+        for sql in [
+            r#"CREATE TABLE t (a String) ENGINE = "Distributed"(c, d, t)"#,
+            "CREATE TABLE t (a String) ENGINE = `MaterializedPostgreSQL`('h', 'd', 't', 'u', 'p')",
+            "CREATE TABLE t (a String) ENGINE Distributed(c, d, t)",
+        ] {
+            assert!(
+                validate_sql_statements_for_driver(DriverKind::ClickHouse, sql, &rw).is_err(),
+                "ClickHouse write policy must refuse: {sql}"
+            );
+        }
+        assert!(
+            validate_sql_statements_for_driver(
+                DriverKind::ClickHouse,
+                "CREATE TABLE m (id UInt64) ENGINE = Memory",
+                &rw
+            )
+            .is_ok()
+        );
+        for sql in [
+            "SELECT * FROM dblink('dbname=other', 'SELECT 1') AS t(x int)",
+            "SELECT dblink_exec('dbname=other', 'DELETE FROM t')",
+            "SELECT postgres_fdw_get_connections()",
+            "SELECT pg_read_file('/etc/passwd')",
+            "CREATE FOREIGN DATA WRAPPER evil",
+        ] {
+            assert!(
+                validate_sql_statements_for_driver(DriverKind::Postgres, sql, &rw).is_err(),
+                "Postgres write policy must refuse: {sql}"
+            );
+        }
+        assert!(
+            ensure_sql_confined_to_database(
+                "SELECT a FROM app.t WINDOW w AS (PARTITION BY (SELECT count(*) FROM other_db.secrets))",
+                SqlDialect::Mysql,
+                "app"
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_sql_confined_to_database(
+                "ALTER TABLE app.t RENAME TO other_db.t",
+                SqlDialect::Mysql,
+                "app"
+            )
+            .is_err()
+        );
     }
 }
