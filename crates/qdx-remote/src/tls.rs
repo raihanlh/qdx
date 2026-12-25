@@ -147,6 +147,13 @@ pub(crate) fn peer_bucket_ip(ip: IpAddr) -> IpAddr {
                 return IpAddr::V4(v4);
             }
             let mut octets = v6.octets();
+            // RFC 6052 well-known NAT64 prefix `64:ff9b::/96`: extract embedded IPv4 address
+            // so distinct IPv4 clients behind NAT64 do not share one `/64` bucket.
+            if octets[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
+                return IpAddr::V4(std::net::Ipv4Addr::new(
+                    octets[12], octets[13], octets[14], octets[15],
+                ));
+            }
             octets[8..].fill(0);
             IpAddr::V6(Ipv6Addr::from(octets))
         }

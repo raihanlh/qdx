@@ -438,8 +438,11 @@ fn parse_ssl_mode_str(raw: &str) -> Option<TlsMode> {
 /// An enabled SSL handler that names a TLS mode qdx cannot read is reported as `VerifyFull`.
 /// Dropping such a mode to the unauthenticated `Require` would silently take the verification
 /// the handler asked for away from the connection; the strict mode instead makes a server that
-/// cannot satisfy it fail loudly. Only a handler that switches TLS on without naming any mode
-/// is reported as `Require`.
+/// cannot satisfy it fail loudly.
+///
+/// TLS that is only switched on names no level of verification either, so it fails closed the
+/// same way: an enabled handler without a mode key and a bare `ssl` property are both reported
+/// as `VerifyFull`. `Require` is reported only when a mode string names it.
 fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
     if let Some(handlers) = cfg.get("handlers").and_then(Value::as_object) {
         for key in [
@@ -464,7 +467,9 @@ fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
                             .unwrap_or(TlsMode::VerifyFull),
                     );
                 }
-                return Some(TlsMode::Require);
+                // Switched on without naming a mode: the strict mode, never the unauthenticated
+                // `Require`, which would encrypt the connection while verifying nobody.
+                return Some(TlsMode::VerifyFull);
             }
         }
     }
@@ -483,7 +488,9 @@ fn explicit_dbeaver_tls_mode(cfg: &Value) -> Option<TlsMode> {
             if ssl.as_bool() == Some(true)
                 || ssl.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
             {
-                return Some(TlsMode::Require);
+                // Only switched on, with no mode key naming a level: fail closed like an
+                // enabled handler that names none.
+                return Some(TlsMode::VerifyFull);
             }
             if ssl.as_bool() == Some(false)
                 || ssl
@@ -1168,6 +1175,28 @@ mod tests {
                         "handlers": { "ssl": { "enabled": true } }
                     }
                 },
+                "prod-ssl-on": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "prod-ssl-on",
+                    "configuration": {
+                        "type": "prod",
+                        "host": "db.internal",
+                        "database": "app",
+                        "properties": { "ssl": true }
+                    }
+                },
+                "dev-ssl-required": {
+                    "provider": "postgresql",
+                    "driver": "postgres-jdbc",
+                    "name": "dev-ssl-required",
+                    "configuration": {
+                        "type": "dev",
+                        "host": "db.internal",
+                        "database": "app",
+                        "properties": { "sslmode": "require" }
+                    }
+                },
                 "prod-ssl-verify-ca": {
                     "provider": "postgresql",
                     "driver": "postgres-jdbc",
@@ -1237,12 +1266,18 @@ mod tests {
         assert_eq!(find("prod-default"), (EnvironmentTag::Prod, TlsMode::VerifyFull, false));
         assert_eq!(find("dev-default"), (EnvironmentTag::Development, TlsMode::Require, false));
 
-        // Explicit DBeaver settings are reproduced, never downgraded.
+        // Explicit DBeaver settings are reproduced, never downgraded, and a mode string naming
+        // `require` is taken at its word.
         assert_eq!(find("prod-ssl-verify"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
         assert_eq!(find("prod-ssl-verify-ca"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
-        assert_eq!(find("prod-ssl-enabled"), (EnvironmentTag::Prod, TlsMode::Require, true));
         assert_eq!(find("prod-ssl-prefer"), (EnvironmentTag::Prod, TlsMode::Prefer, true));
+        assert_eq!(find("dev-ssl-required"), (EnvironmentTag::Development, TlsMode::Require, true));
         assert_eq!(find("dev-ssl-disabled"), (EnvironmentTag::Development, TlsMode::Disable, true));
+
+        // TLS switched on without a mode named fails closed to the strict mode, whether an SSL
+        // handler or a bare `ssl` property turned it on.
+        assert_eq!(find("prod-ssl-enabled"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
+        assert_eq!(find("prod-ssl-on"), (EnvironmentTag::Prod, TlsMode::VerifyFull, true));
     }
 
     #[test]
@@ -1297,8 +1332,7 @@ mod tests {
         };
 
         // The handler names a TLS mode, but not one qdx can read: the connection is imported
-        // with the strict mode, never with the unverified `require` an enabled handler falls
-        // back to when it names no mode at all.
+        // with the strict mode, never with the unverified `require`.
         for unreadable in [
             serde_json::json!({ "sslMode": "some-future-mode" }),
             serde_json::json!({ "ssl.mode": "" }),
@@ -1321,14 +1355,16 @@ mod tests {
             );
         }
 
-        // Only a handler that switches TLS on without naming any mode is `require`.
+        // A handler that only switches TLS on names no level of verification either, so it
+        // fails closed the same way: `require` would encrypt the connection while
+        // authenticating nobody.
         for no_mode in [
             serde_json::json!({}),
             serde_json::json!({ "useSSL": "true", "connectTimeout": "10" }),
         ] {
             assert_eq!(
                 explicit_dbeaver_tls_mode(&handler(no_mode.clone())),
-                Some(TlsMode::Require),
+                Some(TlsMode::VerifyFull),
                 "{no_mode}"
             );
         }
@@ -1336,10 +1372,11 @@ mod tests {
             explicit_dbeaver_tls_mode(&serde_json::json!({
                 "handlers": { "mysql_ssl": { "enabled": true } }
             })),
-            Some(TlsMode::Require)
+            Some(TlsMode::VerifyFull)
         );
 
-        // The Connector/J spellings are read as the driver means them.
+        // The Connector/J spellings are read as the driver means them; `required` is the one
+        // that imports as `require`.
         for (mode, expected) in [
             ("VERIFY_IDENTITY", TlsMode::VerifyFull),
             ("VERIFY_CA", TlsMode::VerifyFull),
@@ -1351,6 +1388,55 @@ mod tests {
                 explicit_dbeaver_tls_mode(&handler(serde_json::json!({ "sslMode": mode }))),
                 Some(expected),
                 "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn dbeaver_ssl_property_switched_on_without_a_mode_fails_closed() {
+        // A bare `ssl` switch says that TLS is used, not that the server is verified, so the
+        // connection takes the strict mode for it: `require` would encrypt the connection
+        // while authenticating nobody.
+        for switched_on in [
+            serde_json::json!({ "properties": { "ssl": true } }),
+            serde_json::json!({ "properties": { "ssl": "true" } }),
+            serde_json::json!({ "properties": { "ssl": "TRUE", "connectTimeout": "10" } }),
+        ] {
+            assert_eq!(
+                explicit_dbeaver_tls_mode(&switched_on),
+                Some(TlsMode::VerifyFull),
+                "{switched_on}"
+            );
+            // It is an explicit setting, so the import does not report the connection as
+            // carrying no TLS setting.
+            assert_eq!(
+                detect_dbeaver_tls_mode(&switched_on, EnvironmentTag::Development),
+                (TlsMode::VerifyFull, true),
+                "{switched_on}"
+            );
+        }
+
+        // `require` is imported only when a mode string names it, and a mode string is read
+        // even next to a bare switch, which then does not decide.
+        let named = [
+            (serde_json::json!({ "sslmode": "require" }), TlsMode::Require),
+            (serde_json::json!({ "ssl": true, "sslMode": "REQUIRED" }), TlsMode::Require),
+            (serde_json::json!({ "ssl": false, "sslmode": "verify-full" }), TlsMode::VerifyFull),
+        ];
+        for (props, expected) in named {
+            let cfg = serde_json::json!({ "properties": props });
+            assert_eq!(explicit_dbeaver_tls_mode(&cfg), Some(expected), "{cfg}");
+        }
+
+        // Switched off is off.
+        for switched_off in [
+            serde_json::json!({ "properties": { "ssl": false } }),
+            serde_json::json!({ "properties": { "ssl": "false" } }),
+        ] {
+            assert_eq!(
+                explicit_dbeaver_tls_mode(&switched_off),
+                Some(TlsMode::Disable),
+                "{switched_off}"
             );
         }
     }

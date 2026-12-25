@@ -515,7 +515,7 @@ async fn execute_query_decodes_every_type_under_a_readonly_policy() {
             "ZRANGE zset:small 0 100 WITHSCORES\n",
             "ZRANGE zset:small 0 100\n",
             "XRANGE stream:small - + COUNT 100\n",
-            "HSCAN hash:small 0\n",
+            "HSCAN hash:small 0 COUNT 100\n",
             "SCAN 0 MATCH users:* COUNT 100\n",
             "TYPE zset:small\n",
             "PTTL str:plain\n",

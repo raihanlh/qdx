@@ -123,9 +123,7 @@ impl Slot {
                 profile_read_only: read_only,
                 connection: Mutex::new(connection),
             };
-            if read_only {
-                slot.lock_down()?;
-            }
+            slot.lock_down(true)?;
             return Ok(slot);
         }
         let mut config = Config::default();
@@ -147,9 +145,7 @@ impl Slot {
             profile_read_only: read_only,
             connection: Mutex::new(connection),
         };
-        if read_only {
-            slot.lock_down()?;
-        }
+        slot.lock_down(read_only)?;
         Ok(slot)
     }
 
@@ -159,13 +155,16 @@ impl Slot {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes a connection down for readonly use, and fails closed when DuckDB does not
-    /// confirm every guard.
-    fn lock_down(&self) -> Result<()> {
+    /// Closes a connection down and fails closed when DuckDB does not confirm every guard.
+    ///
+    /// Every connection disables external access and locks configuration. Readonly and
+    /// in-memory connections additionally disable `LocalFileSystem`; writable on-disk files
+    /// keep `LocalFileSystem` enabled so DuckDB can commit their own WAL.
+    fn lock_down(&self, disable_local_fs: bool) -> Result<()> {
         let conn = self.lock();
         let refuse = |what: &str, err: &duckdb::Error| {
             QdxError::Connection(format!(
-                "DuckDB could not {what} for the readonly connection: {}",
+                "DuckDB could not {what} for the connection: {}",
                 describe(err)
             ))
         };
@@ -191,21 +190,23 @@ impl Slot {
                     .map_err(|err| refuse("load an extension already installed", &err))?;
             }
         }
-        conn.execute_batch(
+        let lockdown_sql = if disable_local_fs {
             "SET enable_external_access = false; \
              SET disabled_filesystems = 'LocalFileSystem'; \
-             SET lock_configuration = true;",
-        )
-        .map_err(|err| refuse("lock down", &err))?;
-        let guards = guards(&conn).map_err(|err| refuse("confirm the readonly guards of", &err))?;
-        if !(guards.external_access_refused
-            && guards.local_filesystem_disabled
-            && guards.configuration_locked)
-        {
+             SET lock_configuration = true;"
+        } else {
+            "SET enable_external_access = false; \
+             SET lock_configuration = true;"
+        };
+        conn.execute_batch(lockdown_sql)
+            .map_err(|err| refuse("lock down", &err))?;
+        let guards = guards(&conn).map_err(|err| refuse("confirm the guards of", &err))?;
+        let ok = guards.external_access_refused
+            && guards.configuration_locked
+            && (!disable_local_fs || guards.local_filesystem_disabled);
+        if !ok {
             return Err(QdxError::Connection(
-                "DuckDB did not lock down the readonly connection as asked; refusing to use \
-                 it"
-                .into(),
+                "DuckDB did not lock down the connection as asked; refusing to use it".into(),
             ));
         }
         drop(conn);
@@ -608,13 +609,25 @@ mod tests {
         let (file, path) = database();
         let slot = Arc::new(Slot::open(&path, false).unwrap());
 
-        // `automatic`: the access mode of a file opened for writing, and no guard on.
+        // `automatic`: the access mode of a file opened for writing. External access is
+        // refused and configuration is locked on every connection; LocalFileSystem stays
+        // enabled only so DuckDB can commit the open database's own WAL.
         let guards = guards_of(&slot).await;
         assert_eq!(guards.access_mode, "automatic");
+        assert!(guards.external_access_refused);
+        assert!(guards.configuration_locked);
+        assert!(!guards.local_filesystem_disabled);
+        let csv_err = attempt(
+            &slot,
+            Mode::ReadWrite,
+            "SELECT * FROM read_csv('x.csv')".to_string(),
+        )
+        .await;
         assert!(
-            !guards.external_access_refused
-                && !guards.local_filesystem_disabled
-                && !guards.configuration_locked
+            csv_err.contains("disabled by configuration")
+                || csv_err.contains("enable_external_access")
+                || csv_err.contains("external access"),
+            "read_csv should be refused: {csv_err}"
         );
         for sql in ["INSERT INTO t VALUES (1)", "DELETE FROM t"] {
             let complaint = attempt(&slot, Mode::ReadOnly, sql.to_string()).await;

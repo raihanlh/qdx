@@ -1,11 +1,21 @@
 use crate::error::{QdxError, Result};
-use crate::policy::{is_redis_comment_line, parse_redis_command_line, redis_quote_arg};
+use crate::policy::{
+    MAX_SQL_INPUT_BYTES, is_redis_comment_line, parse_redis_command_line, redis_quote_arg,
+};
 use crate::profile::DriverKind;
 
 /// Pure in-memory formatter for SQL (PostgreSQL and SQLite), MQL JSON (MongoDB), and Redis
 /// command batches. Preserves string literals, quoted identifiers, comments, and `:param`
 /// placeholders.
+///
+/// A query longer than [`MAX_SQL_INPUT_BYTES`](crate::policy::MAX_SQL_INPUT_BYTES) is handed
+/// back exactly as it came: it is more than any driver accepts, and checking that first keeps
+/// the work below bounded.
 pub fn format_query(driver: DriverKind, query: &str) -> Result<String> {
+    if query.len() > MAX_SQL_INPUT_BYTES {
+        return Ok(query.to_string());
+    }
+
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(QdxError::Query("query must not be empty".into()));
@@ -70,6 +80,14 @@ fn format_redis_commands(query: &str) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+/// Whether `text` begins with `prefix`, ASCII letters compared without regard to case. Looks
+/// at the bytes of `prefix` where they are, so it never allocates an uppercased copy of `text`.
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /// Re-flows the clauses of `sql` onto their own lines. `sqlite_quotes` also keeps
@@ -204,10 +222,12 @@ fn format_sql_text(sql: &str, sqlite_quotes: bool) -> String {
         // Check SQL clause keyword boundary when preceded by start/whitespace
         let at_word_start = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(';
         if at_word_start {
+            // Only the keyword's own bytes are read. Uppercasing the remainder of the query
+            // instead would copy it at every word start, a cost that grows with the square of
+            // the query's length.
             let rest = &sql[i..];
-            let rest_upper = rest.to_ascii_uppercase();
             if let Some(&kw) = CLAUSES.iter().find(|kw| {
-                rest_upper.starts_with(*kw)
+                starts_with_ignore_ascii_case(rest, kw)
                     && rest
                         .as_bytes()
                         .get(kw.len())
@@ -352,5 +372,81 @@ mod tests {
             "SELECT `from here`, a\nFROM t\nWHERE x = 1\nORDER BY ts desc\nLIMIT 10"
         );
         assert!(format_query(DriverKind::ClickHouse, "   ").is_err());
+    }
+
+    #[test]
+    fn oversized_queries_are_returned_unchanged() {
+        use std::time::{Duration, Instant};
+
+        // Exactly at the limit is still formatted.
+        let at_limit = format!(
+            "select 1 from t where x = '{}'",
+            "y".repeat(MAX_SQL_INPUT_BYTES - "select 1 from t where x = ''".len())
+        );
+        assert_eq!(at_limit.len(), MAX_SQL_INPUT_BYTES);
+        let formatted = format_query(DriverKind::Postgres, &at_limit).unwrap();
+        assert!(
+            formatted.starts_with("SELECT 1\nFROM t\nWHERE x = '"),
+            "{formatted}"
+        );
+
+        // One byte over, a query comes back exactly as it was given, for every driver, and
+        // without being looked at: text that would be reported as unparsable is returned too.
+        let one_over = format!("{at_limit} ");
+        assert_eq!(one_over.len(), MAX_SQL_INPUT_BYTES + 1);
+        for driver in [
+            DriverKind::Postgres,
+            DriverKind::Sqlite,
+            DriverKind::ClickHouse,
+            DriverKind::DuckDb,
+            DriverKind::Mysql,
+            DriverKind::MariaDb,
+            DriverKind::Mongo,
+            DriverKind::Redis,
+        ] {
+            assert_eq!(format_query(driver, &one_over).unwrap(), one_over);
+        }
+        let unclosed_json = format!(r#"{{"find": "{}"#, "x".repeat(MAX_SQL_INPUT_BYTES));
+        assert_eq!(
+            format_query(DriverKind::Mongo, &unclosed_json).unwrap(),
+            unclosed_json
+        );
+        let unclosed_quote = format!("GET \"{}", "x".repeat(MAX_SQL_INPUT_BYTES));
+        assert_eq!(
+            format_query(DriverKind::Redis, &unclosed_quote).unwrap(),
+            unclosed_quote
+        );
+
+        // The limit is checked before any of the work: a far larger query costs one length
+        // comparison and the copy of the result. Formatted, this one would uppercase the whole
+        // remainder of the query at each of its quarter of a million word starts.
+        let huge = "select a from b where c ".repeat(45_000);
+        assert!(huge.len() > 8 * MAX_SQL_INPUT_BYTES);
+        let started = Instant::now();
+        assert_eq!(format_query(DriverKind::Postgres, &huge).unwrap(), huge);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "formatting {} bytes took {:?}",
+            huge.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn clause_keywords_match_ascii_case_insensitively_where_they_are() {
+        assert!(starts_with_ignore_ascii_case("fRoM t", "FROM"));
+        assert!(starts_with_ignore_ascii_case("where", "WHERE"));
+        assert!(!starts_with_ignore_ascii_case("fro", "FROM"));
+        assert!(!starts_with_ignore_ascii_case("frm t", "FROM"));
+        // Not an ASCII letter: the byte has to be the very same one.
+        assert!(!starts_with_ignore_ascii_case("fröm", "FROM"));
+        // The keyword's length landing inside a multibyte character is no match, not a panic.
+        assert!(!starts_with_ignore_ascii_case("aéé b", "FROM"));
+
+        // The formatter reads the keyword only and leaves the text around it as it is.
+        assert_eq!(
+            format_query(DriverKind::Postgres, "aéé b from t").unwrap(),
+            "aéé b\nFROM t"
+        );
     }
 }

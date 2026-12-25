@@ -1323,13 +1323,17 @@ async fn write_batches_are_atomic_unless_they_manage_their_own_transactions() {
         [["2"]]
     );
 
-    // A single statement runs the way SQLite runs it, inside no transaction of qdx's.
-    let results = db
+    // With SQLITE_LIMIT_ATTACHED = 0 enforced on every connection, VACUUM is refused because
+    // SQLite's VACUUM requires attaching a temporary rebuild database.
+    let err = db
         .driver
         .execute_query("VACUUM", &policy(false, 100))
         .await
-        .unwrap();
-    assert_eq!(cells(&results[0]), [["0 row(s) affected"]]);
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("too many attached databases"),
+        "{err}"
+    );
 
     // A script that opens and closes a transaction of its own is left to do so.
     let results = db
@@ -1365,17 +1369,9 @@ async fn write_batches_are_atomic_unless_they_manage_their_own_transactions() {
         [["3"]]
     );
 
-    // Another database attached by a write lasts for that call alone.
+    // ATTACH DATABASE and VACUUM INTO are refused even under a writable policy.
     let other = File::new();
-    let other_driver = other.connect(false).await;
-    other_driver
-        .execute_query(
-            "CREATE TABLE t (x); INSERT INTO t VALUES (7)",
-            &policy(false, 10),
-        )
-        .await
-        .unwrap();
-    let attached = db
+    let err = db
         .driver
         .execute_query(
             &format!(
@@ -1385,14 +1381,24 @@ async fn write_batches_are_atomic_unless_they_manage_their_own_transactions() {
             &policy(false, 100),
         )
         .await
-        .unwrap();
-    assert_eq!(cells(&attached[1]), [["1"]]);
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("ATTACH") || err.to_string().contains("not permitted"),
+        "{err}"
+    );
     let err = db
         .driver
-        .execute_query("SELECT count(*) FROM other.t", &policy(false, 100))
+        .execute_query(
+            &format!("VACUUM INTO '{}'", other.0.path().display()),
+            &policy(false, 100),
+        )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("no such table: other.t"), "{err}");
+    // `VACUUM INTO` is refused (either by the policy check or by the SQL parser failing closed).
+    assert!(
+        matches!(err, QdxError::ReadOnlyViolation(_) | QdxError::Query(_)),
+        "{err}"
+    );
 }
 
 #[tokio::test]

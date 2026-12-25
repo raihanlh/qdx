@@ -572,6 +572,15 @@ impl QdxMcpServer {
             let profile = self.ensure_allowed(&params.connection)?;
             let (ns, name) = split_object_name(&params.object, &profile)?;
             let policy = ExecutionPolicy::for_mcp(&profile, None, self.config.default_timeout_ms);
+            if let Some(filter) = params
+                .filter
+                .as_deref()
+                .map(qdx_core::normalize_sql_where_clause)
+                .filter(|f| !f.is_empty())
+            {
+                let probe = format!("SELECT 1 FROM _qdx_probe WHERE {filter}");
+                ensure_sql_confined(&profile, &probe)?;
+            }
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
@@ -600,6 +609,15 @@ impl QdxMcpServer {
         Parameters(params): Parameters<FormatQueryParams>,
     ) -> Result<String, McpError> {
         self.tracked("format_query", Some(params.driver.clone()), || async {
+            if params.query.len() > MAX_SQL_INPUT_BYTES {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "query is {} bytes; the maximum is {MAX_SQL_INPUT_BYTES}",
+                        params.query.len()
+                    ),
+                    None,
+                ));
+            }
             let driver: DriverKind = params.driver.parse().map_err(map_qdx_error)?;
             let formatted = core_format_query(driver, &params.query).map_err(map_qdx_error)?;
             Ok(formatted)
@@ -1188,9 +1206,15 @@ fn ensure_sql_confined(profile: &ConnectionProfile, rendered_query: &str) -> Res
     if profile.show_all_databases {
         return Ok(());
     }
-    let (Some(dialect), Some(allowed_database)) =
-        (sql_dialect(profile.driver), profile_database(profile))
-    else {
+    let Some(dialect) = sql_dialect(profile.driver) else {
+        return Ok(());
+    };
+    let allowed_database = profile_database(profile).or(match profile.driver {
+        DriverKind::ClickHouse => Some(CLICKHOUSE_DEFAULT_DATABASE),
+        DriverKind::Sqlite | DriverKind::DuckDb => Some("main"),
+        _ => None,
+    });
+    let Some(allowed_database) = allowed_database else {
         return Ok(());
     };
     ensure_sql_confined_to_database(rendered_query, dialect, allowed_database).map_err(map_qdx_error)

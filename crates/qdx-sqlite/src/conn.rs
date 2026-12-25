@@ -33,6 +33,10 @@ const TRUNCATED_SUFFIX: &str = "… [truncated]";
 /// How long a call blocked on a lock held by another connection waits before it looks at its
 /// deadline again.
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How many other databases a connection may have attached: none, on every connection and
+/// for a call in either mode. The engine then refuses `ATTACH` and the one `VACUUM INTO`
+/// makes for its copy, so no file but the profile's own is ever within reach.
+const NO_ATTACHED_DATABASES: i32 = 0;
 
 /// The flags of a connection that must not change the database. `SQLITE_OPEN_URI` is
 /// deliberately absent: the stored URI is read by qdx and handed over as a plain file name,
@@ -52,9 +56,10 @@ fn read_write_flags() -> OpenFlags {
 /// What one call may do to the database while it holds the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Changes nothing: `PRAGMA query_only` is on and no database can be attached.
+    /// Changes nothing: `PRAGMA query_only` is on.
     ReadOnly,
-    /// May change the database.
+    /// May change the profile's own database. No other database can be reached in either
+    /// mode, since nothing can be attached.
     ReadWrite,
 }
 
@@ -89,9 +94,6 @@ pub(crate) struct Slot {
     /// The connection was opened with `SQLITE_OPEN_READ_ONLY`: SQLite itself then refuses
     /// every change to the database file, whatever a later call asks for.
     opened_read_only: bool,
-    /// The attached-database limit the connection started with, put back for a call that may
-    /// write.
-    attached_limit: i32,
     connection: Mutex<Connection>,
 }
 
@@ -99,10 +101,12 @@ impl Slot {
     /// Opens the connection to the file `path`, or to a private in-memory database when
     /// `path` is `:memory:`.
     ///
-    /// A connection that must not change the database is closed down twice over: SQLite is
-    /// told to refuse every change (`PRAGMA query_only`), and no second database can be
-    /// attached to it. Loading extensions stays disabled on every connection: nothing here
-    /// ever turns it on.
+    /// No second database can be attached to the connection, whichever way it was opened:
+    /// `ATTACH` (and the one `VACUUM INTO` makes for its copy) is refused from the start, so
+    /// nothing outside the profile's own database is ever within reach. A connection that
+    /// must not change the database is closed down a second time over: SQLite is also told
+    /// to refuse every change (`PRAGMA query_only`). Loading extensions stays disabled on
+    /// every connection: nothing here ever turns it on.
     pub(crate) fn open(path: &str, read_only: bool) -> Result<Self> {
         let flags = if read_only {
             read_only_flags()
@@ -115,17 +119,8 @@ impl Slot {
                 describe(&err)
             ))
         })?;
-        let attached_limit = connection
-            .limit(Limit::SQLITE_LIMIT_ATTACHED)
-            .map_err(|err| {
-                QdxError::Connection(format!(
-                    "SQLite could not read its limits: {}",
-                    describe(&err)
-                ))
-            })?;
         let slot = Self {
             opened_read_only: read_only,
-            attached_limit,
             connection: Mutex::new(connection),
         };
         {
@@ -143,6 +138,12 @@ impl Slot {
             // SQL: writing `sqlite_master` directly, `PRAGMA writable_schema`, and
             // `PRAGMA journal_mode = OFF`.
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+                .map_err(|err| harden(&err))?;
+            // No second database can ever be attached: the limit is set here, before the
+            // connection is handed out, and put back by every call. A call that may write
+            // then reaches the profile's own database and no other, just as a readonly one
+            // does.
+            conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, NO_ATTACHED_DATABASES)
                 .map_err(|err| harden(&err))?;
             // The engine runs inside qdx's own process, so a value it builds is qdx's memory:
             // no string, blob or row may be larger than the whole result a batch may keep,
@@ -234,8 +235,7 @@ impl Slot {
 }
 
 /// Gets the connection ready for a call in `mode`: it waits for nothing longer than the
-/// deadline, it starts with no database but the profile's own attached, and SQLite confirms
-/// the switch of mode.
+/// deadline, and SQLite confirms the switch of mode.
 fn prepare(
     conn: &mut Connection,
     slot: &Slot,
@@ -253,28 +253,7 @@ fn prepare(
         std::thread::sleep(LOCK_POLL_INTERVAL);
         Instant::now() < deadline
     }))?;
-    // A call that may write can attach other database files; they are gone before the next
-    // call, so nothing attached under a write policy is left for a readonly one.
-    if !slot.opened_read_only {
-        detach_attached(conn)?;
-    }
     enter_mode(conn, slot, mode)
-}
-
-/// Detaches every database but the profile's own, so that each call starts with only `main`
-/// (and `temp`).
-fn detach_attached(conn: &Connection) -> rusqlite::Result<()> {
-    let names: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_database_list WHERE name NOT IN ('main', 'temp')")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for name in names {
-        conn.execute_batch(&format!(
-            "DETACH DATABASE \"{}\"",
-            name.replace('"', "\"\"")
-        ))?;
-    }
-    Ok(())
 }
 
 /// Puts the connection in `mode` for the call about to run, and fails closed when SQLite does
@@ -282,7 +261,9 @@ fn detach_attached(conn: &Connection) -> rusqlite::Result<()> {
 ///
 /// The mode is re-asserted by every call rather than left on the connection, so it is always
 /// the one of the call in progress. A connection opened read-only is never put back: it stays
-/// `query_only` with nothing attachable whatever mode is asked for.
+/// `query_only` whatever mode is asked for. What a call that may write does not get back is
+/// the attached-database limit: it stays at `NO_ATTACHED_DATABASES` in both modes, so a write
+/// policy reaches the profile's own database and no other.
 fn enter_mode(conn: &Connection, slot: &Slot, mode: Mode) -> OpResult<()> {
     let read_only = slot.opened_read_only || mode == Mode::ReadOnly;
     conn.execute_batch(if read_only {
@@ -291,10 +272,11 @@ fn enter_mode(conn: &Connection, slot: &Slot, mode: Mode) -> OpResult<()> {
         "PRAGMA query_only = OFF"
     })?;
     let reported: i64 = conn.query_row("PRAGMA query_only", [], |row| row.get(0))?;
-    let limit = if read_only { 0 } else { slot.attached_limit };
-    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, limit)?;
+    // Set again rather than trusted to have survived the last call, and read back: no call
+    // runs unless the engine confirms that nothing can be attached under it.
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, NO_ATTACHED_DATABASES)?;
     let attached_limit = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
-    if (reported != 0) != read_only || attached_limit != limit {
+    if (reported != 0) != read_only || attached_limit != NO_ATTACHED_DATABASES {
         return Err(QdxError::ReadOnlyViolation(format!(
             "SQLite did not switch to {} mode; refusing to run the call",
             if read_only { "read-only" } else { "read-write" }
@@ -407,7 +389,8 @@ mod tests {
         (file, path)
     }
 
-    /// The readonly guards as SQLite holds them for a call in `mode`.
+    /// The readonly guards as SQLite holds them for a call in `mode`: whether it is
+    /// `query_only`, and how many other databases it may have attached.
     async fn guards(slot: &Arc<Slot>, mode: Mode) -> (bool, i32) {
         slot.run(mode, 5_000, |conn| {
             let query_only: i64 = conn.query_row("PRAGMA query_only", [], |row| row.get(0))?;
@@ -519,17 +502,14 @@ mod tests {
                 "attempt to write a readonly database",
             ),
             ("DELETE FROM t", "attempt to write a readonly database"),
-            (
-                "ATTACH DATABASE ':memory:' AS other",
-                "too many attached databases",
-            ),
         ] {
             let complaint = attempt(&slot, Mode::ReadOnly, sql.to_string()).await;
             assert!(complaint.contains(refused_by), "{sql}: {complaint}");
         }
 
-        // A call that may write gets the connection back, and can attach a database.
-        assert_eq!(guards(&slot, Mode::ReadWrite).await, (false, 10));
+        // A call that may write gets the connection back, and only that: it may change the
+        // profile's own database, with no more attached than a readonly call.
+        assert_eq!(guards(&slot, Mode::ReadWrite).await, (false, 0));
         assert_eq!(
             attempt(
                 &slot,
@@ -539,29 +519,84 @@ mod tests {
             .await,
             "none"
         );
-        assert_eq!(
-            attempt(
-                &slot,
-                Mode::ReadWrite,
-                "ATTACH DATABASE ':memory:' AS other".to_string()
-            )
-            .await,
-            "none"
-        );
 
-        // The next readonly call finds neither the guards lifted nor the database attached:
-        // a call that may write leaves nothing behind for one that may not.
+        // The next readonly call finds the guards back on: a call that may write leaves
+        // nothing behind for one that may not.
         assert_eq!(guards(&slot, Mode::ReadOnly).await, (true, 0));
         assert_eq!(
-            attempt(&slot, Mode::ReadOnly, "SELECT * FROM other.t1".to_string()).await,
-            "query error: no such table: other.t1"
+            attempt(&slot, Mode::ReadOnly, "DELETE FROM t".to_string()).await,
+            "query error: attempt to write a readonly database"
         );
         assert_eq!(
-            attempt(&slot, Mode::ReadWrite, "SELECT * FROM other.t1".to_string()).await,
-            "query error: no such table: other.t1"
+            attempt(&slot, Mode::ReadOnly, "SELECT count(*) FROM t".to_string()).await,
+            "none"
         );
         drop(slot);
         drop(file);
+    }
+
+    #[tokio::test]
+    async fn no_second_database_can_be_reached_in_either_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        // Another database on the machine, holding a row of its own.
+        let (other_file, other_path) = database();
+        Connection::open(&other_path)
+            .unwrap()
+            .execute_batch("INSERT INTO t VALUES ('kept')")
+            .unwrap();
+        let (file, path) = database();
+        let slot = Arc::new(Slot::open(&path, false).unwrap());
+
+        // The limit is put on before the connection is handed out, not left to its first call.
+        assert_eq!(
+            slot.connection
+                .lock()
+                .unwrap()
+                .limit(Limit::SQLITE_LIMIT_ATTACHED)
+                .unwrap(),
+            NO_ATTACHED_DATABASES
+        );
+
+        // A call that may write changes its own database and nothing else: the limit stays
+        // at 0 for it as for a readonly call, so neither `ATTACH` nor the one `VACUUM INTO`
+        // makes for its copy goes through, and the other file stays out of reach.
+        for (mode, query_only) in [(Mode::ReadOnly, true), (Mode::ReadWrite, false)] {
+            assert_eq!(guards(&slot, mode).await, (query_only, 0), "{mode:?}");
+            for (sql, refused_by) in [
+                (
+                    format!("ATTACH DATABASE '{}' AS other", other_path),
+                    "too many attached databases",
+                ),
+                (
+                    "ATTACH DATABASE ':memory:' AS other".to_string(),
+                    "too many attached databases",
+                ),
+                (
+                    format!("VACUUM INTO '{}'", copy.display()),
+                    "too many attached databases",
+                ),
+            ] {
+                let complaint = attempt(&slot, mode, sql.clone()).await;
+                assert!(complaint.contains(refused_by), "{mode:?} {sql}: {complaint}");
+            }
+            // Nothing stayed attached for the statement after, let alone the next call.
+            assert_eq!(
+                attempt(&slot, mode, "SELECT * FROM other.t".to_string()).await,
+                "query error: no such table: other.t"
+            );
+        }
+
+        // The other database was neither read nor written, and no copy of the profile's
+        // database was made.
+        let kept: String = Connection::open(&other_path)
+            .unwrap()
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "kept");
+        assert!(!copy.exists());
+        drop(slot);
+        drop((file, other_file, dir));
     }
 
     #[tokio::test]
@@ -657,6 +692,29 @@ mod tests {
             .await,
             "query error: attempt to write a readonly database"
         );
+
+        // Its writable calls change it and nothing else: no file can be attached to it and
+        // `VACUUM INTO` cannot copy it out, in either mode.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        assert_eq!(guards(&memory, Mode::ReadWrite).await, (false, 0));
+        for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+            for (sql, refused_by) in [
+                (
+                    "ATTACH DATABASE ':memory:' AS other".to_string(),
+                    "too many attached databases",
+                ),
+                (
+                    format!("VACUUM INTO '{}'", copy.display()),
+                    "too many attached databases",
+                ),
+            ] {
+                let complaint = attempt(&memory, mode, sql.clone()).await;
+                assert!(complaint.contains(refused_by), "{mode:?} {sql}: {complaint}");
+            }
+        }
+        assert!(!copy.exists());
+        drop(dir);
 
         // Opened read-only, an in-memory database is empty and stays that way.
         let locked = Arc::new(Slot::open(":memory:", true).unwrap());

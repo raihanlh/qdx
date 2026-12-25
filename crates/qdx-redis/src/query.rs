@@ -1,7 +1,7 @@
 //! Running Redis command batches, and browsing and counting the keys of a container.
 //!
 //! A command is sent only once its read is known to stay within the policy: from its
-//! arguments where they fix its size, and from a sizing command the server answers first
+//! arguments where they fix its size, and from sizing commands the server answers first
 //! where they do not.
 
 use std::time::{Duration, Instant};
@@ -287,51 +287,333 @@ enum Sizing {
     Set(String),
     /// `STRLEN` before a whole string is fetched.
     String(String),
+    /// `HSTRLEN` before the value of one field of a hash is fetched.
+    Field { key: String, field: String },
+    /// `SCARD` of every set an algebra of sets is computed from, before its reply is fetched:
+    /// the reply holds at most as many members as all of them together.
+    Sets(Vec<String>),
+    /// `ZCARD` of every sorted set an algebra of them is computed from, likewise.
+    SortedSets(Vec<String>),
 }
 
 impl Sizing {
-    /// The sizing command's arguments, as the executor sends them.
-    fn args(&self) -> Vec<String> {
-        let (name, key) = match self {
-            Self::Hash(key) => ("HLEN", key),
-            Self::Set(key) => ("SCARD", key),
-            Self::String(key) => ("STRLEN", key),
-        };
-        vec![name.to_string(), key.clone()]
-    }
-
-    /// Checks the sizing command's reply: the collection is within what the policy allows
-    /// to be fetched whole, or the read is refused. Anything but a plain non-negative
-    /// integer is refused too, since its size is then not known.
-    fn ensure_within(&self, reply: Value, max_rows: usize) -> Result<()> {
-        let key = match self {
-            Self::Hash(key) | Self::Set(key) | Self::String(key) => key.as_str(),
-        };
-        let named = truncate_utf8(key, MAX_ECHOED_NAME_BYTES);
-        let (collection, unit, instead, limit) = match self {
-            Self::Hash(_) => ("hash", "fields", "HSCAN", max_rows),
-            Self::Set(_) => ("set", "members", "SSCAN", max_rows),
-            Self::String(_) => ("string", "bytes", "GETRANGE", decode::MAX_CELL_BYTES),
-        };
-        match reply {
-            Value::Int(size) if usize::try_from(size).is_ok_and(|size| size <= limit) => Ok(()),
-            Value::Int(size) => Err(refused(format!(
-                "the {collection} '{named}' has {size} {unit}, over the limit of {limit}; read \
-                 it with {instead} instead"
-            ))),
-            _ => Err(refused(format!(
-                "the size of the {collection} '{named}' could not be read, so it was not fetched"
-            ))),
+    /// The sizing commands to run first, in order: one for each collection measured.
+    fn probes(&self) -> Vec<Vec<String>> {
+        let probe = |name: &str, key: &str| vec![name.to_string(), key.to_string()];
+        match self {
+            Self::Hash(key) => vec![probe("HLEN", key.as_str())],
+            Self::Set(key) => vec![probe("SCARD", key.as_str())],
+            Self::String(key) => vec![probe("STRLEN", key.as_str())],
+            Self::Field { key, field } => {
+                vec![vec!["HSTRLEN".into(), key.clone(), field.clone()]]
+            }
+            Self::Sets(keys) => keys.iter().map(|key| probe("SCARD", key.as_str())).collect(),
+            Self::SortedSets(keys) => keys.iter().map(|key| probe("ZCARD", key.as_str())).collect(),
         }
     }
+
+    /// One sizing command's reply as a size: a plain non-negative integer. Anything else means
+    /// the size is not known, so the read is refused.
+    fn measured(&self, reply: Value) -> Result<usize> {
+        match reply {
+            Value::Int(size) => usize::try_from(size).map_err(|_| self.unreadable()),
+            _ => Err(self.unreadable()),
+        }
+    }
+
+    /// Checks the sizes the sizing commands reported, added together: what is read is within
+    /// what the policy allows to be fetched whole, or the read is refused.
+    fn ensure_within(&self, total: usize, max_rows: usize) -> Result<()> {
+        let (verb, unit, instead, limit) = match self {
+            Self::Hash(_) => ("has", "fields", Some("HSCAN"), max_rows),
+            Self::Set(_) => ("has", "members", Some("SSCAN"), max_rows),
+            Self::String(_) => ("has", "bytes", Some("GETRANGE"), decode::MAX_CELL_BYTES),
+            // One value is measured against the per-cell limit, whatever the row limit.
+            Self::Field { .. } => ("has", "bytes", None, decode::MAX_CELL_BYTES),
+            // An algebra of collections is as large as all of them together.
+            Self::Sets(_) | Self::SortedSets(_) => ("have", "members", None, max_rows),
+        };
+        if total <= limit {
+            return Ok(());
+        }
+        let instead = instead.map_or_else(String::new, |command| {
+            format!("; read it with {command} instead")
+        });
+        Err(refused(format!(
+            "{} {verb} {total} {unit}, over the limit of {limit}{instead}",
+            self.subject()
+        )))
+    }
+
+    /// What is measured, as a refusal names it.
+    fn subject(&self) -> String {
+        match self {
+            Self::Hash(key) => format!("the hash '{}'", truncate_utf8(key, MAX_ECHOED_NAME_BYTES)),
+            Self::Set(key) => format!("the set '{}'", truncate_utf8(key, MAX_ECHOED_NAME_BYTES)),
+            Self::String(key) => {
+                format!("the string '{}'", truncate_utf8(key, MAX_ECHOED_NAME_BYTES))
+            }
+            Self::Field { key, field } => format!(
+                "field '{}' of the hash '{}'",
+                truncate_utf8(field, MAX_ECHOED_NAME_BYTES),
+                truncate_utf8(key, MAX_ECHOED_NAME_BYTES)
+            ),
+            Self::Sets(keys) => format!("the sets {}", listed(keys)),
+            Self::SortedSets(keys) => format!("the sorted sets {}", listed(keys)),
+        }
+    }
+
+    fn unreadable(&self) -> QdxError {
+        refused(format!(
+            "the size of {} could not be read, so it was not fetched",
+            self.subject()
+        ))
+    }
+}
+
+/// The keys a command names, for a refusal: the first few by name, then how many more there
+/// are, so that a long command does not make a long message.
+fn listed(keys: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let named: Vec<String> = keys
+        .iter()
+        .take(SHOWN)
+        .map(|key| format!("'{}'", truncate_utf8(key, MAX_ECHOED_NAME_BYTES)))
+        .collect();
+    let mut listed = named.join(", ");
+    let more = keys.len().saturating_sub(SHOWN);
+    if more > 0 {
+        listed.push_str(&format!(" and {more} more"));
+    }
+    listed
+}
+
+/// A refusal for an argument that is not an option qdx can bound, or that repeats one: the
+/// server rejects the first outright, and may take the last of the second.
+fn refused_option(name: &str, arg: &str) -> QdxError {
+    refused(format!(
+        "{name} was refused: '{}' is not an option qdx can bound, or repeats one",
+        truncate_utf8(arg, MAX_ECHOED_NAME_BYTES)
+    ))
+}
+
+/// A `COUNT` that keeps a read within the row limit: from 1 to `max_rows`. Zero and a negative
+/// count are refused, since the server reads those as "however many there are", or waits for
+/// them to come. A read that names no count (`None`) returns a single element, which the limit
+/// still has to allow.
+fn ensure_count(name: &str, what: &str, count: Option<i64>, max_rows: usize) -> Result<()> {
+    let most = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    match count {
+        Some(count) if (1..=most).contains(&count) => Ok(()),
+        Some(count) => Err(refused(format!(
+            "{name} was refused: {what} {count} is not between 1 and {max_rows}"
+        ))),
+        None if most >= 1 => Ok(()),
+        None => Err(refused(format!(
+            "{name} was refused: the one element it returns is over the limit of {max_rows}"
+        ))),
+    }
+}
+
+/// A read of some of a collection's elements, as `LPOP key [count]` and `SRANDMEMBER key
+/// [count]` are: one element without a count, at most `count` with one, and nothing after it
+/// but `tail`, the command's own `WITHVALUES` or `WITHSCORES`.
+fn ensure_counted(command: &[String], tail: &[&str], max_rows: usize) -> Result<()> {
+    let name = command[0].to_ascii_uppercase();
+    argument(command, 1)?;
+    let count = command.get(2).map(|count| integer(&name, count)).transpose()?;
+    match command.get(3..) {
+        None | Some([]) => {}
+        Some([flag]) if tail.iter().any(|with| with.eq_ignore_ascii_case(flag)) => {}
+        Some([flag]) => return Err(refused_option(&name, flag)),
+        Some(_) => {
+            return Err(refused(format!(
+                "{name} was refused: it has arguments past its count that qdx cannot bound"
+            )));
+        }
+    }
+    ensure_count(&name, "COUNT", count, max_rows)
+}
+
+/// The keys a `ZUNION`, `ZINTER` or `ZDIFF` names. Each says first how many keys follow, with
+/// the options after them, so that number is read as the server reads it: the sets measured
+/// are the ones the server computes from.
+fn algebra_keys(command: &[String]) -> Result<Vec<String>> {
+    let name = command[0].to_ascii_uppercase();
+    let numkeys = integer(&name, argument(command, 1)?)?;
+    let given = command.len().saturating_sub(2);
+    let named = usize::try_from(numkeys).unwrap_or(usize::MAX);
+    if named == 0 || named > given {
+        return Err(refused(format!(
+            "{name} was refused: it names {numkeys} keys but gives {given}; qdx measures every \
+             set it would compute from before sending it"
+        )));
+    }
+    Ok(command[2..2 + named].to_vec())
+}
+
+/// `SCAN`, and `SSCAN`, `HSCAN` and `ZSCAN` over one key: a page of a collection per call.
+///
+/// A page is as long as the server chooses, and only `COUNT` says how long, so a count within
+/// the row limit is required. It is a hint, which the server overshoots for a collection small
+/// enough to come back in one page, so the page is trimmed on arrival as every reply is; but
+/// it keeps a large one from being sent whole. The options are read as the server reads them,
+/// each taking the argument after it; anything else is refused, an option given twice
+/// included, since of two counts the server takes the last.
+fn ensure_scan_bounded(command: &[String], max_rows: usize) -> Result<()> {
+    let name = command[0].to_ascii_uppercase();
+    // `SCAN` pages the whole database; the others page one key, which comes before the cursor.
+    let from = if name == "SCAN" { 2 } else { 3 };
+    argument(command, from - 1)?;
+    let mut count = None;
+    let mut matched = false;
+    let mut typed = false;
+    let mut no_values = false;
+    let mut index = from;
+    while let Some(arg) = command.get(index) {
+        match arg.to_ascii_uppercase().as_str() {
+            "COUNT" if count.is_none() => {
+                count = Some(integer(&name, argument(command, index + 1)?)?);
+                index += 1;
+            }
+            "MATCH" if !matched => {
+                argument(command, index + 1)?;
+                matched = true;
+                index += 1;
+            }
+            // `TYPE` is `SCAN`'s alone, and `NOVALUES` `HSCAN`'s.
+            "TYPE" if name == "SCAN" && !typed => {
+                argument(command, index + 1)?;
+                typed = true;
+                index += 1;
+            }
+            "NOVALUES" if name == "HSCAN" && !no_values => no_values = true,
+            _ => return Err(refused_option(&name, arg)),
+        }
+        index += 1;
+    }
+    let Some(count) = count else {
+        return Err(refused(format!(
+            "{name} was refused: without COUNT a page is as long as the server chooses, with no \
+             limit; add COUNT n, with n at most {max_rows}"
+        )));
+    };
+    ensure_count(&name, "COUNT", Some(count), max_rows)
+}
+
+/// `XREAD [COUNT count] [BLOCK ms] STREAMS key [key ...] id [id ...]`, and `XREADGROUP`, which
+/// names its group and consumer first and may say `NOACK`.
+///
+/// Without `COUNT` every entry from each ID on is returned, and a negative count is the same,
+/// since the server reads it as no limit. `BLOCK` would hold the shared connection until an
+/// entry arrives, so it is refused whatever the count. Each stream named is read with the
+/// same count, so all of them together have to fit the row limit.
+fn ensure_xread_bounded(command: &[String], max_rows: usize) -> Result<()> {
+    let name = command[0].to_ascii_uppercase();
+    let group = name == "XREADGROUP";
+    let mut count = None;
+    let mut in_group = false;
+    let mut noack = false;
+    let mut streams = None;
+    let mut index = 1;
+    while streams.is_none() {
+        let Some(arg) = command.get(index) else {
+            break;
+        };
+        match arg.to_ascii_uppercase().as_str() {
+            "BLOCK" => {
+                return Err(refused(format!(
+                    "{name} was refused: BLOCK would hold this connection until an entry \
+                     arrives; leave it out and page with COUNT n, with n at most {max_rows}"
+                )));
+            }
+            "COUNT" if count.is_none() => {
+                count = Some(integer(&name, argument(command, index + 1)?)?);
+                index += 1;
+            }
+            "GROUP" if group && !in_group => {
+                argument(command, index + 1)?;
+                argument(command, index + 2)?;
+                in_group = true;
+                index += 2;
+            }
+            "NOACK" if group && !noack => noack = true,
+            "STREAMS" => streams = Some(index + 1),
+            _ => return Err(refused_option(&name, arg)),
+        }
+        index += 1;
+    }
+    let Some(streams) = streams else {
+        return Err(refused(format!(
+            "{name} was refused: it names no STREAMS to read from"
+        )));
+    };
+    // Every key has an ID after it.
+    argument(command, streams)?;
+    argument(command, streams + 1)?;
+    let named = (command.len() - streams) / 2;
+    let Some(count) = count else {
+        return Err(refused(format!(
+            "{name} was refused: without COUNT it returns every entry from each ID on, with no \
+             limit; add COUNT n, with n at most {max_rows}"
+        )));
+    };
+    ensure_count(&name, "COUNT", Some(count), max_rows)?;
+    let total = count.saturating_mul(i64::try_from(named).unwrap_or(i64::MAX));
+    if total > i64::try_from(max_rows).unwrap_or(i64::MAX) {
+        return Err(refused(format!(
+            "{name} was refused: COUNT {count} over {named} streams returns up to {total} \
+             entries, over the limit of {max_rows}"
+        )));
+    }
+    Ok(())
+}
+
+/// `SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC | DESC] [ALPHA] [STORE
+/// key]`, and `SORT_RO`, the same without `STORE`.
+///
+/// Without `LIMIT` the whole collection comes back, so one is required, with a count the row
+/// limit allows; the offset only skips elements. The options are read as the server reads
+/// them, each taking the arguments after it, and a second `LIMIT`, of which the server would
+/// take the last, is refused.
+fn ensure_sort_bounded(command: &[String], max_rows: usize) -> Result<()> {
+    let name = command[0].to_ascii_uppercase();
+    argument(command, 1)?;
+    let mut limit = None;
+    let mut index = 2;
+    while let Some(arg) = command.get(index) {
+        match arg.to_ascii_uppercase().as_str() {
+            "LIMIT" if limit.is_none() => {
+                integer(&name, argument(command, index + 1)?)?;
+                limit = Some(integer(&name, argument(command, index + 2)?)?);
+                index += 2;
+            }
+            // Each takes the argument after it for its own.
+            "BY" | "GET" | "STORE" => {
+                argument(command, index + 1)?;
+                index += 1;
+            }
+            "ASC" | "DESC" | "ALPHA" => {}
+            _ => return Err(refused_option(&name, arg)),
+        }
+        index += 1;
+    }
+    let Some(count) = limit else {
+        return Err(refused(format!(
+            "{name} was refused: without LIMIT it returns the whole collection, with no limit; \
+             add LIMIT offset count, with count at most {max_rows}"
+        )));
+    };
+    ensure_count(&name, "LIMIT count", Some(count), max_rows)
 }
 
 /// Checks, from its arguments alone, that a command cannot read more than the policy allows.
 ///
 /// Every reply is capped and trimmed once decoded, but by then the server has already built
 /// and sent the whole of it. A read whose size is fixed by its arguments is refused here when
-/// that size is over the limit; one that would fetch a whole collection comes back with the
-/// [`Sizing`] command to run first. Anything that cannot be read with certainty is refused.
+/// that size is over the limit; one that would fetch a whole collection, or a value, comes
+/// back with the [`Sizing`] commands to run first. Anything that cannot be read with
+/// certainty is refused.
 fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>> {
     let Some(first) = command.first() else {
         return Err(refused("an empty command was refused".into()));
@@ -370,11 +652,7 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
                 }
             };
             let count = integer(&name, count)?;
-            if !(1..=i64::try_from(max_rows).unwrap_or(i64::MAX)).contains(&count) {
-                return Err(refused(format!(
-                    "{name} was refused: COUNT {count} is not between 1 and {max_rows}"
-                )));
-            }
+            ensure_count(&name, "COUNT", Some(count), max_rows)?;
             Ok(None)
         }
         "MGET" | "HMGET" => {
@@ -396,6 +674,61 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
         "HGETALL" | "HKEYS" | "HVALS" => Ok(Some(Sizing::Hash(argument(command, 1)?.to_string()))),
         "SMEMBERS" => Ok(Some(Sizing::Set(argument(command, 1)?.to_string()))),
         "GET" => Ok(Some(Sizing::String(argument(command, 1)?.to_string()))),
+        // Each of these replies with the whole of the old value of the key, as `GET` does.
+        "GETDEL" | "GETEX" | "GETSET" => {
+            Ok(Some(Sizing::String(argument(command, 1)?.to_string())))
+        }
+        "HGET" => {
+            let key = argument(command, 1)?.to_string();
+            let field = argument(command, 2)?.to_string();
+            Ok(Some(Sizing::Field { key, field }))
+        }
+        // An algebra of collections is as large as all of them together, so each is measured.
+        "SDIFF" | "SUNION" | "SINTER" => {
+            argument(command, 1)?;
+            Ok(Some(Sizing::Sets(command[1..].to_vec())))
+        }
+        "ZDIFF" | "ZUNION" | "ZINTER" => Ok(Some(Sizing::SortedSets(algebra_keys(command)?))),
+        "DUMP" => Err(refused(
+            "DUMP was refused: its reply is the value as the server stores it, which is as long \
+             as the value itself and holds nothing qdx can show; read the value with the \
+             command for its type instead"
+                .into(),
+        )),
+        // A page of a collection is as long as the server chooses unless COUNT says otherwise.
+        "SCAN" | "SSCAN" | "HSCAN" | "ZSCAN" => {
+            ensure_scan_bounded(command, max_rows)?;
+            Ok(None)
+        }
+        "XREAD" | "XREADGROUP" => {
+            ensure_xread_bounded(command, max_rows)?;
+            Ok(None)
+        }
+        "SORT" | "SORT_RO" => {
+            ensure_sort_bounded(command, max_rows)?;
+            Ok(None)
+        }
+        // A read of some of a collection's elements, which says how many.
+        "LPOP" | "RPOP" | "SRANDMEMBER" => {
+            ensure_counted(command, &[], max_rows)?;
+            Ok(None)
+        }
+        "HRANDFIELD" | "ZRANDMEMBER" => {
+            let tail: &[&str] = if name == "HRANDFIELD" {
+                &["WITHVALUES"]
+            } else {
+                &["WITHSCORES"]
+            };
+            ensure_counted(command, tail, max_rows)?;
+            Ok(None)
+        }
+        "LINDEX" => {
+            argument(command, 1)?;
+            integer(&name, argument(command, 2)?)?;
+            // One element or none, which the row limit still has to allow.
+            ensure_count(&name, "COUNT", None, max_rows)?;
+            Ok(None)
+        }
         _ => Ok(None),
     }
 }
@@ -437,13 +770,18 @@ pub(crate) async fn execute_query(
                 connection_touched = true;
             }
             // A whole collection is measured first, since only the server knows how much of
-            // it there is. Measuring and fetching are one round trip apart, so a collection
-            // that grows in between is still trimmed on arrival, as every reply is.
+            // it there is: an algebra of several in each of them, and the sizes added.
+            // Measuring and fetching are one round trip apart, so a collection that grows in
+            // between is still trimmed on arrival, as every reply is.
             if let Some(sizing) = &sizings[index] {
-                let size = driver
-                    .execute(&command(&sizing.args()), deadline, policy.timeout_ms)
-                    .await?;
-                sizing.ensure_within(size, policy.max_rows)?;
+                let mut total = 0usize;
+                for probe in sizing.probes() {
+                    let size = driver
+                        .execute(&command(&probe), deadline, policy.timeout_ms)
+                        .await?;
+                    total = total.saturating_add(sizing.measured(size)?);
+                }
+                sizing.ensure_within(total, policy.max_rows)?;
             }
             let started = Instant::now();
             let value = driver
@@ -1764,14 +2102,23 @@ mod tests {
         assert_eq!(sizing("HVALS h"), Sizing::Hash("h".into()));
         assert_eq!(sizing("SMEMBERS s"), Sizing::Set("s".into()));
         assert_eq!(sizing("GET k"), Sizing::String("k".into()));
-        assert_eq!(sizing("HGETALL h").args(), vec!["HLEN".to_string(), "h".to_string()]);
-        assert_eq!(sizing("SMEMBERS s").args(), vec!["SCARD".to_string(), "s".to_string()]);
-        assert_eq!(sizing("GET k").args(), vec!["STRLEN".to_string(), "k".to_string()]);
+        assert_eq!(
+            sizing("HGETALL h").probes(),
+            vec![vec!["HLEN".to_string(), "h".to_string()]]
+        );
+        assert_eq!(
+            sizing("SMEMBERS s").probes(),
+            vec![vec!["SCARD".to_string(), "s".to_string()]]
+        );
+        assert_eq!(
+            sizing("GET k").probes(),
+            vec![vec!["STRLEN".to_string(), "k".to_string()]]
+        );
 
         // A read bounded by its own arguments is not sized, nor is anything else.
         for line in [
-            "HGET h f",
-            "SCAN 0",
+            "SCAN 0 MATCH * COUNT 10",
+            "LPOP l 5",
             "PING",
             "LRANGE l 0 9",
             "GETRANGE k 0 9",
@@ -1783,16 +2130,16 @@ mod tests {
         assert!(is_refused("HGETALL", 100));
         assert!(is_refused("", 100));
 
-        // The sizing command answers with a size; one over the limit refuses the read.
+        // The sizing commands answer with sizes; over the limit refuses the read.
         let hash = sizing("HGETALL h");
-        assert!(hash.ensure_within(Value::Int(100), 100).is_ok());
-        let detail = refusal_of(hash.ensure_within(Value::Int(101), 100).unwrap_err());
+        assert!(hash.ensure_within(100, 100).is_ok());
+        let detail = refusal_of(hash.ensure_within(101, 100).unwrap_err());
         assert!(detail.contains("101 fields") && detail.contains("HSCAN"), "{detail}");
         // The limit is the policy's.
-        assert!(hash.ensure_within(Value::Int(101), 1_000).is_ok());
+        assert!(hash.ensure_within(101, 1_000).is_ok());
         // A long key is cut short in the message.
         let wide = format!("HGETALL {}", "k".repeat(500));
-        let detail = refusal_of(sizing(&wide).ensure_within(Value::Int(101), 100).unwrap_err());
+        let detail = refusal_of(sizing(&wide).ensure_within(101, 100).unwrap_err());
         assert!(detail.len() < 200, "{detail}");
 
         // Whatever is not a size refuses the read: negative, or not a number at all.
@@ -1802,21 +2149,417 @@ mod tests {
             Value::BulkString(b"5".to_vec()),
             Value::Array(Vec::new()),
         ] {
-            let err = hash.ensure_within(reply, 100).unwrap_err();
+            let err = hash.measured(reply).unwrap_err();
             assert!(matches!(err, QdxError::Forbidden(_)));
         }
 
         let set = sizing("SMEMBERS s");
-        assert!(set.ensure_within(Value::Int(100), 100).is_ok());
-        let detail = refusal_of(set.ensure_within(Value::Int(5_000), 100).unwrap_err());
+        assert!(set.ensure_within(100, 100).is_ok());
+        let detail = refusal_of(set.ensure_within(5_000, 100).unwrap_err());
         assert!(detail.contains("5000 members") && detail.contains("SSCAN"), "{detail}");
 
         // A string is measured against the per-cell limit, whatever the row limit.
         let whole = sizing("GET k");
-        let mib = i64::try_from(decode::MAX_CELL_BYTES).unwrap();
-        assert!(whole.ensure_within(Value::Int(mib), 1).is_ok());
-        let detail = refusal_of(whole.ensure_within(Value::Int(mib + 1), 1_000).unwrap_err());
+        let mib = decode::MAX_CELL_BYTES;
+        assert!(whole.ensure_within(mib, 1).is_ok());
+        let detail = refusal_of(whole.ensure_within(mib + 1, 1_000).unwrap_err());
         assert!(detail.contains("GETRANGE"), "{detail}");
+    }
+
+    #[test]
+    fn scan_pages_need_a_count_within_the_row_limit() {
+        // A count the row limit allows, whatever else the page asks for.
+        for line in [
+            "SCAN 0 MATCH user:* COUNT 100",
+            "scan 0 count 1",
+            "SCAN 0 TYPE hash COUNT 10",
+            "SCAN 0 COUNT 10 TYPE hash",
+            "SSCAN s 7 MATCH a* COUNT 10",
+            "HSCAN h 0 NOVALUES COUNT 10",
+            "HSCAN h 0 COUNT 10 NOVALUES",
+            "ZSCAN z 0 MATCH * COUNT 10",
+            // A key is not an option, whatever it is called.
+            "SSCAN COUNT 0 COUNT 10",
+        ] {
+            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+        }
+
+        // Without COUNT a page is as long as the server chooses.
+        for line in [
+            "SCAN 0",
+            "SCAN 0 MATCH *",
+            "SCAN 0 TYPE string",
+            "SSCAN s 0",
+            "HSCAN h 0 NOVALUES",
+            "ZSCAN z 0 MATCH *",
+        ] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("COUNT"), "{line}: {detail}");
+        }
+        // Zero, negative, or over the limit: none of them is a bound qdx can rely on.
+        for count in ["101", "1000000", "0", "-1"] {
+            let detail = refusal(&format!("SCAN 0 COUNT {count}"), 100);
+            assert!(detail.contains("COUNT"), "{count}: {detail}");
+        }
+        assert!(refusal("SCAN 0 COUNT 101", 100).contains("between 1 and 100"));
+        assert!(refusal("SSCAN s 0 COUNT 11", 10).contains("between 1 and 10"));
+
+        // What the server would reject, or take the last of, is not sent: an option twice,
+        // one that is another command's, one that is not a number, or one missing its
+        // argument.
+        for line in [
+            "SCAN 0 COUNT 5 COUNT 1000000",
+            "SCAN 0 MATCH a MATCH b COUNT 5",
+            "SCAN 0 COUNT x",
+            "SCAN 0 COUNT",
+            "SCAN 0 MATCH",
+            "SCAN 0 TYPE",
+            "SCAN 0 BOGUS",
+            "SCAN 0 NOVALUES COUNT 5",
+            "SSCAN s 0 TYPE string COUNT 5",
+            "HSCAN h 0 NOVALUES NOVALUES COUNT 5",
+            "ZSCAN z 0 NOVALUES COUNT 5",
+            "SCAN",
+            "SSCAN s",
+            "HSCAN h",
+            "ZSCAN",
+        ] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+    }
+
+    #[test]
+    fn one_hash_field_is_measured_by_hstrlen() {
+        let field = sizing("HGET h f");
+        assert_eq!(
+            field,
+            Sizing::Field {
+                key: "h".into(),
+                field: "f".into()
+            }
+        );
+        assert_eq!(
+            field.probes(),
+            vec![vec!["HSTRLEN".to_string(), "h".to_string(), "f".to_string()]]
+        );
+
+        // One value is measured against the per-cell limit, whatever the row limit.
+        let mib = decode::MAX_CELL_BYTES;
+        assert!(field.ensure_within(mib, 1).is_ok());
+        let detail = refusal_of(field.ensure_within(mib + 1, 1_000).unwrap_err());
+        assert!(detail.contains(&format!("{} bytes", mib + 1)), "{detail}");
+        // Whatever is not a size refuses the read.
+        for reply in [Value::Int(-1), Value::Nil, Value::BulkString(b"5".to_vec())] {
+            let err = field.measured(reply).unwrap_err();
+            assert!(matches!(err, QdxError::Forbidden(_)));
+        }
+        // A key and a field too long to echo are cut short in the message.
+        let wide = format!("HGET {} {}", "k".repeat(500), "f".repeat(500));
+        let detail = refusal_of(sizing(&wide).ensure_within(mib + 1, 100).unwrap_err());
+        assert!(detail.len() < 300, "{detail}");
+
+        // Without a field there is nothing to measure.
+        assert!(is_refused("HGET h", 100));
+        assert!(is_refused("HGET", 100));
+    }
+
+    #[test]
+    fn dump_is_refused() {
+        let detail = refusal("DUMP k", 100);
+        assert!(detail.contains("DUMP"), "{detail}");
+        // However high the row limit is: a dump is one value of any size.
+        assert!(is_refused("DUMP k", 1_000_000));
+        assert!(is_refused("dump", 100));
+    }
+
+    #[test]
+    fn an_algebra_of_sets_is_measured_in_every_set_it_names() {
+        assert_eq!(sizing("SDIFF a"), Sizing::Sets(vec!["a".into()]));
+        assert_eq!(sizing("SUNION a b"), Sizing::Sets(vec!["a".into(), "b".into()]));
+        assert_eq!(
+            sizing("sinter a b c"),
+            Sizing::Sets(vec!["a".into(), "b".into(), "c".into()])
+        );
+        let union = sizing("SUNION a b");
+        assert_eq!(
+            union.probes(),
+            vec![
+                vec!["SCARD".to_string(), "a".to_string()],
+                vec!["SCARD".to_string(), "b".to_string()],
+            ]
+        );
+        // The reply is as large as all of the sets together, so their sizes are added.
+        assert!(union.ensure_within(100, 100).is_ok());
+        let detail = refusal_of(union.ensure_within(101, 100).unwrap_err());
+        assert!(
+            detail.contains("101 members")
+                && detail.contains("'a'")
+                && detail.contains("'b'"),
+            "{detail}"
+        );
+        // A command naming many keys does not make a long message.
+        let many: String = (1..=2_000).map(|n| format!(" k{n}")).collect();
+        let algebra = sizing(&format!("SUNION{many}"));
+        let detail = refusal_of(algebra.ensure_within(5_000, 100).unwrap_err());
+        assert!(detail.contains("and 1997 more") && detail.len() < 200, "{detail}");
+        // Whatever is not a size refuses the read, whichever set it was measured from.
+        assert!(matches!(
+            algebra.measured(Value::Nil).unwrap_err(),
+            QdxError::Forbidden(_)
+        ));
+        // No key, nothing to measure.
+        for line in ["SUNION", "SDIFF", "SINTER"] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+
+        // The sorted-set algebra says first how many keys it names, and its options follow.
+        assert_eq!(
+            sizing("ZUNION 2 a b"),
+            Sizing::SortedSets(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            sizing("ZUNION 2 a b WEIGHTS 1 2 AGGREGATE SUM WITHSCORES"),
+            Sizing::SortedSets(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            sizing("ZDIFF 2 a b WITHSCORES"),
+            Sizing::SortedSets(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(sizing("ZINTER 1 a"), Sizing::SortedSets(vec!["a".into()]));
+        // A key is not an option, whatever it is called.
+        assert_eq!(
+            sizing("ZUNION 1 WEIGHTS"),
+            Sizing::SortedSets(vec!["WEIGHTS".into()])
+        );
+        let zunion = sizing("ZUNION 2 a b");
+        assert_eq!(
+            zunion.probes(),
+            vec![
+                vec!["ZCARD".to_string(), "a".to_string()],
+                vec!["ZCARD".to_string(), "b".to_string()],
+            ]
+        );
+        let detail = refusal_of(zunion.ensure_within(101, 100).unwrap_err());
+        assert!(
+            detail.contains("sorted sets") && detail.contains("101 members"),
+            "{detail}"
+        );
+        // A number of keys that is none, negative, or more than it gives leaves it uncertain
+        // which sets the server would read, so nothing is sent.
+        for line in [
+            "ZUNION 0",
+            "ZUNION -1 a",
+            "ZUNION 3 a b",
+            "ZDIFF 2 a",
+            "ZINTER 2 a",
+        ] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("keys"), "{line}: {detail}");
+        }
+        for line in ["ZUNION", "ZUNION x a b", "ZDIFF", "ZINTER"] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+    }
+
+    #[test]
+    fn sort_needs_a_limit_within_the_row_limit() {
+        for line in [
+            "SORT l LIMIT 0 100",
+            "sort_ro l LIMIT 0 1",
+            "SORT l BY w->* GET o->* DESC ALPHA LIMIT 10 50",
+            "SORT l ALPHA LIMIT 50 50",
+            "SORT s BY nosort LIMIT 0 100",
+            "SORT l STORE out LIMIT 0 10",
+            // The offset only skips elements, so it does not change how many come back.
+            "SORT l LIMIT -5 10",
+        ] {
+            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+        }
+        // Without LIMIT the whole collection is returned.
+        for line in ["SORT l", "SORT l BY w->*", "SORT_RO l ALPHA", "SORT l ASC DESC"] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("LIMIT"), "{line}: {detail}");
+        }
+        for count in ["101", "1000000", "0", "-1"] {
+            let detail = refusal(&format!("SORT l LIMIT 0 {count}"), 100);
+            assert!(detail.contains("LIMIT count"), "{count}: {detail}");
+        }
+        assert!(refusal("SORT l LIMIT 0 101", 100).contains("between 1 and 100"));
+        assert!(refusal("SORT_RO l LIMIT 0 11", 10).contains("between 1 and 10"));
+
+        // Of two LIMITs the server takes the last, so neither is sent; and an option is read
+        // as the server reads it, taking the argument after it.
+        for line in [
+            "SORT l LIMIT 0 5 LIMIT 0 1000000",
+            "SORT l BY LIMIT 0 5",
+            "SORT l GET LIMIT",
+            "SORT l LIMIT 0 5 BOGUS",
+            "SORT l LIMIT 0",
+            "SORT l LIMIT x 5",
+            "SORT l LIMIT 0 x",
+            "SORT l LIMIT 0 5 LIMIT",
+            "SORT l BY",
+            "SORT l STORE",
+            "SORT",
+            "SORT_RO l LIMIT 0 5 GET",
+        ] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+    }
+
+    #[test]
+    fn stream_reads_refuse_block_and_need_a_count_within_the_row_limit() {
+        for line in [
+            "XREAD COUNT 10 STREAMS s 0",
+            "XREAD COUNT 100 STREAMS s 1526919030474-55",
+            "XREAD COUNT 50 STREAMS a 0 b 0",
+            "XREADGROUP GROUP g c COUNT 10 STREAMS s >",
+            "XREADGROUP GROUP g c COUNT 10 NOACK STREAMS s >",
+            "XREADGROUP COUNT 10 GROUP g c NOACK STREAMS s >",
+            // A stream is not an option, whatever it is called.
+            "XREAD COUNT 5 STREAMS COUNT 0",
+        ] {
+            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+        }
+
+        // BLOCK would hold the shared connection until an entry arrives.
+        for line in [
+            "XREAD BLOCK 0 STREAMS s $",
+            "XREAD COUNT 10 BLOCK 100 STREAMS s 0",
+            "XREADGROUP GROUP g c BLOCK 0 COUNT 1 STREAMS s >",
+        ] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("BLOCK"), "{line}: {detail}");
+        }
+        // Without COUNT every entry from the ID on is returned.
+        for line in [
+            "XREAD STREAMS s 0",
+            "XREAD STREAMS s $",
+            "XREADGROUP GROUP g c STREAMS s 0",
+        ] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("COUNT"), "{line}: {detail}");
+        }
+        for count in ["101", "1000000", "0", "-1"] {
+            let detail = refusal(&format!("XREAD COUNT {count} STREAMS s 0"), 100);
+            assert!(detail.contains("COUNT"), "{count}: {detail}");
+        }
+        // Each stream is read with the same count, so all of them together have to fit.
+        let detail = refusal("XREAD COUNT 100 STREAMS a 0 b 0", 100);
+        assert!(
+            detail.contains("2 streams")
+                && detail.contains("200 entries")
+                && detail.contains("over the limit of 100"),
+            "{detail}"
+        );
+
+        // What the server would reject, or take the last of, is not sent.
+        for line in [
+            "XREAD",
+            "XREAD COUNT",
+            "XREAD COUNT 5",
+            "XREAD COUNT x STREAMS s 0",
+            "XREAD STREAMS",
+            "XREAD STREAMS s",
+            "XREAD COUNT 5 STREAMS s",
+            "XREAD COUNT 5 BOGUS STREAMS s 0",
+            "XREAD COUNT 5 COUNT 6 STREAMS s 0",
+            "XREAD NOACK COUNT 5 STREAMS s 0",
+            "XREAD GROUP g c COUNT 5 STREAMS s 0",
+            "XREADGROUP GROUP g COUNT 5 STREAMS s 0",
+            "XREADGROUP GROUP g c GROUP h d COUNT 5 STREAMS s 0",
+            "XREADGROUP GROUP g c NOACK NOACK COUNT 5 STREAMS s 0",
+        ] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+    }
+
+    #[test]
+    fn writes_that_reply_with_the_old_value_are_measured_by_strlen() {
+        for line in ["GETDEL k", "GETEX k EX 60", "GETEX k PERSIST", "getset k v"] {
+            assert_eq!(sizing(line), Sizing::String("k".into()), "{line}");
+        }
+        assert_eq!(
+            sizing("GETSET k v").probes(),
+            vec![vec!["STRLEN".to_string(), "k".to_string()]]
+        );
+        let old = sizing("GETDEL k");
+        let mib = decode::MAX_CELL_BYTES;
+        assert!(old.ensure_within(mib, 1).is_ok());
+        let detail = refusal_of(old.ensure_within(mib + 1, 1_000).unwrap_err());
+        assert!(detail.contains("bytes"), "{detail}");
+        // Without a key there is nothing to measure.
+        for line in ["GETDEL", "GETEX", "GETSET"] {
+            assert!(is_refused(line, 100), "{line}");
+        }
+    }
+
+    #[test]
+    fn pops_and_random_reads_are_bounded_by_their_count() {
+        // One element without a count, at most the count with one.
+        for line in [
+            "LPOP l",
+            "RPOP l",
+            "lpop l 5",
+            "RPOP l 100",
+            "SRANDMEMBER s",
+            "SRANDMEMBER s 10",
+            "HRANDFIELD h",
+            "HRANDFIELD h 10",
+            "HRANDFIELD h 10 WITHVALUES",
+            "hrandfield h 10 withvalues",
+            "ZRANDMEMBER z",
+            "ZRANDMEMBER z 10 WITHSCORES",
+            "LINDEX l 0",
+            "LINDEX l -1",
+        ] {
+            assert!(bounded(line, 100).unwrap().is_none(), "{line}");
+        }
+        // Zero, negative, or over the limit: none is a bound. To the server a negative count is
+        // "as many as there are", and to a pop, a block until one comes.
+        for line in [
+            "LPOP l 101",
+            "RPOP l 1000000",
+            "LPOP l 0",
+            "LPOP l -1",
+            "SRANDMEMBER s 101",
+            "SRANDMEMBER s 0",
+            "SRANDMEMBER s -5",
+            "HRANDFIELD h 101",
+            "HRANDFIELD h -5",
+            "ZRANDMEMBER z 101",
+            "ZRANDMEMBER z 0",
+            "ZRANDMEMBER z -1",
+        ] {
+            let detail = refusal(line, 100);
+            assert!(detail.contains("COUNT"), "{line}: {detail}");
+        }
+        assert!(refusal("LPOP l 101", 100).contains("between 1 and 100"));
+        // The row limit decides even a single element.
+        assert!(refusal("LPOP l", 0).contains("one element"));
+        assert!(refusal("SRANDMEMBER s", 0).contains("one element"));
+        assert!(refusal("LINDEX l 0", 0).contains("one element"));
+
+        // Nothing follows the count but the command's own option; a count is a number, and
+        // the key, the count and the index are named.
+        for line in [
+            "LPOP l 5 6",
+            "SRANDMEMBER s 5 WITHVALUES",
+            "HRANDFIELD h 5 WITHSCORES",
+            "HRANDFIELD h 5 WITHVALUES extra",
+            "HRANDFIELD h WITHVALUES",
+            "ZRANDMEMBER z 5 WITHVALUES",
+            "ZRANDMEMBER z 5 WITHSCORES WITHSCORES",
+            "LPOP l x",
+            "LINDEX l x",
+            "LPOP",
+            "SRANDMEMBER",
+            "HRANDFIELD",
+            "ZRANDMEMBER",
+            "LINDEX l",
+        ] {
+            assert!(is_refused(line, 100), "{line}");
+        }
     }
 
     #[test]

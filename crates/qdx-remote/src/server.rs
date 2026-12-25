@@ -792,9 +792,15 @@ fn ensure_sql_confined(
     if profile.show_all_databases {
         return Ok(());
     }
-    let (Some(dialect), Some(allowed_database)) =
-        (sql_dialect(profile.driver), profile_database(profile))
-    else {
+    let Some(dialect) = sql_dialect(profile.driver) else {
+        return Ok(());
+    };
+    let allowed_database = profile_database(profile).or(match profile.driver {
+        DriverKind::ClickHouse => Some("default"),
+        DriverKind::Sqlite | DriverKind::DuckDb => Some("main"),
+        _ => None,
+    });
+    let Some(allowed_database) = allowed_database else {
         return Ok(());
     };
     ensure_sql_confined_to_database(query, dialect, allowed_database).map_err(|err| {
@@ -809,6 +815,29 @@ fn ensure_sql_confined(
         );
         ApiError(err)
     })
+}
+
+fn ensure_filter_confined(
+    key: &ApiKeyRecord,
+    profile: &ConnectionProfile,
+    filter: Option<&str>,
+    order_by: Option<&str>,
+) -> std::result::Result<(), ApiError> {
+    if profile.show_all_databases || sql_dialect(profile.driver).is_none() {
+        return Ok(());
+    }
+    if let Some(f) = filter
+        .map(qdx_core::normalize_sql_where_clause)
+        .filter(|s| !s.is_empty())
+    {
+        let probe = format!("SELECT 1 FROM _qdx_probe WHERE {f}");
+        ensure_sql_confined(key, profile, &probe)?;
+    }
+    if let Some(ord) = order_by.map(str::trim).filter(|s| !s.is_empty()) {
+        let probe = format!("SELECT 1 FROM _qdx_probe ORDER BY {ord}");
+        ensure_sql_confined(key, profile, &probe)?;
+    }
+    Ok(())
 }
 
 fn intersect_policy(
@@ -1055,6 +1084,7 @@ async fn handle_count(
     let database = normalized_database(req.database.as_deref());
     let profile = resolve_authorized_profile(&state, &key, &name, database)?;
     let namespace = ensure_namespace_allowed(&key, &profile, &req.namespace)?;
+    ensure_filter_confined(&key, &profile, req.filter.as_deref(), None)?;
     let policy = intersect_policy(&profile, &key, &state.config, req.policy);
     let driver = state
         .manager
@@ -1135,6 +1165,12 @@ async fn handle_browse(
     // The driver browses exactly the namespace the boundary check looked at.
     browse_req.namespace =
         ensure_namespace_allowed(&key, &profile, &browse_req.namespace)?.to_string();
+    ensure_filter_confined(
+        &key,
+        &profile,
+        browse_req.filter.as_deref(),
+        browse_req.order_by.as_deref(),
+    )?;
     browse_req.limit = browse_req.limit.max(1).min(policy.max_rows);
     let driver = state
         .manager

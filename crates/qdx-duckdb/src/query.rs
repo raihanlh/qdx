@@ -451,6 +451,7 @@ impl Fetched {
     /// result-size limit, and nothing more is kept.
     /// `capped` is how many of the row's cells had to be cut; it only counts for a row
     /// that is kept.
+    #[cfg(test)]
     fn keep_row(&mut self, cells: Vec<DataValue>, capped: usize, budget: &mut ByteBudget) -> bool {
         if !budget.charge(decoded_row_bytes(&cells)) {
             self.exhausted = true;
@@ -522,25 +523,66 @@ impl ByteBudget {
     }
 }
 
+/// Heap bytes one decoded cell occupies: its content plus its `DataValue` slot.
+fn cell_bytes(cell: &DataValue) -> usize {
+    let content = match cell {
+        DataValue::Null | DataValue::Bool(_) | DataValue::Int(_) | DataValue::Float(_) => 0,
+        DataValue::Decimal(s)
+        | DataValue::String(s)
+        | DataValue::Timestamp(s)
+        | DataValue::Uuid(s)
+        | DataValue::ObjectId(s) => s.len(),
+        DataValue::Bytes(bytes) => bytes.len(),
+        DataValue::Json(value) => json_tree_bytes(value),
+    };
+    content.saturating_add(std::mem::size_of::<DataValue>())
+}
+
 /// Heap bytes one decoded row occupies: every cell's content plus its `DataValue` slot, so
 /// the budget tracks real memory rather than only the large payloads. A JSON cell is charged
 /// by the memory its tree takes ([`json_tree_bytes`]), which is several times its text.
+#[cfg(test)]
 fn decoded_row_bytes(cells: &[DataValue]) -> usize {
-    cells.iter().fold(0usize, |total, cell| {
-        let content = match cell {
-            DataValue::Null | DataValue::Bool(_) | DataValue::Int(_) | DataValue::Float(_) => 0,
-            DataValue::Decimal(s)
-            | DataValue::String(s)
-            | DataValue::Timestamp(s)
-            | DataValue::Uuid(s)
-            | DataValue::ObjectId(s) => s.len(),
-            DataValue::Bytes(bytes) => bytes.len(),
-            DataValue::Json(value) => json_tree_bytes(value),
-        };
-        total
-            .saturating_add(content)
-            .saturating_add(std::mem::size_of::<DataValue>())
-    })
+    cells
+        .iter()
+        .fold(0usize, |total, cell| total.saturating_add(cell_bytes(cell)))
+}
+
+/// Fast lower-bound check on whether parsing `text` as a `serde_json::Value` tree would
+/// exceed `limit` bytes in memory. Walks the raw bytes iteratively without allocating.
+fn json_text_exceeds_tree_budget(text: &str, limit: usize) -> bool {
+    let mut total = JSON_NODE_BYTES; // root value
+    let mut in_string = false;
+    let mut escape = false;
+    for &b in text.as_bytes() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            total = total.saturating_add(1);
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    total = total
+                        .saturating_add(JSON_NODE_BYTES)
+                        .saturating_add(JSON_ALLOC_BYTES);
+                }
+                b',' => {
+                    total = total.saturating_add(JSON_NODE_BYTES);
+                }
+                _ => {}
+            }
+        }
+        if total > limit {
+            return true;
+        }
+    }
+    false
 }
 
 /// The bytes a JSON tree takes in memory, by estimate: a `serde_json::Value` for every node,
@@ -614,13 +656,18 @@ fn fetch(
 ) -> OpResult<Fetched> {
     let mut fetched = Fetched::new(layout, max_rows);
     while let Some(row) = rows.next()? {
-        let beyond_cap = fetched.rows.len() >= fetched.cap;
-        let beyond_budget = !beyond_cap && {
-            let (cells, capped) = decode_row(row, layout)?;
-            !fetched.keep_row(cells, capped, budget)
-        };
-        if beyond_cap || beyond_budget {
+        if fetched.rows.len() >= fetched.cap {
             break;
+        }
+        match decode_row(row, layout, budget)? {
+            Some((cells, capped)) => {
+                fetched.capped_cells += capped;
+                fetched.rows.push(cells);
+            }
+            None => {
+                fetched.exhausted = true;
+                break;
+            }
         }
     }
     Ok(fetched)
@@ -720,15 +767,43 @@ fn type_name(id: &LogicalTypeId, alias: Option<&str>) -> String {
     name.to_string()
 }
 
-/// Decodes one row into cells already capped at [`MAX_CELL_BYTES`], with the count of the
-/// ones that had to be cut.
-fn decode_row(row: &duckdb::Row<'_>, layout: &[ColumnLayout]) -> OpResult<(Vec<DataValue>, usize)> {
+/// Decodes one row into cells already capped at [`MAX_CELL_BYTES`], charging each cell
+/// against `budget.remaining` as it is decoded. Returns `None` (without modifying `budget`)
+/// at the first cell that would push the row over what remains.
+fn decode_row(
+    row: &duckdb::Row<'_>,
+    layout: &[ColumnLayout],
+    budget: &mut ByteBudget,
+) -> OpResult<Option<(Vec<DataValue>, usize)>> {
     let mut cells = Vec::with_capacity(layout.len());
     let mut capped = 0;
+    let mut row_bytes = 0usize;
+    let slot_bytes = std::mem::size_of::<DataValue>();
     for (ix, column) in layout.iter().enumerate() {
-        cells.push(decode_cell(row.get_ref(ix)?, column.kind, &mut capped));
+        if row_bytes.saturating_add(slot_bytes) > budget.remaining {
+            return Ok(None);
+        }
+        let raw = row.get_ref(ix)?;
+        if column.kind == CellKind::Plain {
+            match raw {
+                ValueRef::Text(b) | ValueRef::Blob(b) | ValueRef::Geometry(b) => {
+                    let est = b.len().min(MAX_CELL_BYTES).saturating_add(slot_bytes);
+                    if row_bytes.saturating_add(est) > budget.remaining {
+                        return Ok(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cell = decode_cell(raw, column.kind, &mut capped);
+        row_bytes = row_bytes.saturating_add(cell_bytes(&cell));
+        if row_bytes > budget.remaining {
+            return Ok(None);
+        }
+        cells.push(cell);
     }
-    Ok((cells, capped))
+    let _ = budget.charge(row_bytes);
+    Ok(Some((cells, capped)))
 }
 
 /// Decodes one cell, cut down to [`MAX_CELL_BYTES`] when it is larger and counted in
@@ -762,14 +837,28 @@ fn decode_cell(value: ValueRef<'_>, kind: CellKind, capped_cells: &mut usize) ->
             nanos,
         } => DataValue::String(format_interval(months, days, nanos)),
         ValueRef::Text(text) => match (std::str::from_utf8(text), kind) {
-            // Too long to parse: the parse would build a tree of all of it, several times a
-            // cell, before any of it could be cut. It is kept as cut text instead.
+            // Too long to parse, or its parsed tree would exceed the per-cell memory limit:
+            // keep it as text instead of allocating a multi-megabyte JSON tree.
             (Ok(text), CellKind::Json) if text.len() > MAX_CELL_BYTES => {
                 decode_text(text, capped_cells)
             }
-            // A JSON column is kept as JSON when its text is one.
+            (Ok(text), CellKind::Json)
+                if json_text_exceeds_tree_budget(
+                    text,
+                    MAX_CELL_BYTES.saturating_add(JSON_NODE_BYTES + JSON_ALLOC_BYTES),
+                ) =>
+            {
+                DataValue::String(text.to_string())
+            }
+            // A JSON column is kept as JSON when its text parses and its tree fits a cell.
             (Ok(text), CellKind::Json) => match serde_json::from_str::<Json>(text) {
-                Ok(json) => DataValue::Json(json),
+                Ok(json)
+                    if json_tree_bytes(&json)
+                        <= MAX_CELL_BYTES.saturating_add(JSON_NODE_BYTES + JSON_ALLOC_BYTES) =>
+                {
+                    DataValue::Json(json)
+                }
+                Ok(_) => DataValue::String(text.to_string()),
                 Err(_) => decode_text(text, capped_cells),
             },
             (Ok(text), CellKind::Plain | CellKind::Bit | CellKind::Instant) => {
@@ -2492,6 +2581,40 @@ mod tests {
         assert!(!fetched.keep_row(vec![DataValue::Json(dense)], 0, &mut budget));
         assert!(fetched.exhausted);
         assert!(fetched.rows.is_empty());
+    }
+
+    #[test]
+    fn dense_json_under_text_cap_is_kept_as_text_when_tree_exceeds_cell_limit() {
+        // ~200 KiB of text, well under MAX_CELL_BYTES (1 MiB), but ~100k JSON nodes (> 3 MiB).
+        let mut text = String::from("[");
+        for i in 0..100_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push('0');
+        }
+        text.push(']');
+        assert!(text.len() < MAX_CELL_BYTES);
+        assert!(json_text_exceeds_tree_budget(&text, MAX_CELL_BYTES));
+
+        let mut capped = 0;
+        let cell = decode_cell(ValueRef::Text(text.as_bytes()), CellKind::Json, &mut capped);
+        assert!(matches!(cell, DataValue::String(_)), "{cell:?}");
+        assert_eq!(capped, 0);
+    }
+
+    #[test]
+    fn decode_row_stops_mid_row_when_budget_is_exceeded() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT repeat('a', 100), repeat('b', 100), repeat('c', 100)")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let layout = column_layout(rows.as_ref().unwrap());
+        let row = rows.next().unwrap().unwrap();
+        let mut budget = ByteBudget::new(150);
+        assert!(decode_row(row, &layout, &mut budget).unwrap().is_none());
+        assert_eq!(budget.remaining, 150);
     }
 
     #[test]
