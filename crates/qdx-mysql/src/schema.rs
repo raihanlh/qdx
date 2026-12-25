@@ -95,6 +95,8 @@ pub(crate) async fn introspect_schema(
         .join(", ");
     let scope = if show_all {
         String::new()
+    } else if let Some(db) = database.map(str::trim).filter(|db| !db.is_empty()) {
+        format!("WHERE TABLE_SCHEMA = {} ", literal(db))
     } else {
         format!("WHERE TABLE_SCHEMA NOT IN ({hidden}) ")
     };

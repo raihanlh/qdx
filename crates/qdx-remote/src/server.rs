@@ -262,28 +262,42 @@ impl AuthFailureLimiter {
         self.failures.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns `true` while `peer` has at least [`MAX_AUTH_FAILURES`] failures inside the window.
+    /// Returns `true` while `peer` has at least [`MAX_AUTH_FAILURES`] failures inside the window,
+    /// or when the failure table is saturated with active entries for other peers (fail closed).
     fn is_throttled(&self, peer: IpAddr, now: Instant) -> bool {
-        self.lock()
-            .get(&peer)
-            .is_some_and(|window| active_failures(window, now) >= MAX_AUTH_FAILURES)
+        let bucket = crate::tls::peer_bucket_ip(peer);
+        let mut failures = self.lock();
+        if let Some(window) = failures.get(&bucket)
+            && active_failures(window, now) >= MAX_AUTH_FAILURES
+        {
+            return true;
+        }
+        if !failures.contains_key(&bucket) && failures.len() >= MAX_TRACKED_AUTH_PEERS {
+            failures.retain(|_, window| prune(window, now) > 0);
+            if failures.len() >= MAX_TRACKED_AUTH_PEERS {
+                return true;
+            }
+        }
+        false
     }
 
-    /// Records a failed authentication for `peer` and returns `true` once it is throttled.
+    /// Records a failed authentication for `peer` and returns `true` once it is throttled
+    /// (or when the tracker is saturated after pruning expired entries).
     fn record_failure(&self, peer: IpAddr, now: Instant) -> bool {
+        let bucket = crate::tls::peer_bucket_ip(peer);
         let mut failures = self.lock();
         failures.retain(|_, window| prune(window, now) > 0);
-        if !failures.contains_key(&peer) && failures.len() >= MAX_TRACKED_AUTH_PEERS {
-            return false;
+        if !failures.contains_key(&bucket) && failures.len() >= MAX_TRACKED_AUTH_PEERS {
+            return true;
         }
-        let window = failures.entry(peer).or_default();
+        let window = failures.entry(bucket).or_default();
         window.push_back(now);
         prune(window, now) >= MAX_AUTH_FAILURES
     }
 
     /// Forgets the failures of `peer` after a successful authentication.
     fn clear(&self, peer: IpAddr) {
-        self.lock().remove(&peer);
+        self.lock().remove(&crate::tls::peer_bucket_ip(peer));
     }
 }
 
@@ -1014,7 +1028,7 @@ async fn handle_schema(
 ) -> std::result::Result<Json<SchemaTree>, ApiError> {
     let started = Instant::now();
     let database = normalized_database(req.database.as_deref());
-    let _ = resolve_authorized_profile(&state, &key, &name, database)?;
+    let profile = resolve_authorized_profile(&state, &key, &name, database)?;
     let driver = state
         .manager
         .get_or_connect_for_database(&name, database)
@@ -1023,6 +1037,30 @@ async fn handle_schema(
     let res = driver
         .introspect_schema()
         .await
+        .map(|mut tree| {
+            if !profile.show_all_databases
+                && matches!(
+                    profile.driver,
+                    DriverKind::Mysql
+                        | DriverKind::MariaDb
+                        | DriverKind::ClickHouse
+                        | DriverKind::Mongo
+                )
+            {
+                let allowed = profile
+                    .database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .or(matches!(profile.driver, DriverKind::ClickHouse).then_some("default"));
+                if let Some(allowed) = allowed {
+                    tree.namespaces.retain(|ns| {
+                        ns.kind != qdx_core::NamespaceKind::Database || ns.name == allowed
+                    });
+                }
+            }
+            tree
+        })
         .map_err(|e| sanitize_driver_error(&state, &name, e));
     log_activity(&state, &key, "schema", &name, res.is_ok(), started);
     res.map(Json)
@@ -2040,13 +2078,26 @@ mod tests {
         }
         let latecomer = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-        // Full table: an unknown address is not tracked instead of growing the table.
-        assert!(!limiter.record_failure(latecomer, start));
+        // Full table: fail closed for unknown peers without growing the table.
+        assert!(limiter.record_failure(latecomer, start));
+        assert!(limiter.is_throttled(latecomer, start));
         assert_eq!(limiter.lock().len(), MAX_TRACKED_AUTH_PEERS);
 
         // Expired entries are pruned, so the table recovers.
         assert!(!limiter.record_failure(latecomer, start + AUTH_FAILURE_WINDOW));
         assert_eq!(limiter.lock().len(), 1);
+    }
+
+    #[test]
+    fn failed_authentications_bucket_ipv6_by_64_prefix() {
+        let limiter = AuthFailureLimiter::default();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        let start = Instant::now();
+        for _ in 0..MAX_AUTH_FAILURES {
+            limiter.record_failure(a, start);
+        }
+        assert!(limiter.is_throttled(b, start));
     }
 
     /// `DynamicKeyCache::authenticate` as the middleware calls it, with the monotonic clock

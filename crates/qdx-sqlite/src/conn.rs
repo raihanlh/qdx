@@ -146,14 +146,16 @@ impl Slot {
             conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, NO_ATTACHED_DATABASES)
                 .map_err(|err| harden(&err))?;
             // The engine runs inside qdx's own process, so a value it builds is qdx's memory:
-            // no string, blob or row may be larger than the whole result a batch may keep,
-            // where SQLite would otherwise let one grow to a gigabyte before the per-cell
-            // cap could cut it.
+            // cap each value at 2 MiB (still enough for per-cell truncation over `MAX_CELL_BYTES`)
+            // and cap total engine heap at 64 MiB so a wide row cannot allocate gigabytes.
             conn.set_limit(
                 Limit::SQLITE_LIMIT_LENGTH,
-                i32::try_from(MAX_RESULT_BYTES).unwrap_or(i32::MAX),
+                i32::try_from(MAX_CELL_BYTES.saturating_mul(2).saturating_add(1))
+                    .unwrap_or(i32::MAX),
             )
             .map_err(|err| harden(&err))?;
+            conn.execute_batch("PRAGMA hard_heap_limit = 67108864;")
+                .map_err(|err| harden(&err))?;
             // No row is wider than `MAX_COLUMNS` either: its cells are copied out one by one
             // as it is decoded, so the engine is not asked for a row of 2,000 columns.
             conn.set_limit(
@@ -272,11 +274,16 @@ fn enter_mode(conn: &Connection, slot: &Slot, mode: Mode) -> OpResult<()> {
         "PRAGMA query_only = OFF"
     })?;
     let reported: i64 = conn.query_row("PRAGMA query_only", [], |row| row.get(0))?;
-    // Set again rather than trusted to have survived the last call, and read back: no call
-    // runs unless the engine confirms that nothing can be attached under it.
+    // Re-assert the attached-database and heap limits rather than trusting them to have
+    // survived the last call.
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, NO_ATTACHED_DATABASES)?;
     let attached_limit = conn.limit(Limit::SQLITE_LIMIT_ATTACHED)?;
-    if (reported != 0) != read_only || attached_limit != NO_ATTACHED_DATABASES {
+    conn.execute_batch("PRAGMA hard_heap_limit = 67108864;")?;
+    let heap_limit: i64 = conn.query_row("PRAGMA hard_heap_limit", [], |row| row.get(0))?;
+    if (reported != 0) != read_only
+        || attached_limit != NO_ATTACHED_DATABASES
+        || heap_limit != 67_108_864
+    {
         return Err(QdxError::ReadOnlyViolation(format!(
             "SQLite did not switch to {} mode; refusing to run the call",
             if read_only { "read-only" } else { "read-write" }
@@ -466,13 +473,14 @@ mod tests {
             "none"
         );
 
-        // A value the engine would build in qdx's own memory is bounded by what a batch may
-        // keep, before anything is allocated for it; a value of exactly that size is fine.
+        // A value the engine would build in qdx's own memory is bounded to 2 × MAX_CELL_BYTES
+        // before anything is allocated for it; a value of exactly that size is fine.
+        let sql_limit = MAX_CELL_BYTES.saturating_mul(2).saturating_add(1);
         assert_eq!(
             attempt(
                 &slot,
                 Mode::ReadWrite,
-                format!("SELECT zeroblob({MAX_RESULT_BYTES})")
+                format!("SELECT zeroblob({sql_limit})")
             )
             .await,
             "none"
@@ -481,11 +489,18 @@ mod tests {
             attempt(
                 &slot,
                 Mode::ReadWrite,
-                format!("SELECT zeroblob({})", MAX_RESULT_BYTES + 1)
+                format!("SELECT zeroblob({})", sql_limit + 1)
             )
             .await,
             "query error: string or blob too big"
         );
+        // A wide row attempting to allocate hundreds of MiB is stopped by hard_heap_limit.
+        let wide = format!(
+            "SELECT {}",
+            vec!["hex(zeroblob(1000000))"; MAX_COLUMNS].join(",")
+        );
+        let wide_err = attempt(&slot, Mode::ReadOnly, wide).await;
+        assert_ne!(wide_err, "none", "wide row must hit SQLite heap limit");
         drop(slot);
         drop(file);
     }

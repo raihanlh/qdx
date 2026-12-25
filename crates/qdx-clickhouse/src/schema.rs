@@ -73,27 +73,36 @@ pub(crate) async fn introspect_schema(
     database: &str,
     show_all_databases: bool,
 ) -> Result<SchemaTree> {
-    let decoded = catalog(
-        endpoint,
-        database,
-        &format!(
-            "SELECT database, name, engine, total_rows FROM system.tables ORDER BY database, \
-             name {FORMAT}"
-        ),
-        &[],
-        MAX_CATALOG_ROWS,
-    )
-    .await?;
+    let db_trimmed = database.trim();
+    let (sql, params): (String, Vec<(&str, &str)>) = if !show_all_databases && !db_trimmed.is_empty()
+    {
+        (
+            format!(
+                "SELECT database, name, engine, total_rows FROM system.tables WHERE database = \
+                 {{database:String}} ORDER BY database, name {FORMAT}"
+            ),
+            vec![("database", db_trimmed)],
+        )
+    } else {
+        (
+            format!(
+                "SELECT database, name, engine, total_rows FROM system.tables ORDER BY database, \
+                 name {FORMAT}"
+            ),
+            Vec::new(),
+        )
+    };
+    let decoded = catalog(endpoint, database, &sql, &params, MAX_CATALOG_ROWS).await?;
     let mut by_database: BTreeMap<String, Vec<ContainerNode>> = BTreeMap::new();
     for row in &decoded.rows {
-        let (Some(database), Some(name)) = (text(row.first()), text(row.get(1))) else {
+        let (Some(row_db), Some(name)) = (text(row.first()), text(row.get(1))) else {
             continue;
         };
-        if !show_all_databases && is_hidden(&database) {
+        if !show_all_databases && (is_hidden(&row_db) || (!db_trimmed.is_empty() && row_db != db_trimmed)) {
             continue;
         }
         by_database
-            .entry(database)
+            .entry(row_db)
             .or_default()
             .push(ContainerNode {
                 kind: container_kind(text(row.get(2)).as_deref()),

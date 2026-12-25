@@ -435,6 +435,8 @@ async fn the_catalog_is_read_with_fixed_statements() {
         assert!(
             sent.body.starts_with(
                 "SELECT database, name, engine, total_rows FROM system.tables ORDER BY database"
+            ) || sent.body.starts_with(
+                "SELECT database, name, engine, total_rows FROM system.tables WHERE database = {database:String} ORDER BY database"
             ),
             "{}",
             sent.body

@@ -191,18 +191,33 @@ impl Slot {
             }
         }
         let lockdown_sql = if disable_local_fs {
-            "SET enable_external_access = false; \
+            "SET memory_limit = '256MB'; \
+             SET threads = 2; \
+             SET max_temp_directory_size = '64MB'; \
+             SET enable_external_access = false; \
              SET disabled_filesystems = 'LocalFileSystem'; \
              SET lock_configuration = true;"
         } else {
-            "SET enable_external_access = false; \
+            "SET memory_limit = '256MB'; \
+             SET threads = 2; \
+             SET max_temp_directory_size = '64MB'; \
+             SET enable_external_access = false; \
              SET lock_configuration = true;"
         };
         conn.execute_batch(lockdown_sql)
             .map_err(|err| refuse("lock down", &err))?;
         let guards = guards(&conn).map_err(|err| refuse("confirm the guards of", &err))?;
+        let (threads, memory_limit): (i64, String) = conn
+            .query_row(
+                "SELECT current_setting('threads'), current_setting('memory_limit')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|err| refuse("confirm resource limits of", &err))?;
         let ok = guards.external_access_refused
             && guards.configuration_locked
+            && threads <= 2
+            && !memory_limit.is_empty()
             && (!disable_local_fs || guards.local_filesystem_disabled);
         if !ok {
             return Err(QdxError::Connection(

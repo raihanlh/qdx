@@ -318,13 +318,34 @@ impl QdxMcpServer {
     ) -> Result<String, McpError> {
         let target = params.connection.clone();
         self.tracked("list_schemas", Some(target), || async {
-            let _ = self.ensure_allowed(&params.connection)?;
+            let profile = self.ensure_allowed(&params.connection)?;
             let driver = self
                 .manager
                 .get_or_connect(&params.connection)
                 .await
                 .map_err(map_qdx_error)?;
-            let tree = driver.introspect_schema().await.map_err(map_qdx_error)?;
+            let mut tree = driver.introspect_schema().await.map_err(map_qdx_error)?;
+            if !profile.show_all_databases
+                && matches!(
+                    profile.driver,
+                    DriverKind::Mysql
+                        | DriverKind::MariaDb
+                        | DriverKind::ClickHouse
+                        | DriverKind::Mongo
+                )
+            {
+                let allowed = profile
+                    .database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .or(matches!(profile.driver, DriverKind::ClickHouse).then_some("default"));
+                if let Some(allowed) = allowed {
+                    tree.namespaces.retain(|ns| {
+                        ns.kind != qdx_core::NamespaceKind::Database || ns.name == allowed
+                    });
+                }
+            }
             serde_json::to_string_pretty(&tree)
                 .map_err(|err| McpError::internal_error(err.to_string(), None))
         })

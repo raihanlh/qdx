@@ -3928,37 +3928,34 @@ fn validate_sql_statements_in(
             ensure_sqlite_statement_safe(text)?;
         }
     }
+    // Under every policy, refuse PostgreSQL COPY (file/program access on the database host).
+    if dialect == SqlDialect::Postgres {
+        for (stmt, text) in statements.iter().zip(rendered.iter()) {
+            ensure_postgres_statement_safe(stmt, text)?;
+        }
+    }
+    // Under every policy, refuse MySQL SELECT ... INTO OUTFILE / DUMPFILE.
+    if dialect == SqlDialect::Mysql {
+        for text in &rendered {
+            ensure_mysql_statement_safe(text)?;
+        }
+    }
     Ok(rendered)
 }
 
-/// DuckDB file-reading / network table functions refused under every policy (readonly and
-/// read-write), so a remote API key cannot read host files even with `allow_write = true`.
-const DUCKDB_FORBIDDEN_FUNCTIONS: &[&str] = &[
-    "read_csv",
-    "read_csv_auto",
-    "read_parquet",
-    "read_json",
-    "read_json_auto",
-    "read_ndjson",
-    "read_ndjson_auto",
-    "read_ndjson_objects",
-    "read_text",
-    "read_blob",
-    "glob",
-    "parquet_scan",
-    "parquet_metadata",
-    "parquet_schema",
-    "parquet_file_metadata",
-    "csv_scan",
-    "json_scan",
-    "sqlite_scan",
-    "postgres_scan",
-    "mysql_scan",
-    "http_get",
-    "iceberg_scan",
-    "delta_scan",
-    "read_xlsx",
-];
+fn ensure_postgres_statement_safe(stmt: &Statement, rendered: &str) -> Result<()> {
+    let first_word = rendered
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase);
+    if matches!(stmt, Statement::Copy { .. }) || first_word.as_deref() == Some("COPY") {
+        return Err(QdxError::ReadOnlyViolation(
+            "PostgreSQL COPY is not permitted because it accesses files or programs on the database host"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 fn ensure_sqlite_statement_safe(rendered: &str) -> Result<()> {
     let words: Vec<String> = rendered
@@ -3983,15 +3980,104 @@ fn ensure_sqlite_statement_safe(rendered: &str) -> Result<()> {
     Ok(())
 }
 
-/// DuckDB settings that enable extension loading or arbitrary host filesystem / network access.
+fn ensure_mysql_statement_safe(rendered: &str) -> Result<()> {
+    let mut code = Vec::with_capacity(rendered.len());
+    scan_sql_code(
+        rendered,
+        true,
+        DollarTagReading::Postgres,
+        SqlDialect::Mysql.lexicon(),
+        |item| {
+            if let SqlCodeItem::Byte(b) = item {
+                code.push(b);
+            } else {
+                code.push(b' ');
+            }
+        },
+    );
+    let upper = String::from_utf8_lossy(&code).to_ascii_uppercase();
+    let words: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .windows(2)
+        .any(|w| w[0] == "INTO" && (w[1] == "OUTFILE" || w[1] == "DUMPFILE"))
+    {
+        return Err(QdxError::ReadOnlyViolation(
+            "MySQL INTO OUTFILE / DUMPFILE is not permitted because it writes files on the database host"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// DuckDB file-reading / network / configuration functions refused under every policy
+/// (readonly and read-write), so a remote API key cannot read host files or probe external
+/// services even with `allow_write = true`.
+fn is_forbidden_duckdb_function(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "glob"
+            | "sniff_csv"
+            | "duckdb_secrets"
+            | "which_secret"
+            | "current_setting"
+            | "set_setting"
+            | "getenv"
+            | "temp_directory"
+            | "csv_scan"
+            | "json_scan"
+            | "sqlite_scan"
+            | "postgres_scan"
+            | "mysql_scan"
+            | "http_get"
+            | "iceberg_scan"
+            | "delta_scan"
+            | "parquet_scan"
+            | "parquet_metadata"
+            | "parquet_schema"
+            | "parquet_file_metadata"
+    ) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "read_",
+        "parquet_",
+        "iceberg_",
+        "delta_",
+        "http_",
+        "s3_",
+        "azure_",
+        "gcs_",
+        "copy_",
+        "load_",
+        "install_",
+        "enable_",
+        "disable_",
+        "pragma_",
+    ];
+    const SUFFIXES: &[&str] = &["_scan", "_attach", "_query", "_metadata"];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+        || SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+/// DuckDB settings that enable extension loading, change resource bounds, or allow arbitrary
+/// host filesystem / network access.
 const DUCKDB_FORBIDDEN_SETTINGS: &[&str] = &[
     "enable_external_access",
+    "disabled_filesystems",
     "allow_unsigned_extensions",
     "allow_community_extensions",
     "extension_directory",
     "custom_extension_repository",
     "autoinstall_known_extensions",
     "autoload_known_extensions",
+    "memory_limit",
+    "threads",
+    "max_temp_directory_size",
+    "temp_directory",
 ];
 
 /// Refuses DuckDB statements that load extensions or access the host outside the profile file.
@@ -4045,19 +4131,29 @@ fn ensure_duckdb_statement_safe(stmt: &Statement, rendered: &str) -> Result<()> 
         {
             return blocked_msg("CREATE SECRET");
         }
-        if first == "SET"
+        if first == "SET" || first == "PRAGMA"
             && words
                 .iter()
                 .skip(1)
                 .take(2)
                 .any(|w| DUCKDB_FORBIDDEN_SETTINGS.contains(&w.to_ascii_lowercase().as_str()))
         {
-            return blocked_msg("SET external access");
+            if first == "PRAGMA" {
+                return blocked_msg("PRAGMA external access");
+            }
+            if words
+                .iter()
+                .skip(1)
+                .take(2)
+                .any(|w| DUCKDB_FORBIDDEN_SETTINGS.contains(&w.to_ascii_lowercase().as_str()))
+            {
+                return blocked_msg("SET external access");
+            }
         }
     }
     if let Some(name) = called_function_names(rendered)
         .into_iter()
-        .find(|name| DUCKDB_FORBIDDEN_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()))
+        .find(|name| is_forbidden_duckdb_function(name))
     {
         return Err(QdxError::ReadOnlyViolation(format!(
             "DuckDB function '{name}' is not permitted because it accesses the host filesystem or network"
@@ -4164,8 +4260,7 @@ pub fn ensure_sql_confined_to_database(
 
     let check_db_ident = |first: &str| -> Result<()> {
         let permitted = match dialect {
-            SqlDialect::Mysql => first.eq_ignore_ascii_case(allowed),
-            SqlDialect::ClickHouse | SqlDialect::Postgres => first == allowed,
+            SqlDialect::Mysql | SqlDialect::ClickHouse | SqlDialect::Postgres => first == allowed,
             SqlDialect::DuckDb => {
                 first.eq_ignore_ascii_case(allowed)
                     || first.eq_ignore_ascii_case("main")
@@ -4194,8 +4289,7 @@ pub fn ensure_sql_confined_to_database(
         }
         let first = idents[0].as_str();
         let permitted = match dialect {
-            SqlDialect::Mysql => first.eq_ignore_ascii_case(allowed),
-            SqlDialect::ClickHouse => first == allowed,
+            SqlDialect::Mysql | SqlDialect::ClickHouse => first == allowed,
             SqlDialect::Postgres => {
                 if idents.len() >= 3 {
                     first == allowed
@@ -4227,6 +4321,8 @@ pub fn ensure_sql_confined_to_database(
     fn walk_fn_args_names(
         args: &sqlparser::ast::FunctionArguments,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         if let sqlparser::ast::FunctionArguments::List(list) = args {
@@ -4239,7 +4335,7 @@ pub fn ensure_sql_confined_to_database(
                     ..
                 } = arg
                 {
-                    walk_expr_names(e, depth + 1, check_name)?;
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
         }
@@ -4249,6 +4345,8 @@ pub fn ensure_sql_confined_to_database(
     fn walk_expr_names(
         expr: &Expr,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         if depth > MAX_READONLY_WALK_DEPTH {
@@ -4256,21 +4354,21 @@ pub fn ensure_sql_confined_to_database(
         }
         match expr {
             Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => {
-                walk_query_names(q, depth + 1, check_name)?;
+                walk_query_names(q, depth + 1, allowed, check_db_ident, check_name)?;
             }
             Expr::In { expr, target, .. } => {
-                walk_expr_names(expr, depth + 1, check_name)?;
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
                 match target {
                     InTarget::List(exprs) => {
                         for item in exprs {
-                            walk_expr_names(item, depth + 1, check_name)?;
+                            walk_expr_names(item, depth + 1, allowed, check_db_ident, check_name)?;
                         }
                     }
                     InTarget::Subquery(subquery) => {
-                        walk_query_names(subquery, depth + 1, check_name)?;
+                        walk_query_names(subquery, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                     InTarget::Unnest(inner) => {
-                        walk_expr_names(inner, depth + 1, check_name)?;
+                        walk_expr_names(inner, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                     InTarget::Table { name, args } => {
                         check_name(name)?;
@@ -4284,7 +4382,7 @@ pub fn ensure_sql_confined_to_database(
                                     ..
                                 } = arg
                                 {
-                                    walk_expr_names(e, depth + 1, check_name)?;
+                                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                                 }
                             }
                         }
@@ -4294,9 +4392,9 @@ pub fn ensure_sql_confined_to_database(
             Expr::Between {
                 expr, low, high, ..
             } => {
-                walk_expr_names(expr, depth + 1, check_name)?;
-                walk_expr_names(low, depth + 1, check_name)?;
-                walk_expr_names(high, depth + 1, check_name)?;
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(low, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(high, depth + 1, allowed, check_db_ident, check_name)?;
             }
             Expr::BinaryOp { left, right, .. }
             | Expr::AnyOp { left, right, .. }
@@ -4321,11 +4419,101 @@ pub fn ensure_sql_confined_to_database(
                 expr: left,
                 r#in: right,
             } => {
-                walk_expr_names(left, depth + 1, check_name)?;
-                walk_expr_names(right, depth + 1, check_name)?;
+                walk_expr_names(left, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(right, depth + 1, allowed, check_db_ident, check_name)?;
             }
-            Expr::JsonAccess { value, .. } => {
-                walk_expr_names(value, depth + 1, check_name)?;
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::TypedString(_)
+            | Expr::Wildcard(_)
+            | Expr::QualifiedWildcard(_, _)
+            | Expr::MatchAgainst { .. } => {}
+            Expr::RLike { expr, pattern, .. } | Expr::SimilarTo { expr, pattern, .. } => {
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(pattern, depth + 1, allowed, check_db_ident, check_name)?;
+            }
+            Expr::Convert { expr, styles, .. } => {
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
+                for style in styles {
+                    walk_expr_names(style, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+            }
+            Expr::Overlay {
+                expr,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(overlay_what, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(overlay_from, depth + 1, allowed, check_db_ident, check_name)?;
+                if let Some(overlay_for) = overlay_for {
+                    walk_expr_names(overlay_for, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+            }
+            Expr::Struct { values, .. } => {
+                for v in values {
+                    walk_expr_names(v, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+            }
+            Expr::Dictionary(fields) => {
+                for f in fields {
+                    walk_expr_names(&f.value, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+            }
+            Expr::Map(map) => {
+                for entry in &map.entries {
+                    walk_expr_names(&entry.key, depth + 1, allowed, check_db_ident, check_name)?;
+                    walk_expr_names(&entry.value, depth + 1, allowed, check_db_ident, check_name)?;
+                }
+            }
+            Expr::Lambda(lambda) => walk_expr_names(&lambda.body, depth + 1, allowed, check_db_ident, check_name)?,
+            Expr::Interval(interval) => walk_expr_names(&interval.value, depth + 1, allowed, check_db_ident, check_name)?,
+            Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
+                for group in groups {
+                    for e in group {
+                        walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                    }
+                }
+            }
+            Expr::MemberOf(member_of) => {
+                walk_expr_names(&member_of.value, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_expr_names(&member_of.array, depth + 1, allowed, check_db_ident, check_name)?;
+            }
+            Expr::JsonAccess { value, path } => {
+                walk_expr_names(value, depth + 1, allowed, check_db_ident, check_name)?;
+                for elem in &path.path {
+                    match elem {
+                        JsonPathElem::Dot { .. } => {}
+                        JsonPathElem::Bracket { key } | JsonPathElem::ColonBracket { key } => {
+                            walk_expr_names(key, depth + 1, allowed, check_db_ident, check_name)?;
+                        }
+                    }
+                }
+            }
+            Expr::CompoundFieldAccess {
+                root,
+                access_chain,
+            } => {
+                walk_expr_names(root, depth + 1, allowed, check_db_ident, check_name)?;
+                for access in access_chain {
+                    match access {
+                        AccessExpr::Dot(e) => walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?,
+                        AccessExpr::Subscript(Subscript::Index { index }) => {
+                            walk_expr_names(index, depth + 1, allowed, check_db_ident, check_name)?;
+                        }
+                        AccessExpr::Subscript(Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride,
+                        }) => {
+                            for e in [lower_bound, upper_bound, stride].into_iter().flatten() {
+                                walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
+                            }
+                        }
+                    }
+                }
             }
             Expr::UnaryOp { expr, .. }
             | Expr::Nested(expr)
@@ -4335,15 +4523,20 @@ pub fn ensure_sql_confined_to_database(
             | Expr::IsFalse(expr)
             | Expr::IsNotTrue(expr)
             | Expr::IsNotFalse(expr)
+            | Expr::IsUnknown(expr)
+            | Expr::IsNotUnknown(expr)
+            | Expr::IsJson { expr, .. }
+            | Expr::IsNormalized { expr, .. }
+            | Expr::OuterJoin(expr)
+            | Expr::Prior(expr)
             | Expr::Cast { expr, .. }
             | Expr::Extract { expr, .. }
             | Expr::Ceil { expr, .. }
             | Expr::Floor { expr, .. }
             | Expr::Collate { expr, .. }
             | Expr::Prefixed { value: expr, .. }
-            | Expr::Named { expr, .. }
-            | Expr::CompoundFieldAccess { root: expr, .. } => {
-                walk_expr_names(expr, depth + 1, check_name)?;
+            | Expr::Named { expr, .. } => {
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
             }
             Expr::Trim {
                 expr,
@@ -4351,13 +4544,13 @@ pub fn ensure_sql_confined_to_database(
                 trim_characters,
                 ..
             } => {
-                walk_expr_names(expr, depth + 1, check_name)?;
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
                 if let Some(what) = trim_what {
-                    walk_expr_names(what, depth + 1, check_name)?;
+                    walk_expr_names(what, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(chars) = trim_characters {
                     for c in chars {
-                        walk_expr_names(c, depth + 1, check_name)?;
+                        walk_expr_names(c, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
             }
@@ -4367,35 +4560,35 @@ pub fn ensure_sql_confined_to_database(
                 substring_for,
                 ..
             } => {
-                walk_expr_names(expr, depth + 1, check_name)?;
+                walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
                 if let Some(from) = substring_from {
-                    walk_expr_names(from, depth + 1, check_name)?;
+                    walk_expr_names(from, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(for_len) = substring_for {
-                    walk_expr_names(for_len, depth + 1, check_name)?;
+                    walk_expr_names(for_len, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             Expr::Tuple(exprs) => {
                 for e in exprs {
-                    walk_expr_names(e, depth + 1, check_name)?;
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             Expr::Array(arr) => {
                 for e in &arr.elem {
-                    walk_expr_names(e, depth + 1, check_name)?;
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             Expr::Function(f) => {
-                walk_fn_args_names(&f.args, depth, check_name)?;
+                walk_fn_args_names(&f.args, depth, allowed, check_db_ident, check_name)?;
                 if let Some(filter) = &f.filter {
-                    walk_expr_names(filter, depth + 1, check_name)?;
+                    walk_expr_names(filter, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &f.over {
                     for e in &spec.partition_by {
-                        walk_expr_names(e, depth + 1, check_name)?;
+                        walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                     for o in &spec.order_by {
-                        walk_expr_names(&o.expr, depth + 1, check_name)?;
+                        walk_expr_names(&o.expr, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
             }
@@ -4406,14 +4599,14 @@ pub fn ensure_sql_confined_to_database(
                 ..
             } => {
                 if let Some(op) = operand {
-                    walk_expr_names(op, depth + 1, check_name)?;
+                    walk_expr_names(op, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 for cw in conditions {
-                    walk_expr_names(&cw.condition, depth + 1, check_name)?;
-                    walk_expr_names(&cw.result, depth + 1, check_name)?;
+                    walk_expr_names(&cw.condition, depth + 1, allowed, check_db_ident, check_name)?;
+                    walk_expr_names(&cw.result, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(e) = else_result {
-                    walk_expr_names(e, depth + 1, check_name)?;
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             _ => {}
@@ -4424,6 +4617,8 @@ pub fn ensure_sql_confined_to_database(
     fn walk_join_operator_names(
         op: &JoinOperator,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         let constraint = match op {
@@ -4446,13 +4641,13 @@ pub fn ensure_sql_confined_to_database(
                 match_condition,
                 constraint,
             } => {
-                walk_expr_names(match_condition, depth + 1, check_name)?;
+                walk_expr_names(match_condition, depth + 1, allowed, check_db_ident, check_name)?;
                 constraint
             }
             _ => return Ok(()),
         };
         if let JoinConstraint::On(expr) = constraint {
-            walk_expr_names(expr, depth + 1, check_name)?;
+            walk_expr_names(expr, depth + 1, allowed, check_db_ident, check_name)?;
         }
         Ok(())
     }
@@ -4460,12 +4655,14 @@ pub fn ensure_sql_confined_to_database(
     fn walk_table_with_joins_names(
         twj: &TableWithJoins,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
-        walk_table_factor_names(&twj.relation, depth + 1, check_name)?;
+        walk_table_factor_names(&twj.relation, depth + 1, allowed, check_db_ident, check_name)?;
         for j in &twj.joins {
-            walk_table_factor_names(&j.relation, depth + 1, check_name)?;
-            walk_join_operator_names(&j.join_operator, depth + 1, check_name)?;
+            walk_table_factor_names(&j.relation, depth + 1, allowed, check_db_ident, check_name)?;
+            walk_join_operator_names(&j.join_operator, depth + 1, allowed, check_db_ident, check_name)?;
         }
         Ok(())
     }
@@ -4473,6 +4670,8 @@ pub fn ensure_sql_confined_to_database(
     fn walk_table_factor_names(
         tf: &TableFactor,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         if depth > MAX_READONLY_WALK_DEPTH {
@@ -4491,28 +4690,32 @@ pub fn ensure_sql_confined_to_database(
                             ..
                         } = arg
                         {
-                            walk_expr_names(e, depth + 1, check_name)?;
+                            walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                         }
                     }
                 }
             }
             TableFactor::Derived { subquery, .. } => {
-                walk_query_names(subquery, depth + 1, check_name)?;
+                walk_query_names(subquery, depth + 1, allowed, check_db_ident, check_name)?;
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
             } => {
-                walk_table_with_joins_names(table_with_joins, depth + 1, check_name)?;
+                walk_table_with_joins_names(table_with_joins, depth + 1, allowed, check_db_ident, check_name)?;
             }
             TableFactor::UNNEST { array_exprs, .. } => {
                 for e in array_exprs {
-                    walk_expr_names(e, depth + 1, check_name)?;
+                    walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
-                walk_table_factor_names(table, depth + 1, check_name)?;
+                walk_table_factor_names(table, depth + 1, allowed, check_db_ident, check_name)?;
             }
-            _ => {}
+            _ => {
+                return Err(QdxError::ReadOnlyViolation(
+                    "table factor is not permitted on a database-confined profile".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -4520,6 +4723,8 @@ pub fn ensure_sql_confined_to_database(
     fn walk_set_expr_names(
         body: &SetExpr,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         if depth > MAX_READONLY_WALK_DEPTH {
@@ -4531,48 +4736,65 @@ pub fn ensure_sql_confined_to_database(
                     match item {
                         SelectItem::UnnamedExpr(e)
                         | SelectItem::ExprWithAlias { expr: e, .. } => {
-                            walk_expr_names(e, depth + 1, check_name)?;
+                            walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                         }
                         _ => {}
                     }
                 }
                 for twj in &select.from {
-                    walk_table_with_joins_names(twj, depth + 1, check_name)?;
+                    walk_table_with_joins_names(twj, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 for lv in &select.lateral_views {
-                    walk_expr_names(&lv.lateral_view, depth + 1, check_name)?;
+                    walk_expr_names(&lv.lateral_view, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(prewhere) = &select.prewhere {
-                    walk_expr_names(prewhere, depth + 1, check_name)?;
+                    walk_expr_names(prewhere, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(sel) = &select.selection {
-                    walk_expr_names(sel, depth + 1, check_name)?;
+                    walk_expr_names(sel, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
                     for e in exprs {
-                        walk_expr_names(e, depth + 1, check_name)?;
+                        walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
                 if let Some(having) = &select.having {
-                    walk_expr_names(having, depth + 1, check_name)?;
+                    walk_expr_names(having, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(qualify) = &select.qualify {
-                    walk_expr_names(qualify, depth + 1, check_name)?;
+                    walk_expr_names(qualify, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
-            SetExpr::Query(q) => walk_query_names(q, depth + 1, check_name)?,
+            SetExpr::Query(q) => {
+                walk_query_names(q, depth + 1, allowed, check_db_ident, check_name)?
+            }
             SetExpr::SetOperation { left, right, .. } => {
-                walk_set_expr_names(left, depth + 1, check_name)?;
-                walk_set_expr_names(right, depth + 1, check_name)?;
+                walk_set_expr_names(left, depth + 1, allowed, check_db_ident, check_name)?;
+                walk_set_expr_names(right, depth + 1, allowed, check_db_ident, check_name)?;
             }
             SetExpr::Values(values) => {
                 for row in &values.rows {
                     for e in &row.content {
-                        walk_expr_names(e, depth + 1, check_name)?;
+                        walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
             }
-            _ => {}
+            SetExpr::Table(t) => {
+                if let Some(schema) = &t.schema_name {
+                    let parts = vec![
+                        sqlparser::ast::ObjectNamePart::Identifier(schema.clone()),
+                        sqlparser::ast::ObjectNamePart::Identifier(
+                            t.table_name
+                                .clone()
+                                .unwrap_or_else(|| sqlparser::ast::Ident::new("_")),
+                        ),
+                    ];
+                    check_name(&sqlparser::ast::ObjectName(parts))?;
+                }
+            }
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => {
+                walk_stmt(s, depth + 1, allowed, check_db_ident, check_name)?;
+            }
         }
         Ok(())
     }
@@ -4580,37 +4802,49 @@ pub fn ensure_sql_confined_to_database(
     fn walk_query_names(
         q: &Query,
         depth: u32,
+        allowed: &str,
+        check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
     ) -> Result<()> {
         if depth > MAX_READONLY_WALK_DEPTH {
             return Err(QdxError::Query("SQL query nesting exceeds limit".into()));
         }
+        if !q.pipe_operators.is_empty() {
+            return Err(QdxError::ReadOnlyViolation(
+                "pipe operators are not permitted on a database-confined profile".into(),
+            ));
+        }
         if let Some(with) = &q.with {
             for cte in &with.cte_tables {
-                walk_query_names(&cte.query, depth + 1, check_name)?;
+                walk_query_names(&cte.query, depth + 1, allowed, check_db_ident, check_name)?;
             }
         }
-        walk_set_expr_names(&q.body, depth + 1, check_name)?;
+        walk_set_expr_names(&q.body, depth + 1, allowed, check_db_ident, check_name)?;
         if let Some(order_by) = &q.order_by
             && let OrderByKind::Expressions(exprs) = &order_by.kind
         {
             for o in exprs {
-                walk_expr_names(&o.expr, depth + 1, check_name)?;
+                walk_expr_names(&o.expr, depth + 1, allowed, check_db_ident, check_name)?;
             }
+        }
+        if let Some(fetch) = &q.fetch
+            && let Some(qty) = &fetch.quantity
+        {
+            walk_expr_names(qty, depth + 1, allowed, check_db_ident, check_name)?;
         }
         if let Some(limit_clause) = &q.limit_clause {
             match limit_clause {
                 LimitClause::LimitOffset { limit, offset, .. } => {
                     if let Some(l) = limit {
-                        walk_expr_names(l, depth + 1, check_name)?;
+                        walk_expr_names(l, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                     if let Some(o) = offset {
-                        walk_expr_names(&o.value, depth + 1, check_name)?;
+                        walk_expr_names(&o.value, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
                 LimitClause::OffsetCommaLimit { offset, limit } => {
-                    walk_expr_names(offset, depth + 1, check_name)?;
-                    walk_expr_names(limit, depth + 1, check_name)?;
+                    walk_expr_names(offset, depth + 1, allowed, check_db_ident, check_name)?;
+                    walk_expr_names(limit, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
         }
@@ -4619,6 +4853,7 @@ pub fn ensure_sql_confined_to_database(
 
     fn walk_show_options(
         show_options: &sqlparser::ast::ShowStatementOptions,
+        allowed: &str,
         check_db_ident: &dyn Fn(&str) -> Result<()>,
         check_name: &dyn Fn(&sqlparser::ast::ObjectName) -> Result<()>,
         check_parent_as_db: bool,
@@ -4647,11 +4882,11 @@ pub fn ensure_sql_confined_to_database(
                 | ShowStatementFilterPosition::Suffix(f) => f,
             };
             if let ShowStatementFilter::Where(expr) = filter {
-                walk_expr_names(expr, 0, check_name)?;
+                walk_expr_names(expr, 0, allowed, check_db_ident, check_name)?;
             }
         }
         if let Some(limit) = &show_options.limit {
-            walk_expr_names(limit, 0, check_name)?;
+            walk_expr_names(limit, 0, allowed, check_db_ident, check_name)?;
         }
         Ok(())
     }
@@ -4673,7 +4908,7 @@ pub fn ensure_sql_confined_to_database(
                     "USE statement is not permitted on a profile confined to database '{allowed}'"
                 )));
             }
-            Statement::Query(q) => walk_query_names(q, depth + 1, check_name)?,
+            Statement::Query(q) => walk_query_names(q, depth + 1, allowed, check_db_ident, check_name)?,
             Statement::Explain { statement, .. } => {
                 walk_stmt(statement.as_ref(), depth + 1, allowed, check_db_ident, check_name)?;
             }
@@ -4682,13 +4917,13 @@ pub fn ensure_sql_confined_to_database(
                     check_name(name)?;
                 }
                 if let Some(src) = &ins.source {
-                    walk_query_names(src, depth + 1, check_name)?;
+                    walk_query_names(src, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             Statement::Update(upd) => {
-                walk_table_with_joins_names(&upd.table, depth + 1, check_name)?;
+                walk_table_with_joins_names(&upd.table, depth + 1, allowed, check_db_ident, check_name)?;
                 for a in &upd.assignments {
-                    walk_expr_names(&a.value, depth + 1, check_name)?;
+                    walk_expr_names(&a.value, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(from) = &upd.from {
                     let tables = match from {
@@ -4696,18 +4931,18 @@ pub fn ensure_sql_confined_to_database(
                         | sqlparser::ast::UpdateTableFromKind::AfterSet(t) => t,
                     };
                     for twj in tables {
-                        walk_table_with_joins_names(twj, depth + 1, check_name)?;
+                        walk_table_with_joins_names(twj, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
                 if let Some(sel) = &upd.selection {
-                    walk_expr_names(sel, depth + 1, check_name)?;
+                    walk_expr_names(sel, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(returning) = &upd.returning {
                     for item in returning {
                         if let SelectItem::UnnamedExpr(e)
                         | SelectItem::ExprWithAlias { expr: e, .. } = item
                         {
-                            walk_expr_names(e, depth + 1, check_name)?;
+                            walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                         }
                     }
                 }
@@ -4721,22 +4956,22 @@ pub fn ensure_sql_confined_to_database(
                     | sqlparser::ast::FromTable::WithoutKeyword(f) => f,
                 };
                 for twj in from {
-                    walk_table_with_joins_names(twj, depth + 1, check_name)?;
+                    walk_table_with_joins_names(twj, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(using) = &del.using {
                     for twj in using {
-                        walk_table_with_joins_names(twj, depth + 1, check_name)?;
+                        walk_table_with_joins_names(twj, depth + 1, allowed, check_db_ident, check_name)?;
                     }
                 }
                 if let Some(sel) = &del.selection {
-                    walk_expr_names(sel, depth + 1, check_name)?;
+                    walk_expr_names(sel, depth + 1, allowed, check_db_ident, check_name)?;
                 }
                 if let Some(returning) = &del.returning {
                     for item in returning {
                         if let SelectItem::UnnamedExpr(e)
                         | SelectItem::ExprWithAlias { expr: e, .. } = item
                         {
-                            walk_expr_names(e, depth + 1, check_name)?;
+                            walk_expr_names(e, depth + 1, allowed, check_db_ident, check_name)?;
                         }
                     }
                 }
@@ -4744,7 +4979,7 @@ pub fn ensure_sql_confined_to_database(
             Statement::CreateTable(ct) => {
                 check_name(&ct.name)?;
                 if let Some(q) = &ct.query {
-                    walk_query_names(q, depth + 1, check_name)?;
+                    walk_query_names(q, depth + 1, allowed, check_db_ident, check_name)?;
                 }
             }
             Statement::Drop { names, .. } => {
@@ -4768,13 +5003,13 @@ pub fn ensure_sql_confined_to_database(
             }
             Statement::CreateView(cv) => {
                 check_name(&cv.name)?;
-                walk_query_names(&cv.query, depth + 1, check_name)?;
+                walk_query_names(&cv.query, depth + 1, allowed, check_db_ident, check_name)?;
             }
             Statement::ShowTables { show_options, .. } => {
-                walk_show_options(show_options, check_db_ident, check_name, true)?;
+                walk_show_options(show_options, allowed, check_db_ident, check_name, true)?;
             }
             Statement::ShowColumns { show_options, .. } => {
-                walk_show_options(show_options, check_db_ident, check_name, false)?;
+                walk_show_options(show_options, allowed, check_db_ident, check_name, false)?;
             }
             Statement::ShowCreate { obj_name, .. } => {
                 check_name(obj_name)?;
@@ -12371,9 +12606,9 @@ mod mysql_tests {
 
     #[test]
     fn ensure_sql_confined_to_database_blocks_cross_db_qualifiers() {
-        // MySQL (case-insensitive)
+        // MySQL (exact match: Linux MySQL lower_case_table_names = 0 is case-sensitive)
         assert!(ensure_sql_confined_to_database("SELECT * FROM app.users", SqlDialect::Mysql, "app").is_ok());
-        assert!(ensure_sql_confined_to_database("SELECT * FROM APP.users", SqlDialect::Mysql, "app").is_ok());
+        assert!(ensure_sql_confined_to_database("SELECT * FROM APP.users", SqlDialect::Mysql, "app").is_err());
         assert!(ensure_sql_confined_to_database("SELECT * FROM other.users", SqlDialect::Mysql, "app").is_err());
         assert!(ensure_sql_confined_to_database("USE other", SqlDialect::Mysql, "app").is_err());
 
@@ -12395,7 +12630,7 @@ mod mysql_tests {
         assert!(ensure_sql_confined_to_database("SELECT * FROM app.main.users", SqlDialect::DuckDb, "app").is_ok());
         assert!(ensure_sql_confined_to_database("SELECT * FROM other.main.users", SqlDialect::DuckDb, "app").is_err());
 
-        // SHOW / DESCRIBE / EXPLAIN / JOIN ON / IN subquery
+        // SHOW / DESCRIBE / EXPLAIN / JOIN ON / IN subquery / TABLE / RLIKE / data-modifying CTE
         assert!(ensure_sql_confined_to_database("SHOW TABLES", SqlDialect::Mysql, "app").is_ok());
         assert!(ensure_sql_confined_to_database("SHOW TABLES FROM app", SqlDialect::Mysql, "app").is_ok());
         assert!(ensure_sql_confined_to_database("SHOW TABLES FROM other_db", SqlDialect::Mysql, "app").is_err());
@@ -12407,5 +12642,54 @@ mod mysql_tests {
         assert!(ensure_sql_confined_to_database("SELECT * FROM a JOIN b ON (SELECT 1 FROM other_db.secrets) = 1", SqlDialect::Mysql, "app").is_err());
         assert!(ensure_sql_confined_to_database("EXPLAIN DELETE FROM other_db.secrets", SqlDialect::Mysql, "app").is_err());
         assert!(ensure_sql_confined_to_database("SELECT * FROM a WHERE id IN (SELECT id FROM other_db.secrets)", SqlDialect::Mysql, "app").is_err());
+        assert!(ensure_sql_confined_to_database("TABLE other_db.secrets", SqlDialect::Mysql, "app").is_err());
+        assert!(ensure_sql_confined_to_database("SELECT 'a' RLIKE (SELECT x FROM other_db.secrets)", SqlDialect::Mysql, "app").is_err());
+        assert!(ensure_sql_confined_to_database("WITH d AS (DELETE FROM other_db.t RETURNING *) SELECT * FROM d", SqlDialect::Mysql, "app").is_err());
+    }
+
+    #[test]
+    fn run_12_write_policies_refuse_host_access_in_pg_mysql_and_duckdb() {
+        let rw = ExecutionPolicy {
+            readonly: false,
+            max_rows: 100,
+            timeout_ms: 5_000,
+        };
+        for sql in [
+            "COPY t TO PROGRAM 'id'",
+            "COPY t TO '/tmp/x.csv'",
+            "COPY (SELECT 1) TO '/tmp/x.csv'",
+        ] {
+            assert!(
+                validate_sql_statements_for_driver(DriverKind::Postgres, sql, &rw).is_err(),
+                "Postgres write policy must refuse: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT 1 INTO OUTFILE '/tmp/x'",
+            "SELECT 1 INTO DUMPFILE '/tmp/x'",
+        ] {
+            assert!(
+                validate_sql_statements_for_driver(DriverKind::Mysql, sql, &rw).is_err(),
+                "MySQL write policy must refuse: {sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM read_avro('x.avro')",
+            "SELECT * FROM read_parquet_metadata('x.parquet')",
+            "SELECT * FROM parquet_bloom_probe('x.parquet', 'a', 1)",
+            "SELECT * FROM iceberg_metadata('x')",
+            "SELECT * FROM postgres_query('host=127.0.0.1', 'SELECT 1')",
+            "SELECT postgres_attach('host=127.0.0.1')",
+            "SELECT sqlite_attach('/tmp/x.db')",
+            "SELECT mysql_attach('host=127.0.0.1')",
+            "SELECT * FROM duckdb_secrets()",
+            "SELECT current_setting('access_mode')",
+            "PRAGMA enable_external_access = true",
+        ] {
+            assert!(
+                validate_sql_statements_for_driver(DriverKind::DuckDb, sql, &rw).is_err(),
+                "DuckDB write policy must refuse: {sql}"
+            );
+        }
     }
 }

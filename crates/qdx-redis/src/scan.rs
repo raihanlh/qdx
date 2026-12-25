@@ -54,24 +54,33 @@ pub(crate) async fn scan_keys(
     mut visit: impl FnMut(Vec<u8>) -> bool,
 ) -> Result<ScanEnd> {
     let filter = filter.map(str::trim).filter(|filter| !filter.is_empty());
-    let pattern = filter.map_or_else(|| keyspace::match_pattern(container), String::from);
+    if let Some(f) = filter
+        && f.len() > 64
+    {
+        return Err(QdxError::Forbidden(
+            "SCAN filter exceeds 64 bytes".into(),
+        ));
+    }
     let mut cursor = 0u64;
     let mut walked = 0usize;
 
     loop {
+        // Issue SCAN without server-side MATCH so a non-matching pattern cannot force Redis
+        // to traverse the entire keyspace in one blocking call (`X-bf0a909ce1`).
         let mut cmd = redis::cmd("SCAN");
         cmd.arg(cursor.to_string())
-            .arg("MATCH")
-            .arg(pattern.as_str())
             .arg("COUNT")
             .arg(keyspace::SCAN_COUNT);
         let (next, keys) = parse_scan_page(driver.read(&cmd).await?)?;
 
-        // The pattern is wider than the container (`str*` also matches `stream:...`), and a
-        // user's filter may reach into other containers altogether: every key is kept only
-        // if it is one of the container's own.
+        // Filter client-side by both the container prefix and the user's filter.
         for key in keys {
             if !keyspace::key_bytes_belong(&key, container) {
+                continue;
+            }
+            if let Some(f) = filter
+                && !matches_client_glob(&key, f)
+            {
                 continue;
             }
             if !visit(key) {
@@ -89,6 +98,33 @@ pub(crate) async fn scan_keys(
         }
         cursor = next;
     }
+}
+
+/// Linear-time (non-backtracking) client-side glob matcher supporting `*` and `?`.
+fn matches_client_glob(key: &[u8], pattern: &str) -> bool {
+    let p = pattern.as_bytes();
+    let (mut ki, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut star_ki) = (None::<usize>, 0usize);
+    while ki < key.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == key[ki]) {
+            ki += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ki = ki;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ki += 1;
+            ki = star_ki;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Splits a `SCAN`-family reply into its next cursor and the page of keys.

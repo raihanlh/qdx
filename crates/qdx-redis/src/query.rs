@@ -287,8 +287,12 @@ enum Sizing {
     Set(String),
     /// `STRLEN` before a whole string is fetched.
     String(String),
+    /// `STRLEN` for each key of `MGET`, checked against `MAX_RESULT_BYTES`.
+    Strings(Vec<String>),
     /// `HSTRLEN` before the value of one field of a hash is fetched.
     Field { key: String, field: String },
+    /// `HSTRLEN` for each field of `HMGET`, checked against `MAX_RESULT_BYTES`.
+    Fields { key: String, fields: Vec<String> },
     /// `SCARD` of every set an algebra of sets is computed from, before its reply is fetched:
     /// the reply holds at most as many members as all of them together.
     Sets(Vec<String>),
@@ -304,9 +308,14 @@ impl Sizing {
             Self::Hash(key) => vec![probe("HLEN", key.as_str())],
             Self::Set(key) => vec![probe("SCARD", key.as_str())],
             Self::String(key) => vec![probe("STRLEN", key.as_str())],
+            Self::Strings(keys) => keys.iter().map(|key| probe("STRLEN", key.as_str())).collect(),
             Self::Field { key, field } => {
                 vec![vec!["HSTRLEN".into(), key.clone(), field.clone()]]
             }
+            Self::Fields { key, fields } => fields
+                .iter()
+                .map(|field| vec!["HSTRLEN".into(), key.clone(), field.clone()])
+                .collect(),
             Self::Sets(keys) => keys.iter().map(|key| probe("SCARD", key.as_str())).collect(),
             Self::SortedSets(keys) => keys.iter().map(|key| probe("ZCARD", key.as_str())).collect(),
         }
@@ -328,6 +337,9 @@ impl Sizing {
             Self::Hash(_) => ("has", "fields", Some("HSCAN"), max_rows),
             Self::Set(_) => ("has", "members", Some("SSCAN"), max_rows),
             Self::String(_) => ("has", "bytes", Some("GETRANGE"), decode::MAX_CELL_BYTES),
+            Self::Strings(_) | Self::Fields { .. } => {
+                ("have", "bytes", None, decode::MAX_RESULT_BYTES)
+            }
             // One value is measured against the per-cell limit, whatever the row limit.
             Self::Field { .. } => ("has", "bytes", None, decode::MAX_CELL_BYTES),
             // An algebra of collections is as large as all of them together.
@@ -353,9 +365,15 @@ impl Sizing {
             Self::String(key) => {
                 format!("the string '{}'", truncate_utf8(key, MAX_ECHOED_NAME_BYTES))
             }
+            Self::Strings(keys) => format!("the strings {}", listed(keys)),
             Self::Field { key, field } => format!(
                 "field '{}' of the hash '{}'",
                 truncate_utf8(field, MAX_ECHOED_NAME_BYTES),
+                truncate_utf8(key, MAX_ECHOED_NAME_BYTES)
+            ),
+            Self::Fields { key, fields } => format!(
+                "fields {} of the hash '{}'",
+                listed(fields),
                 truncate_utf8(key, MAX_ECHOED_NAME_BYTES)
             ),
             Self::Sets(keys) => format!("the sets {}", listed(keys)),
@@ -452,6 +470,31 @@ fn algebra_keys(command: &[String]) -> Result<Vec<String>> {
     Ok(command[2..2 + named].to_vec())
 }
 
+/// Validates a `SCAN`-family `MATCH` pattern so the server cannot stall on backtracking
+/// globs (`F-7d920bfced`): at most 64 bytes, no `?`/`[`/`]`/`\`, and `*` only as the single
+/// trailing character (plain prefix match).
+pub(crate) fn ensure_safe_scan_match(name: &str, pattern: &str) -> Result<()> {
+    const MAX_SCAN_MATCH_BYTES: usize = 64;
+    if pattern.len() > MAX_SCAN_MATCH_BYTES {
+        return Err(refused(format!(
+            "{name} was refused: MATCH pattern exceeds {MAX_SCAN_MATCH_BYTES} bytes"
+        )));
+    }
+    if pattern.contains(['?', '[', ']', '\\']) {
+        return Err(refused(format!(
+            "{name} was refused: MATCH pattern may not contain '?', '[', ']', or '\\'"
+        )));
+    }
+    if let Some(pos) = pattern.find('*')
+        && pos != pattern.len() - 1
+    {
+        return Err(refused(format!(
+            "{name} was refused: MATCH pattern allows '*' only as a single trailing wildcard"
+        )));
+    }
+    Ok(())
+}
+
 /// `SCAN`, and `SSCAN`, `HSCAN` and `ZSCAN` over one key: a page of a collection per call.
 ///
 /// A page is as long as the server chooses, and only `COUNT` says how long, so a count within
@@ -477,7 +520,8 @@ fn ensure_scan_bounded(command: &[String], max_rows: usize) -> Result<()> {
                 index += 1;
             }
             "MATCH" if !matched => {
-                argument(command, index + 1)?;
+                let pattern = argument(command, index + 1)?;
+                ensure_safe_scan_match(&name, pattern)?;
                 matched = true;
                 index += 1;
             }
@@ -669,7 +713,17 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
                      fetch them in smaller batches"
                 )));
             }
-            Ok(None)
+            if count == 0 {
+                return Ok(None);
+            }
+            if name == "MGET" {
+                Ok(Some(Sizing::Strings(command[1..].to_vec())))
+            } else {
+                Ok(Some(Sizing::Fields {
+                    key: command[1].clone(),
+                    fields: command[2..].to_vec(),
+                }))
+            }
         }
         "HGETALL" | "HKEYS" | "HVALS" => Ok(Some(Sizing::Hash(argument(command, 1)?.to_string()))),
         "SMEMBERS" => Ok(Some(Sizing::Set(argument(command, 1)?.to_string()))),
@@ -729,6 +783,78 @@ fn ensure_bounded(command: &[String], max_rows: usize) -> Result<Option<Sizing>>
             ensure_count(&name, "COUNT", None, max_rows)?;
             Ok(None)
         }
+        "LPOS" => {
+            argument(command, 1)?;
+            argument(command, 2)?;
+            let mut count = None;
+            let mut seen_rank = false;
+            let mut seen_maxlen = false;
+            let mut idx = 3;
+            while let Some(arg) = command.get(idx) {
+                match arg.to_ascii_uppercase().as_str() {
+                    "COUNT" if count.is_none() => {
+                        count = Some(integer(&name, argument(command, idx + 1)?)?);
+                        idx += 1;
+                    }
+                    "RANK" if !seen_rank => {
+                        integer(&name, argument(command, idx + 1)?)?;
+                        seen_rank = true;
+                        idx += 1;
+                    }
+                    "MAXLEN" if !seen_maxlen => {
+                        integer(&name, argument(command, idx + 1)?)?;
+                        seen_maxlen = true;
+                        idx += 1;
+                    }
+                    _ => return Err(refused_option(&name, arg)),
+                }
+                idx += 1;
+            }
+            ensure_count(&name, "COUNT", count, max_rows)?;
+            Ok(None)
+        }
+        "GEOSEARCH" => {
+            let mut count = None;
+            let mut idx = 1;
+            while let Some(arg) = command.get(idx) {
+                if arg.eq_ignore_ascii_case("COUNT") {
+                    if count.is_some() {
+                        return Err(refused_option(&name, arg));
+                    }
+                    count = Some(integer(&name, argument(command, idx + 1)?)?);
+                    idx += 1;
+                }
+                idx += 1;
+            }
+            let Some(count) = count else {
+                return Err(refused(format!(
+                    "{name} was refused: without COUNT it returns every matching member; add COUNT n (1..={max_rows})"
+                )));
+            };
+            ensure_count(&name, "COUNT", Some(count), max_rows)?;
+            Ok(None)
+        }
+        "XINFO" => {
+            if command.iter().any(|a| a.eq_ignore_ascii_case("FULL")) {
+                return Err(refused(
+                    "XINFO ... FULL was refused because it returns the entire stream".into(),
+                ));
+            }
+            Ok(None)
+        }
+        "JSON.GET" | "JSON.OBJKEYS" => Err(refused(format!(
+            "{name} was refused: Redis provides no server-side size preflight for JSON reads"
+        ))),
+        "PING" | "ECHO" | "INFO" | "DBSIZE" | "TIME" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME"
+        | "PEXPIRETIME" | "EXISTS" | "STRLEN" | "HSTRLEN" | "HLEN" | "HEXISTS" | "LLEN"
+        | "SCARD" | "SISMEMBER" | "SMISMEMBER" | "ZCARD" | "ZCOUNT" | "ZSCORE" | "ZRANK"
+        | "ZREVRANK" | "XLEN" | "BITCOUNT" | "GETBIT" | "PFCOUNT" | "GEOPOS" | "GEODIST"
+        | "OBJECT" | "MEMORY" | "JSON.TYPE" | "JSON.OBJLEN" | "JSON.ARRLEN" | "JSON.STRLEN" => {
+            Ok(None)
+        }
+        _ if redis_command_risk(command) == QueryRiskLevel::SafeRead => Err(refused(format!(
+            "{name} was refused: no preflight bound is defined for this readonly command"
+        ))),
         _ => Ok(None),
     }
 }
@@ -2081,16 +2207,25 @@ mod tests {
             let names: Vec<String> = (1..=count).map(|n| format!("k{n}")).collect();
             format!("MGET {}", names.join(" "))
         };
-        assert!(bounded(&keys(100), 100).unwrap().is_none());
+        assert!(matches!(
+            bounded(&keys(100), 100).unwrap(),
+            Some(Sizing::Strings(ref k)) if k.len() == 100
+        ));
         // 1000 is the most, however high the row limit is.
-        assert!(bounded(&keys(1_000), 5_000).unwrap().is_none());
+        assert!(matches!(
+            bounded(&keys(1_000), 5_000).unwrap(),
+            Some(Sizing::Strings(ref k)) if k.len() == 1_000
+        ));
         let detail = refusal(&keys(1_001), 5_000);
         assert!(detail.contains("1001 keys") && detail.contains("1000"), "{detail}");
         // Below that, the row limit decides.
         let detail = refusal(&keys(3), 2);
         assert!(detail.contains("3 keys") && detail.contains("of 2"), "{detail}");
         // A hash's fields are counted the same way.
-        assert!(bounded("HMGET h a b", 2).unwrap().is_none());
+        assert!(matches!(
+            bounded("HMGET h a b", 2).unwrap(),
+            Some(Sizing::Fields { ref key, ref fields }) if key == "h" && fields.len() == 2
+        ));
         let detail = refusal("HMGET h a b c", 2);
         assert!(detail.contains("3 fields"), "{detail}");
     }
