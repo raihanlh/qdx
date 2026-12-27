@@ -1015,11 +1015,11 @@ mod tests {
 
     #[test]
     fn sanitize_uri_redacts_mongodb_tls_and_auth_mechanism_secrets() {
-        let uri = "mongodb+srv://alice:leaked-pw@cluster0.abc123.mongodb.net/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true";
+        let uri = "mongodb+srv://alice:leaked-pw@cluster0.abc123.example.com/app?authSource=admin&authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:leaked-session-token&tls=true&tlsCAFile=ca.pem&tlsCertificateKeyFile=leaked-client.pem&tlsCertificateKeyFilePassword=leaked-tls-pw&retryWrites=true";
         let sanitized = sanitize_uri(uri);
         assert!(!sanitized.contains("leaked"), "{sanitized}");
         assert!(
-            sanitized.contains("alice:***@cluster0.abc123.mongodb.net/app"),
+            sanitized.contains("alice:***@cluster0.abc123.example.com/app"),
             "{sanitized}"
         );
         assert!(sanitized.contains("authSource=admin"), "{sanitized}");
