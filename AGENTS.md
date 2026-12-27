@@ -51,6 +51,7 @@ These rules are mandatory for AI coding agents and human contributors modifying 
 - **Rust 2024** reserves `gen` as a keyword.
 - **Disambiguate `.sum()`** on `usize` iterators with `.sum::<usize>()`.
 - **Verify offline**: always run `CARGO_NET_OFFLINE=true cargo test --workspace --no-fail-fast` before finishing changes.
+- **macOS local reinstalls**: always use `CARGO_NET_OFFLINE=true ./scripts/install-local.sh` instead of plain `cargo install`, so `~/.cargo/bin/qdx` keeps its stable `qdx-local` signature (`--identifier com.qdx.app`) and the login Keychain ACL survives rebuilds without re-prompting.
 
 ## 7. Multi-Database Security Invariants (ClickHouse, DuckDB, MySQL, Redis, SQLite)
 
