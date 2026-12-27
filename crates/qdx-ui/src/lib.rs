@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod api;
 pub mod assets;
 pub mod command_palette;
 pub mod connection_sheet;

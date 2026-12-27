@@ -11,6 +11,7 @@ desktop = ["dep:qdx-ui"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+qdx-api = { path = "../qdx-api" }
 qdx-cli = { path = "../qdx-cli" }
 qdx-core = { path = "../qdx-core" }
 qdx-mcp = { path = "../qdx-mcp" }

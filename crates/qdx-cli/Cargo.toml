@@ -9,6 +9,7 @@ chrono.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 csv.workspace = true
+qdx-api = { path = "../qdx-api" }
 qdx-core = { path = "../qdx-core" }
 serde.workspace = true
 serde_json.workspace = true

@@ -9,6 +9,7 @@ members = [
     "crates/qdx-clickhouse",
     "crates/qdx-mysql",
     "crates/qdx-duckdb",
+    "crates/qdx-api",
     "crates/qdx-cli",
     "crates/qdx-mcp",
     "crates/qdx-remote",
@@ -26,6 +27,7 @@ aes = "0.8"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.23"
 bitflags = { version = "2", features = ["serde"] }
 cbc = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -37,6 +39,7 @@ duckdb = { version = "1.20001.0", features = ["bundled", "chrono", "serde_json",
 dirs = "7"
 futures = "0.3"
 gpui-kit = "=0.11.0"
+hdrhistogram = { version = "7.6", default-features = false }
 hex = "0.4"
 keyring = "4.2"
 mongodb = "=3.10.2"
@@ -44,9 +47,10 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 percent-encoding = "2"
 rcgen = "0.13"
 redis = { version = "1.8", default-features = false, features = ["acl", "streams", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "multipart", "cookies", "stream", "gzip", "deflate", "brotli", "http2", "charset"] }
 ring = "0.17"
 rmcp = { version = "3.16", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
+rquickjs = { version = "0.15", features = ["std", "classes", "array-buffer"] }
 rusqlite = { version = "0.44", features = ["bundled", "chrono", "serde_json", "uuid", "limits"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -61,6 +65,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots", "native-certs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -68,6 +73,8 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webpki-roots = "1"
 zeroize = { version = "1", features = ["derive"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = "0.14"
 
 [profile.dev]
 opt-level = 1

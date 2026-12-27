@@ -2075,3 +2075,177 @@ async fn remote_access_settings_page_renders_and_creates_scoped_api_key(cx: &mut
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+async fn section_switcher_toggles_between_databases_and_api_and_renames_remote_pill(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        Arc::new(MemorySecretStore::new()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_section(),
+            qdx_ui::workbench::ActiveSection::Databases
+        );
+        // Remote API status pill is present (renamed from "API" to "Remote").
+        assert!(window.try_find("titlebar-open-remote-api").is_some());
+        assert!(window.try_find("titlebar-command-palette").is_some());
+
+        view.update(cx, |wb, cx| {
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_section(),
+            qdx_ui::workbench::ActiveSection::Api
+        );
+        assert!(window.try_find("api-env-switcher-btn").is_some());
+        assert!(window.try_find("api-send-btn").is_some());
+
+        view.update(cx, |wb, cx| {
+            wb.set_section(qdx_ui::workbench::ActiveSection::Databases, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_section(),
+            qdx_ui::workbench::ActiveSection::Databases
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn postman_import_dialog_opens_from_api_workspace(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        Arc::new(MemorySecretStore::new()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+            let ws = wb.ensure_api_workspace(window, cx);
+            ws.update(cx, |api, cx| api.open_postman_import_dialog(window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("postman-scan-btn").is_some());
+        assert!(window.try_find("postman-import-commit").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn load_test_view_opens_for_active_api_request(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        Arc::new(MemorySecretStore::new()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+            let ws = wb.ensure_api_workspace(window, cx);
+            ws.update(cx, |api, cx| api.open_load_test_for_active(cx));
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("load-start-btn").is_some()
+                || window.try_find("load-mode-tabs").is_some()
+        );
+    })
+    .unwrap();
+}

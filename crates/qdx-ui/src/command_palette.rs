@@ -7,8 +7,9 @@ use gpui_kit::{App, Entity, ParentElement as _, Styled as _, Window};
 use qdx_core::{ConnectionProfile, QueryDraft, SavedQuery, SchemaTree};
 
 use crate::actions::{
-    CopyMcpConfig, ImportDbeaver, NewConnection, NewQueryTab, OpenSettings, RefreshSchema,
-    ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
+    CopyMcpConfig, ImportDbeaver, ImportPostman, NewApiRequest, NewConnection, NewQueryTab,
+    OpenSettings, RefreshSchema, SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly,
+    ToggleSidebar, ToggleTheme,
 };
 use crate::results_grid::render_empty_state;
 
@@ -21,6 +22,12 @@ pub enum PaletteCommand {
     OpenDraft(String),
     OpenSavedQuery(SavedQuery),
     SwitchProfile(String),
+    SwitchToDatabases,
+    SwitchToApi,
+    ImportPostman,
+    NewApiRequest,
+    OpenApiRequest(String),
+    OpenApiDraft(String),
     NewConnection,
     ImportDbeaver,
     OpenSettings,
@@ -45,6 +52,8 @@ pub fn open_command_palette(
     schema: Option<SchemaTree>,
     pending_drafts: Vec<QueryDraft>,
     saved_queries: Vec<SavedQuery>,
+    api_requests: Vec<(String, String, String)>,
+    api_drafts: Vec<(String, String)>,
     on_select: impl Fn(PaletteCommand, &mut Window, &mut App) + Clone + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -87,9 +96,66 @@ pub fn open_command_palette(
     );
     sections.push((conn_group, conn_actions));
 
-    // 2. Tables & Collections
+    // 1b. API Workbench
+    let mut api_group = CommandGroup::new().label("API");
+    let mut api_actions = vec![
+        PaletteCommand::SwitchToDatabases,
+        PaletteCommand::SwitchToApi,
+        PaletteCommand::NewApiRequest,
+        PaletteCommand::ImportPostman,
+    ];
+    api_group = api_group
+        .item(
+            CommandItem::new()
+                .label("Switch to Databases")
+                .icon(Icon::new(LucideIcon::Database).xsmall())
+                .action(Box::new(SwitchToDatabases))
+                .keywords(["db", "sql", "postgres", "mongo"]),
+        )
+        .item(
+            CommandItem::new()
+                .label("Switch to API")
+                .icon(Icon::new(LucideIcon::Globe).xsmall())
+                .action(Box::new(SwitchToApi))
+                .keywords(["api", "http", "postman", "rest"]),
+        )
+        .item(
+            CommandItem::new()
+                .label("New API request")
+                .icon(Icon::new(LucideIcon::Plus).xsmall())
+                .action(Box::new(NewApiRequest))
+                .keywords(["http", "request", "curl"]),
+        )
+        .item(
+            CommandItem::new()
+                .label("Import from Postman…")
+                .icon(Icon::new(LucideIcon::Download).xsmall())
+                .action(Box::new(ImportPostman))
+                .keywords(["postman", "import", "openapi", "curl"]),
+        );
+    for (id, label, col_name) in &api_requests {
+        api_actions.push(PaletteCommand::OpenApiRequest(id.clone()));
+        api_group = api_group.item(
+            CommandItem::new()
+                .label(format!("{label} · {col_name}"))
+                .icon(Icon::new(LucideIcon::Send).xsmall())
+                .keywords([label.clone(), col_name.clone()]),
+        );
+    }
+    for (id, title) in &api_drafts {
+        api_actions.push(PaletteCommand::OpenApiDraft(id.clone()));
+        api_group = api_group.item(
+            CommandItem::new()
+                .label(format!("API draft: {title}"))
+                .icon(Icon::new(LucideIcon::Sparkles).xsmall())
+                .keywords(["draft", "mcp", "api", title.as_str()]),
+        );
+    }
+    sections.push((api_group, api_actions));
+
+    // 2. Tables & collections
     if let Some(tree) = &schema {
-        let mut obj_group = CommandGroup::new().label("Tables & Collections");
+        let mut obj_group = CommandGroup::new().label("Tables & collections");
         let mut obj_actions = Vec::new();
         for ns in &tree.namespaces {
             for c in &ns.containers {
@@ -114,9 +180,9 @@ pub fn open_command_palette(
         }
     }
 
-    // 3. Pending MCP Drafts
+    // 3. Pending MCP drafts
     if !pending_drafts.is_empty() {
-        let mut draft_group = CommandGroup::new().label("MCP Query Drafts");
+        let mut draft_group = CommandGroup::new().label("MCP query drafts");
         let mut draft_actions = Vec::new();
         for d in &pending_drafts {
             draft_actions.push(PaletteCommand::OpenDraft(d.id.clone()));
@@ -130,9 +196,9 @@ pub fn open_command_palette(
         sections.push((draft_group, draft_actions));
     }
 
-    // 4. Saved Queries
+    // 4. Saved queries
     if !saved_queries.is_empty() {
-        let mut saved_group = CommandGroup::new().label("Saved Queries");
+        let mut saved_group = CommandGroup::new().label("Saved queries");
         let mut saved_actions = Vec::new();
         for sq in saved_queries {
             let label = sq.title.clone();
@@ -226,7 +292,7 @@ pub fn open_command_palette(
         let mut cmd = Command::new(&command_state)
             .placeholder("Jump to table, draft, connection, or command…")
             .bordered(false)
-            .max_h(gpui_kit::px(400.0));
+            .max_h(gpui_kit::px(360.0));
         for g in groups.clone() {
             cmd = cmd.group(g);
         }
@@ -250,7 +316,7 @@ pub fn open_command_palette(
         dialog
             .close_button(false)
             .width(gpui_kit::px(560.0))
-            .margin_top(gpui_kit::px(96.0))
+            .margin_top(gpui_kit::px(64.0))
             .child(
                 gpui_kit::div()
                     .w_full()

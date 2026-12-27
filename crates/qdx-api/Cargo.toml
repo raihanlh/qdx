@@ -1,0 +1,36 @@
+[package]
+name = "qdx-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+csv.workspace = true
+futures.workspace = true
+hdrhistogram.workspace = true
+hex.workspace = true
+percent-encoding.workspace = true
+qdx-core = { path = "../qdx-core" }
+reqwest.workspace = true
+ring.workspace = true
+rquickjs.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

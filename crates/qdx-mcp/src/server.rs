@@ -956,7 +956,135 @@ impl QdxMcpServer {
         })
         .await
     }
+
+    #[tool(
+        name = "list_api_collections",
+        description = "List HTTP/API collections, nested folders, and requests with redacted URLs. Never executes requests or returns secrets.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn list_api_collections(&self) -> Result<String, McpError> {
+        self.tracked("list_api_collections", None, || async {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::list_api_collections_json(&api)
+                .map_err(|err| McpError::internal_error(err, None))?;
+            serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "describe_api_request",
+        description = "Describe an HTTP/API request with all auth secrets, sensitive headers, and sensitive query params redacted. Scripts are returned read-only.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn describe_api_request(
+        &self,
+        Parameters(params): Parameters<crate::api_tools::DescribeApiRequestParams>,
+    ) -> Result<String, McpError> {
+        let target = params.request.clone();
+        self.tracked("describe_api_request", Some(target), || async {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::describe_api_request_json(&api, &params.request)
+                .map_err(|err| McpError::invalid_params(err, None))?;
+            serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "list_api_environments",
+        description = "List HTTP/API environments and variable keys. All secret variable values are strictly redacted.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn list_api_environments(&self) -> Result<String, McpError> {
+        self.tracked("list_api_environments", None, || async {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::list_api_environments_json(&api)
+                .map_err(|err| McpError::internal_error(err, None))?;
+            serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "draft_api_request",
+        description = "Create a local, user-reviewable HTTP/API request draft in qdx. Never executes the request or any scripts.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn draft_api_request(
+        &self,
+        Parameters(params): Parameters<crate::api_tools::DraftApiRequestParams>,
+    ) -> Result<String, McpError> {
+        let target = params.title.clone();
+        self.tracked("draft_api_request", Some(target), || async {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::draft_api_request_json(&api, params)
+                .map_err(|err| McpError::invalid_params(err, None))?;
+            serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
     pub(crate) async fn read_resource_text(&self, uri: &str) -> Result<String, McpError> {
+        if uri == "qdx://api/collections" {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::list_api_collections_json(&api)
+                .map_err(|err| McpError::internal_error(err, None))?;
+            return serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None));
+        }
+
+        if uri == "qdx://api/drafts" {
+            let api = qdx_api::store::ApiStore::default_store(
+                self.store.config_dir(),
+                self.store.secret_store().clone(),
+            )
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let value = crate::api_tools::list_api_drafts_json(&api)
+                .map_err(|err| McpError::internal_error(err, None))?;
+            return serde_json::to_string_pretty(&value)
+                .map_err(|err| McpError::internal_error(err.to_string(), None));
+        }
         if uri == "qdx://connections" {
             let profiles = self.list_allowed_profiles()?;
             return serde_json::to_string_pretty(&profiles)
@@ -1034,9 +1162,17 @@ impl ServerHandler for QdxMcpServer {
         let drafts = Resource::new("qdx://drafts", "Pending Query Drafts")
             .with_description("Pending MCP-created query drafts awaiting human review in UI/CLI")
             .with_mime_type("application/json");
+        let api_collections = Resource::new("qdx://api/collections", "API Collections")
+            .with_description("Redacted JSON summary of HTTP/API collections and requests")
+            .with_mime_type("application/json");
+        let api_drafts = Resource::new("qdx://api/drafts", "Pending API Drafts")
+            .with_description("Pending MCP-created HTTP/API request drafts awaiting human review")
+            .with_mime_type("application/json");
         Ok(ListResourcesResult::with_all_items(vec![
             connections,
             drafts,
+            api_collections,
+            api_drafts,
         ]))
     }
 

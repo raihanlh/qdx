@@ -1,3 +1,4 @@
+pub mod api_tools;
 pub mod installer;
 pub mod server;
 pub mod tls;
@@ -923,7 +924,7 @@ mod tests {
         let (dir, server) = setup_server(vec!["local-pg".into()]);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 21);
         for expected in [
             "list_connections",
             "test_connection",
@@ -942,6 +943,10 @@ mod tests {
             "list_activity_log",
             "diagnose_connection",
             "draft_query",
+            "list_api_collections",
+            "describe_api_request",
+            "list_api_environments",
+            "draft_api_request",
         ] {
             assert!(
                 tools.iter().any(|t| t.name == expected),

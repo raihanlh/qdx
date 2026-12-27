@@ -8,6 +8,7 @@ license.workspace = true
 axum.workspace = true
 csv.workspace = true
 dirs.workspace = true
+qdx-api = { path = "../qdx-api" }
 qdx-core = { path = "../qdx-core" }
 rcgen.workspace = true
 rmcp.workspace = true

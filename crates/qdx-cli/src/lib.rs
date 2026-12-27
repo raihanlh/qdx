@@ -1,3 +1,4 @@
+pub mod api;
 pub mod format;
 
 use std::collections::HashMap;
@@ -69,6 +70,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: RemotesCmd,
     },
+    /// HTTP/API collections, Postman import, scripting, collection runner, load testing & mock server.
+    Api(api::ApiArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1086,6 +1089,7 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                 }
             }
         }
+        Commands::Api(args) => api::run_api_cli(args, store, manager, stdout).await,
     }
 }
 

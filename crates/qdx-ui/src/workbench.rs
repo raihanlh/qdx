@@ -13,6 +13,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{
@@ -34,10 +35,12 @@ use qdx_remote::{
 };
 
 use crate::actions::{
-    CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, KEY_CONTEXT, NewConnection,
-    NewQueryTab, OpenCommandPalette, OpenSettings, Quit, RefreshSchema, RunQuery, RunSelection,
-    SaveQuery, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
+    CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, ImportPostman, KEY_CONTEXT,
+    NewApiRequest, NewConnection, NewQueryTab, OpenCommandPalette, OpenSettings, Quit,
+    RefreshSchema, RunQuery, RunSelection, SaveQuery, SendApiRequest, StartLoadTest,
+    SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
 };
+use crate::api::ApiWorkspaceView;
 use crate::command_palette::{PaletteCommand, open_command_palette};
 use crate::connection_sheet::{ConnectionFormEvent, ConnectionFormView};
 use crate::dbeaver_import::{DbeaverImportEvent, DbeaverImportView};
@@ -169,8 +172,18 @@ fn stage_bound_edit(
     true
 }
 
+/// Top-level workspace section switched via the `TitleBar` segmented control (`⌘1` / `⌘2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveSection {
+    #[default]
+    Databases,
+    Api,
+}
+
 /// Root desktop workbench view owning workspace state, async DB bridge, and 3-zone layout.
 pub struct WorkbenchView {
+    active_section: ActiveSection,
+    api_workspace: Option<Entity<ApiWorkspaceView>>,
     focus_handle: FocusHandle,
     store: Arc<ProfileStore>,
     manager: Arc<ConnectionManager>,
@@ -501,6 +514,8 @@ impl WorkbenchView {
         ));
 
         let mut view = Self {
+            active_section: ActiveSection::Databases,
+            api_workspace: None,
             focus_handle,
             store,
             manager,
@@ -2345,10 +2360,57 @@ impl WorkbenchView {
         .detach();
     }
 
+    #[must_use]
+    pub fn active_section(&self) -> ActiveSection {
+        self.active_section
+    }
+
+    pub fn ensure_api_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ApiWorkspaceView> {
+        if let Some(existing) = self.api_workspace.clone() {
+            return existing;
+        }
+        let store = self.store.clone();
+        let manager = Some(self.manager.clone());
+        let tokio = self.tokio.clone();
+        let ws = cx.new(|cx| ApiWorkspaceView::new(store, manager, tokio, window, cx));
+        self.api_workspace = Some(ws.clone());
+        ws
+    }
+
+    pub fn set_section(
+        &mut self,
+        section: ActiveSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = section;
+        if section == ActiveSection::Api {
+            let sb = self.layout_prefs.sidebar_visible;
+            let insp = self.layout_prefs.inspector_visible;
+            let ws = self.ensure_api_workspace(window, cx);
+            ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
+        }
+        cx.notify();
+    }
+
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view_entity = cx.entity();
         let drafts = self.draft_store.list(true).unwrap_or_default();
         let saved = self.saved_query_store.list().unwrap_or_default();
+        let api_requests = self
+            .api_workspace
+            .as_ref()
+            .map(|ws| ws.read(cx).search_requests_for_palette())
+            .unwrap_or_default();
+        let api_drafts = self
+            .api_workspace
+            .as_ref()
+            .map(|ws| ws.read(cx).pending_drafts_for_palette())
+            .unwrap_or_default();
         open_command_palette(
             self.command_state.clone(),
             self.profiles.clone(),
@@ -2356,17 +2418,55 @@ impl WorkbenchView {
             self.active_schema.as_loaded().cloned(),
             drafts,
             saved,
+            api_requests,
+            api_drafts,
             move |cmd, window, cx| {
                 view_entity.update(cx, |this, cx| match cmd {
                     PaletteCommand::OpenContainer {
                         namespace,
                         container,
-                    } => this.open_browse_tab(namespace, container, window, cx),
-                    PaletteCommand::OpenDraft(id) => this.open_draft_tab(&id, window, cx),
+                    } => {
+                        this.set_section(ActiveSection::Databases, window, cx);
+                        this.open_browse_tab(namespace, container, window, cx);
+                    }
+                    PaletteCommand::OpenDraft(id) => {
+                        this.set_section(ActiveSection::Databases, window, cx);
+                        this.open_draft_tab(&id, window, cx);
+                    }
                     PaletteCommand::OpenSavedQuery(sq) => {
+                        this.set_section(ActiveSection::Databases, window, cx);
                         this.open_new_query_tab(Some(sq.query), window, cx);
                     }
-                    PaletteCommand::SwitchProfile(name) => this.select_profile(name, window, cx),
+                    PaletteCommand::SwitchProfile(name) => {
+                        this.set_section(ActiveSection::Databases, window, cx);
+                        this.select_profile(name, window, cx);
+                    }
+                    PaletteCommand::SwitchToDatabases => {
+                        this.set_section(ActiveSection::Databases, window, cx);
+                    }
+                    PaletteCommand::SwitchToApi => {
+                        this.set_section(ActiveSection::Api, window, cx);
+                    }
+                    PaletteCommand::ImportPostman => {
+                        this.set_section(ActiveSection::Api, window, cx);
+                        let ws = this.ensure_api_workspace(window, cx);
+                        ws.update(cx, |api, cx| api.open_postman_import_dialog(window, cx));
+                    }
+                    PaletteCommand::NewApiRequest => {
+                        this.set_section(ActiveSection::Api, window, cx);
+                        let ws = this.ensure_api_workspace(window, cx);
+                        ws.update(cx, |api, cx| api.open_new_request_tab(window, cx));
+                    }
+                    PaletteCommand::OpenApiRequest(id) => {
+                        this.set_section(ActiveSection::Api, window, cx);
+                        let ws = this.ensure_api_workspace(window, cx);
+                        ws.update(cx, |api, cx| api.open_request_by_id(&id, window, cx));
+                    }
+                    PaletteCommand::OpenApiDraft(id) => {
+                        this.set_section(ActiveSection::Api, window, cx);
+                        let ws = this.ensure_api_workspace(window, cx);
+                        ws.update(cx, |api, cx| api.open_api_draft(&id, window, cx));
+                    }
                     PaletteCommand::NewConnection => this.open_new_connection_sheet(window, cx),
                     PaletteCommand::ImportDbeaver => this.open_dbeaver_import_dialog(window, cx),
                     PaletteCommand::OpenSettings => this.open_settings_dialog(0, window, cx),
@@ -2480,6 +2580,34 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &ImportDbeaver, window, cx| {
                 this.open_dbeaver_import_dialog(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SwitchToDatabases, window, cx| {
+                this.set_section(ActiveSection::Databases, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchToApi, window, cx| {
+                this.set_section(ActiveSection::Api, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportPostman, window, cx| {
+                this.set_section(ActiveSection::Api, window, cx);
+                let ws = this.ensure_api_workspace(window, cx);
+                ws.update(cx, |api, cx| api.open_postman_import_dialog(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NewApiRequest, window, cx| {
+                this.set_section(ActiveSection::Api, window, cx);
+                let ws = this.ensure_api_workspace(window, cx);
+                ws.update(cx, |api, cx| api.open_new_request_tab(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SendApiRequest, window, cx| {
+                if this.active_section == ActiveSection::Api
+                    && let Some(ws) = this.api_workspace.clone()
+                {
+                    ws.update(cx, |api, cx| api.send_active_request(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StartLoadTest, window, cx| {
+                this.set_section(ActiveSection::Api, window, cx);
+                let ws = this.ensure_api_workspace(window, cx);
+                ws.update(cx, |api, cx| api.open_load_test_for_active(cx));
+            }))
             .on_action(cx.listener(|this, _: &NewQueryTab, window, cx| {
                 this.open_new_query_tab(None, window, cx);
             }))
@@ -2487,7 +2615,13 @@ impl Render for WorkbenchView {
                 this.close_tab(this.active_tab_ix, window, cx);
             }))
             .on_action(cx.listener(|this, _: &RunQuery, window, cx| {
-                this.run_active_query(false, window, cx);
+                if this.active_section == ActiveSection::Api
+                    && let Some(ws) = this.api_workspace.clone()
+                {
+                    ws.update(cx, |api, cx| api.send_active_request(window, cx));
+                } else {
+                    this.run_active_query(false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RunSelection, window, cx| {
                 this.run_active_query(true, window, cx);
@@ -2496,13 +2630,29 @@ impl Render for WorkbenchView {
                 this.explain_active_query(window, cx);
             }))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| {
-                this.save_active_query(window, cx);
+                if this.active_section == ActiveSection::Api
+                    && let Some(ws) = this.api_workspace.clone()
+                {
+                    ws.update(cx, |api, cx| api.save_active_request(window, cx));
+                } else {
+                    this.save_active_query(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_sidebar(cx);
+                let sb = this.layout_prefs.sidebar_visible;
+                let insp = this.layout_prefs.inspector_visible;
+                if let Some(ws) = this.api_workspace.clone() {
+                    ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
                 this.toggle_inspector(cx);
+                let sb = this.layout_prefs.sidebar_visible;
+                let insp = this.layout_prefs.inspector_visible;
+                if let Some(ws) = this.api_workspace.clone() {
+                    ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleReadOnly, window, cx| {
                 if let Some(name) = this.active_profile.clone() {
@@ -2529,18 +2679,45 @@ impl Render for WorkbenchView {
                         .items_center()
                         .px_2()
                         .child(
-                            h_flex().flex_1().min_w_0().gap_2().items_center().child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                                    .child("qdx"),
-                            ),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child("qdx"),
+                                )
+                                .child(
+                                    TabBar::new("workspace-section")
+                                        .segmented()
+                                        .xsmall()
+                                        .flex_shrink_0()
+                                        .selected_index(match self.active_section {
+                                            ActiveSection::Databases => 0,
+                                            ActiveSection::Api => 1,
+                                        })
+                                        .child(Tab::new().label("Databases"))
+                                        .child(Tab::new().label("API"))
+                                        .on_click(cx.listener(|this, ix, window, cx| {
+                                            let next = if *ix == 1 {
+                                                ActiveSection::Api
+                                            } else {
+                                                ActiveSection::Databases
+                                            };
+                                            this.set_section(next, window, cx);
+                                        })),
+                                ),
                         )
                         .child(
                             Button::new("titlebar-command-palette")
                                 .outline()
                                 .xsmall()
+                                .flex_shrink_0()
                                 .icon(Icon::new(LucideIcon::Search).xsmall())
                                 .label("Command palette… ⌘K")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2560,11 +2737,13 @@ impl Render for WorkbenchView {
                                     Button::new("titlebar-open-mcp")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .tooltip(if mcp_on {
-                                            "MCP Server: On — Open MCP Settings"
+                                            "MCP server: on — Open settings…"
                                         } else {
-                                            "MCP Server: Off — Open MCP Settings"
+                                            "MCP server: off — Open settings…"
                                         })
+                                        .accessibility_label("MCP server settings")
                                         .child(
                                             h_flex()
                                                 .gap_1p5()
@@ -2598,11 +2777,13 @@ impl Render for WorkbenchView {
                                     Button::new("titlebar-open-remote-api")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .tooltip(if api_on {
-                                            "Remote API Server: On — Open Remote Access Settings"
+                                            "Remote API server: on — Open settings…"
                                         } else {
-                                            "Remote API Server: Off — Open Remote Access Settings"
+                                            "Remote API server: off — Open settings…"
                                         })
+                                        .accessibility_label("Remote API server settings")
                                         .child(
                                             h_flex()
                                                 .gap_1p5()
@@ -2624,7 +2805,7 @@ impl Render for WorkbenchView {
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .child("API"),
+                                                        .child("Remote"),
                                                 ),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2635,6 +2816,7 @@ impl Render for WorkbenchView {
                                     Button::new("titlebar-toggle-theme")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .icon(
                                             Icon::new(if self.settings.appearance.dark_mode {
                                                 LucideIcon::Sun
@@ -2644,6 +2826,7 @@ impl Render for WorkbenchView {
                                             .xsmall(),
                                         )
                                         .tooltip("Toggle light/dark theme")
+                                        .accessibility_label("Toggle light/dark theme")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_theme(window, cx);
                                         })),
@@ -2652,19 +2835,30 @@ impl Render for WorkbenchView {
                                     Button::new("titlebar-toggle-sidebar")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .selected(self.layout_prefs.sidebar_visible)
                                         .icon(Icon::new(LucideIcon::PanelLeft).xsmall())
                                         .tooltip("Toggle sidebar (⌘B)")
+                                        .accessibility_label("Toggle sidebar")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_sidebar(cx);
+                                            let sb = this.layout_prefs.sidebar_visible;
+                                            let insp = this.layout_prefs.inspector_visible;
+                                            if let Some(ws) = this.api_workspace.clone() {
+                                                ws.update(cx, |api, cx| {
+                                                    api.set_pane_visibility(sb, insp, cx);
+                                                });
+                                            }
                                         })),
                                 )
                                 .child(
                                     Button::new("titlebar-open-settings")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .icon(Icon::new(LucideIcon::Settings2).xsmall())
-                                        .tooltip("Settings (⌘,)")
+                                        .tooltip("Settings… (⌘,)")
+                                        .accessibility_label("Settings")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_settings_dialog(0, window, cx);
                                         })),
@@ -2673,11 +2867,20 @@ impl Render for WorkbenchView {
                                     Button::new("titlebar-toggle-inspector")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .selected(self.layout_prefs.inspector_visible)
                                         .icon(Icon::new(LucideIcon::PanelRight).xsmall())
                                         .tooltip("Toggle inspector (⌘I)")
+                                        .accessibility_label("Toggle inspector")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_inspector(cx);
+                                            let sb = this.layout_prefs.sidebar_visible;
+                                            let insp = this.layout_prefs.inspector_visible;
+                                            if let Some(ws) = this.api_workspace.clone() {
+                                                ws.update(cx, |api, cx| {
+                                                    api.set_pane_visibility(sb, insp, cx);
+                                                });
+                                            }
                                         })),
                                 ),
                         ),
@@ -2690,27 +2893,37 @@ impl Render for WorkbenchView {
                     .min_h_0()
                     .w_full()
                     .child({
-                        let mut group = h_resizable("qdx-main-split").with_state(&self.main_split);
-                        if self.layout_prefs.sidebar_visible {
-                            group = group.child(
-                                resizable_panel()
-                                    .size(px(self.layout_prefs.sidebar_width))
-                                    .size_range(px(180.0)..px(420.0))
-                                    .child(self.sidebar.clone()),
-                            );
+                        if self.active_section == ActiveSection::Api
+                            && let Some(ws) = &self.api_workspace
+                        {
+                            ws.clone().into_any_element()
+                        } else {
+                            let mut group =
+                                h_resizable("qdx-main-split").with_state(&self.main_split);
+                            if self.layout_prefs.sidebar_visible {
+                                group = group.child(
+                                    resizable_panel()
+                                        .size(px(self.layout_prefs.sidebar_width))
+                                        .size_range(px(180.0)..px(420.0))
+                                        .child(self.sidebar.clone()),
+                                );
+                            }
+                            group = group.child(resizable_panel().child(self.query_pane.clone()));
+                            if self.layout_prefs.inspector_visible {
+                                group = group.child(
+                                    resizable_panel()
+                                        .size(px(self.layout_prefs.inspector_width))
+                                        .size_range(px(240.0)..px(520.0))
+                                        .child(self.inspector.clone()),
+                                );
+                            }
+                            group.into_any_element()
                         }
-                        group = group.child(resizable_panel().child(self.query_pane.clone()));
-                        if self.layout_prefs.inspector_visible {
-                            group = group.child(
-                                resizable_panel()
-                                    .size(px(self.layout_prefs.inspector_width))
-                                    .size_range(px(240.0)..px(520.0))
-                                    .child(self.inspector.clone()),
-                            );
-                        }
-                        group
                     })
-                    .when(!self.staged_edits.is_empty(), |container| {
+                    .when(
+                        self.active_section == ActiveSection::Databases
+                            && !self.staged_edits.is_empty(),
+                        |container| {
                         // Preview with the driver of the connection the batch is bound to.
                         let driver = self
                             .staged_edits
@@ -2748,7 +2961,30 @@ impl Render for WorkbenchView {
                     }),
             )
             .child(
-                StatusBar::new()
+                if self.active_section == ActiveSection::Api {
+                    let (left_text, right_text) = self
+                        .api_workspace
+                        .as_ref()
+                        .map(|ws| ws.read(cx).status_summary())
+                        .unwrap_or_else(|| ("No environment".into(), "0 collections".into()));
+                    StatusBar::new()
+                        .left(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .truncate()
+                                .child(SharedString::from(left_text)),
+                        )
+                        .right(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_features(crate::api::tabular_nums())
+                                .text_xs()
+                                .child(SharedString::from(right_text)),
+                        )
+                } else {
+                    StatusBar::new()
                     .left(
                         h_flex()
                             .gap_2()
@@ -2868,7 +3104,8 @@ impl Render for WorkbenchView {
                                     })
                                     .child(SharedString::from(elapsed_label)),
                             ),
-                    ),
+                    )
+                },
             )
             .into_any_element()
     }
