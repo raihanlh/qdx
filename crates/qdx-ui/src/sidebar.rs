@@ -859,6 +859,19 @@ impl SidebarView {
                 _ => LucideIcon::Table,
             };
 
+            let row_count = label
+                .strip_prefix(&container)
+                .and_then(|tail| tail.trim().strip_prefix('('))
+                .and_then(|tail| tail.strip_suffix(')'))
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string);
+
+            let display_name = if row_count.is_some() {
+                SharedString::from(container.clone())
+            } else {
+                label
+            };
+
             let view_click = view.clone();
             let ns_click = ns.clone();
             let cont_click = container.clone();
@@ -867,39 +880,66 @@ impl SidebarView {
             let ns_query = ns.clone();
             let cont_query = container.clone();
 
+            let muted_fg = cx.theme().muted_foreground;
+
             ListItem::new(SharedString::from(id_str.clone()))
+                .px_2()
                 .selected(selected)
                 .child(
                     h_flex()
-                        .gap_2()
-                        .items_center()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .items_center()
+                        .gap_1p5()
                         .pl_4()
                         .child(
                             Icon::new(icon_name)
                                 .xsmall()
-                                .text_color(cx.theme().muted_foreground),
+                                .flex_shrink_0()
+                                .text_color(muted_fg),
                         )
-                        .child(div().flex_1().min_w_0().text_xs().truncate().child(label)),
-                )
-                .suffix(move |_, _| {
-                    let view_q = view_query.clone();
-                    let n_q = ns_query.clone();
-                    let c_q = cont_query.clone();
-                    Button::new(SharedString::from(format!("open-query-{n_q}-{c_q}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(LucideIcon::ArrowUpRight).xsmall())
-                        .tooltip("Open in query")
-                        .on_click(move |_, _, cx| {
-                            view_q.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::OpenContainerQuery {
-                                    namespace: n_q.clone(),
-                                    container: c_q.clone(),
-                                });
-                            });
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_xs()
+                                .truncate()
+                                .child(display_name),
+                        )
+                        .when_some(row_count, |row, count| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(count),
+                            )
                         })
-                })
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "open-query-{ns_query}-{cont_query}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .icon(
+                                Icon::new(LucideIcon::ArrowUpRight)
+                                    .xsmall()
+                                    .text_color(muted_fg),
+                            )
+                            .tooltip("Open in query")
+                            .on_click(move |_, _, cx| {
+                                view_query.update(cx, |_, cx| {
+                                    cx.emit(SidebarEvent::OpenContainerQuery {
+                                        namespace: ns_query.clone(),
+                                        container: cont_query.clone(),
+                                    });
+                                });
+                            }),
+                        ),
+                )
                 .on_click(move |_, _, cx| {
                     view_click.update(cx, |_, cx| {
                         cx.emit(SidebarEvent::OpenContainerBrowse {
@@ -915,23 +955,33 @@ impl SidebarView {
                 LucideIcon::ChevronRight
             };
             ListItem::new(SharedString::from(id_str))
+                .px_2()
                 .selected(selected)
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .gap_1()
                         .items_center()
                         .child(
                             Icon::new(chevron)
                                 .xsmall()
+                                .flex_shrink_0()
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(
                             Icon::new(LucideIcon::Folder)
                                 .xsmall()
+                                .flex_shrink_0()
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(cx.theme().sidebar_foreground)
