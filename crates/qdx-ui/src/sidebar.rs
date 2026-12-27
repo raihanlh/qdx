@@ -2428,11 +2428,11 @@ mod tests {
             false,
         );
         assert_eq!(by_project.len(), 2);
-        assert_eq!(by_project[0].0.as_deref(), Some("docker"));
-        assert_eq!(by_project[1].0.as_deref(), Some("acme-app"));
-        assert_eq!(by_project[1].1[0].name, "acme-app-dev");
-        assert_eq!(by_project[1].1[1].name, "acme-app-stg");
-        assert_eq!(by_project[1].1[2].name, "acme-app-prod");
+        assert_eq!(by_project[0].0.as_deref(), Some("acme-app"));
+        assert_eq!(by_project[0].1[0].name, "acme-app-dev");
+        assert_eq!(by_project[0].1[1].name, "acme-app-stg");
+        assert_eq!(by_project[0].1[2].name, "acme-app-prod");
+        assert_eq!(by_project[1].0.as_deref(), Some("docker"));
 
         let by_env = organize_connections(
             &list,
