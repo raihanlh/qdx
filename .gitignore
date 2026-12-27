@@ -17,6 +17,11 @@
 # Local app configs & DBeaver exports
 connections.toml
 settings.toml
+remotes.yaml
+!docs/examples/remotes.yaml
+api_keys.yaml
+mcp_activity.json
+mcp_activity.json.lock
 credentials-config.json
 data-sources.json
 *.dbp
