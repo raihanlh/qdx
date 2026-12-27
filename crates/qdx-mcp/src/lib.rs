@@ -919,11 +919,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_all_15_safe_tools_and_enforces_guardrails_and_drafts() {
+    async fn registers_all_17_safe_tools_and_enforces_guardrails_and_drafts() {
         let (dir, server) = setup_server(vec!["local-pg".into()]);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 17);
         for expected in [
             "list_connections",
             "test_connection",
@@ -939,6 +939,8 @@ mod tests {
             "export_query_result",
             "list_saved_queries",
             "list_query_history",
+            "list_activity_log",
+            "diagnose_connection",
             "draft_query",
         ] {
             assert!(

@@ -9,8 +9,8 @@ use qdx_core::{
     ActivityLogStore, BrowseRequest, ConnectionManager, ConnectionProfile, CreateDraftRequest,
     DataValue, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
     MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS,
-    ProfileStore, QdxError, QueryHistoryRecord, QueryResult, QueryRiskLevel, SanitizedProfile,
-    SavedQueryStore, SqlDialect, classify_query, ensure_sql_confined_to_database,
+    McpActivityEntry, ProfileStore, QdxError, QueryHistoryRecord, QueryResult, QueryRiskLevel,
+    SanitizedProfile, SavedQueryStore, SqlDialect, classify_query, ensure_sql_confined_to_database,
     format_query as core_format_query, substitute_named_params_bounded,
 };
 use rmcp::{
@@ -25,7 +25,7 @@ use rmcp::{
     service::RequestContext,
     tool, tool_handler, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::McpServerConfig;
 
@@ -148,6 +148,38 @@ pub struct OptionalConnectionFilterParams {
     pub connection: Option<String>,
     #[schemars(description = "Optional maximum entries to return (default 25, max 200)")]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListActivityLogParams {
+    #[schemars(description = "Optional exact tool name filter (e.g. 'run_query', 'read_resource')")]
+    pub tool: Option<String>,
+    #[schemars(description = "Optional connection profile name filter")]
+    pub connection: Option<String>,
+    #[schemars(description = "When true, return only failed invocations")]
+    pub errors_only: Option<bool>,
+    #[schemars(description = "Optional maximum entries to return (default 25, max 200)")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnosticHealth {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionDiagnostics {
+    profile: SanitizedProfile,
+    health: DiagnosticHealth,
+    recent_errors: Vec<McpActivityEntry>,
+    recent_queries: Vec<QueryHistoryRecord>,
+    issues: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -770,6 +802,128 @@ impl QdxMcpServer {
     }
 
     #[tool(
+        name = "list_activity_log",
+        description = "List recent sanitized MCP tool and resource activity entries (optionally filtered by tool, connection, or errors only) for troubleshooting.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn list_activity_log(
+        &self,
+        Parameters(params): Parameters<ListActivityLogParams>,
+    ) -> Result<String, McpError> {
+        let target = params.connection.clone();
+        self.tracked("list_activity_log", target, || async {
+            if let Some(conn) = &params.connection {
+                let _ = self.ensure_allowed(conn)?;
+            }
+            let tool_filter = params
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let errors_only = params.errors_only.unwrap_or(false);
+            let limit = params.limit.unwrap_or(25).clamp(1, MAX_ACTIVITY_SCAN_LIMIT);
+            let entries = self
+                .activity
+                .list_recent(MAX_ACTIVITY_SCAN_LIMIT)
+                .map_err(map_qdx_error)?;
+            let filtered: Vec<_> = entries
+                .into_iter()
+                .filter(|e| activity_entry_allowed(e, self.allowed.as_ref()))
+                .filter(|e| !errors_only || !e.ok)
+                .filter(|e| tool_filter.is_none_or(|t| e.tool == t))
+                .filter(|e| {
+                    params
+                        .connection
+                        .as_deref()
+                        .is_none_or(|conn| activity_entry_matches_connection(e, conn))
+                })
+                .take(limit)
+                .collect();
+            serde_json::to_string_pretty(&filtered)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "diagnose_connection",
+        description = "Run a read-only troubleshooting report for a connection: sanitized profile metadata, live health check (capturing failures), recent MCP error entries, recent redacted read-only queries, and detected issues.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn diagnose_connection(
+        &self,
+        Parameters(params): Parameters<ConnectionParam>,
+    ) -> Result<String, McpError> {
+        let target = params.connection.clone();
+        self.tracked("diagnose_connection", Some(target), || async {
+            let profile = self.ensure_allowed(&params.connection)?;
+            let sanitized = SanitizedProfile::from(&profile);
+            let health = match self.store.resolve_secret(&params.connection) {
+                Err(err) => DiagnosticHealth {
+                    ok: false,
+                    driver_version: None,
+                    latency_ms: None,
+                    error: Some(err.to_string()),
+                },
+                Ok(secret) => match self.manager.test_profile(&profile, &secret).await {
+                    Ok(h) => DiagnosticHealth {
+                        ok: true,
+                        driver_version: Some(h.driver_version),
+                        latency_ms: Some(h.latency_ms),
+                        error: None,
+                    },
+                    Err(err) => DiagnosticHealth {
+                        ok: false,
+                        driver_version: None,
+                        latency_ms: None,
+                        error: Some(err.to_string()),
+                    },
+                },
+            };
+
+            let recent_errors: Vec<_> = self
+                .activity
+                .list_recent(MAX_ACTIVITY_SCAN_LIMIT)
+                .map_err(map_qdx_error)?
+                .into_iter()
+                .filter(|e| {
+                    !e.ok
+                        && activity_entry_allowed(e, self.allowed.as_ref())
+                        && activity_entry_matches_connection(e, &params.connection)
+                })
+                .take(MAX_DIAGNOSTIC_ITEMS)
+                .collect();
+
+            let recent_queries: Vec<_> = self
+                .history
+                .list_recent(Some(&params.connection), MAX_ACTIVITY_SCAN_LIMIT)
+                .map_err(map_qdx_error)?
+                .into_iter()
+                .filter(is_confirmed_read)
+                .take(MAX_DIAGNOSTIC_ITEMS)
+                .map(|mut entry| {
+                    if entry.is_safe_read.is_none() {
+                        entry.query = redact_sql_literals(&entry.query);
+                    }
+                    entry
+                })
+                .collect();
+
+            let issues = build_diagnostic_issues(&health, &recent_errors);
+            let report = ConnectionDiagnostics {
+                profile: sanitized,
+                health,
+                recent_errors,
+                recent_queries,
+                issues,
+            };
+            serde_json::to_string_pretty(&report)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
         name = "draft_query",
         description = "Create a local, user-reviewable query draft (with risk classification and detected hazards) that opens in the qdx UI/CLI. Never executes the query.",
         annotations(
@@ -913,6 +1067,107 @@ const MAX_MCP_QUERY_PARAMS: usize = 64;
 
 /// Longest a single parameter name or value may be, in bytes.
 const MAX_MCP_PARAM_VALUE_BYTES: usize = 16 * 1024;
+
+/// Maximum number of activity entries scanned before filtering (matches `ActivityLogStore`).
+const MAX_ACTIVITY_SCAN_LIMIT: usize = 200;
+
+/// Maximum recent error or query entries included in a `diagnose_connection` report.
+const MAX_DIAGNOSTIC_ITEMS: usize = 10;
+
+/// Health-check round-trip latency threshold (ms) flagged as an issue by `diagnose_connection`.
+const HIGH_LATENCY_MS: u64 = 1_000;
+
+enum ActivityTargetOwner<'a> {
+    Connection(&'a str),
+    Shared,
+    Unknown,
+}
+
+fn activity_entry_target_owner(entry: &McpActivityEntry) -> ActivityTargetOwner<'_> {
+    if entry.tool == "read_resource" {
+        return match entry.target.as_deref() {
+            Some("qdx://connections" | "qdx://drafts") => ActivityTargetOwner::Shared,
+            Some(uri) => uri
+                .strip_prefix("qdx://schema/")
+                .and_then(|rest| rest.split_once('/'))
+                .filter(|(conn, obj)| !conn.is_empty() && !obj.is_empty())
+                .map_or(ActivityTargetOwner::Unknown, |(conn, _)| {
+                    ActivityTargetOwner::Connection(conn)
+                }),
+            None => ActivityTargetOwner::Unknown,
+        };
+    }
+
+    if let Some(target) = entry.target.as_deref() {
+        if matches!(
+            entry.tool.as_str(),
+            "describe_object" | "get_object_stats" | "sample_rows" | "count_rows"
+        ) {
+            return target
+                .split_once(':')
+                .filter(|(conn, _)| !conn.is_empty())
+                .map_or(ActivityTargetOwner::Unknown, |(conn, _)| {
+                    ActivityTargetOwner::Connection(conn)
+                });
+        }
+        return ActivityTargetOwner::Connection(target);
+    }
+
+    if matches!(
+        entry.tool.as_str(),
+        "list_connections"
+            | "format_query"
+            | "list_saved_queries"
+            | "list_query_history"
+            | "list_activity_log"
+    ) {
+        ActivityTargetOwner::Shared
+    } else {
+        ActivityTargetOwner::Unknown
+    }
+}
+
+/// Fails closed under a connection allowlist so entries targeting disallowed or unknown targets
+/// are never leaked to restricted MCP clients.
+fn activity_entry_allowed(entry: &McpActivityEntry, allowed: Option<&HashSet<String>>) -> bool {
+    let Some(set) = allowed else {
+        return true;
+    };
+    match activity_entry_target_owner(entry) {
+        ActivityTargetOwner::Connection(conn) => set.contains(conn),
+        ActivityTargetOwner::Shared => true,
+        ActivityTargetOwner::Unknown => false,
+    }
+}
+
+fn activity_entry_matches_connection(entry: &McpActivityEntry, connection: &str) -> bool {
+    matches!(
+        activity_entry_target_owner(entry),
+        ActivityTargetOwner::Connection(conn) if conn == connection
+    )
+}
+
+fn build_diagnostic_issues(
+    health: &DiagnosticHealth,
+    recent_errors: &[McpActivityEntry],
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if !health.ok {
+        let detail = health.error.as_deref().unwrap_or("unknown error");
+        issues.push(format!("health check failed: {detail}"));
+    } else if let Some(latency) = health.latency_ms
+        && latency >= HIGH_LATENCY_MS
+    {
+        issues.push(format!("high health-check latency: {latency}ms"));
+    }
+    if !recent_errors.is_empty() {
+        issues.push(format!(
+            "{} recent MCP error(s) recorded for this connection",
+            recent_errors.len()
+        ));
+    }
+    issues
+}
 
 /// Renders a client's query with its named `:param` bindings for `run_query`, `explain_query`
 /// and `export_query_result`. Every input is bounded before anything is rendered (the query by
@@ -3210,5 +3465,242 @@ mod tests {
                 format!("query {OUTSIDE}"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn list_activity_log_filters_and_isolates_allowlist() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@localhost:5432/app",
+            false,
+        );
+        add_profile(
+            &store,
+            "prod-pg",
+            DriverKind::Postgres,
+            "postgres://prod:pw@prod.example:5432/app",
+            true,
+        );
+        let activity = ActivityLogStore::with_dir(dir.path());
+        activity
+            .record("list_connections", None, true, 1, None)
+            .unwrap();
+        activity
+            .record("run_query", Some("local-pg".into()), true, 12, None)
+            .unwrap();
+        activity
+            .record(
+                "describe_object",
+                Some("local-pg:users".into()),
+                false,
+                5,
+                Some("permission denied".into()),
+            )
+            .unwrap();
+        activity
+            .record(
+                "run_query",
+                Some("prod-pg".into()),
+                false,
+                40,
+                Some("prod secret context".into()),
+            )
+            .unwrap();
+        activity
+            .record(
+                "read_resource",
+                Some("qdx://schema/prod-pg/secrets".into()),
+                false,
+                3,
+                Some("blocked".into()),
+            )
+            .unwrap();
+        activity
+            .record(
+                "read_resource",
+                Some("qdx://nope".into()),
+                false,
+                1,
+                Some("unknown resource".into()),
+            )
+            .unwrap();
+        activity
+            .record(
+                "read_resource",
+                Some("qdx://connections".into()),
+                true,
+                2,
+                None,
+            )
+            .unwrap();
+
+        let restricted = server_with(
+            Arc::clone(&store),
+            McpServerConfig {
+                connections: vec!["local-pg".into()],
+                ..McpServerConfig::default()
+            },
+        );
+        let out = restricted
+            .list_activity_log(Parameters(ListActivityLogParams {
+                tool: None,
+                connection: None,
+                errors_only: None,
+                limit: None,
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("local-pg"), "{out}");
+        assert!(out.contains("local-pg:users"), "{out}");
+        assert!(out.contains("list_connections"), "{out}");
+        assert!(out.contains("qdx://connections"), "{out}");
+        assert!(!out.contains("prod-pg"), "{out}");
+        assert!(!out.contains("prod secret context"), "{out}");
+        assert!(!out.contains("qdx://nope"), "{out}");
+
+        // Requesting a disallowed connection filter is rejected.
+        let err = restricted
+            .list_activity_log(Parameters(ListActivityLogParams {
+                tool: None,
+                connection: Some("prod-pg".into()),
+                errors_only: None,
+                limit: None,
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("not enabled"), "{err:?}");
+
+        // Filter by connection + errors_only matches `connection:object` targets too.
+        let errs = restricted
+            .list_activity_log(Parameters(ListActivityLogParams {
+                tool: Some("describe_object".into()),
+                connection: Some("local-pg".into()),
+                errors_only: Some(true),
+                limit: Some(5),
+            }))
+            .await
+            .unwrap();
+        assert!(errs.contains("permission denied"), "{errs}");
+        assert!(!errs.contains("\"ok\": true"), "{errs}");
+
+        // Prefix collision check: "local" must not match "local-pg".
+        let empty = server(Arc::clone(&store))
+            .list_activity_log(Parameters(ListActivityLogParams {
+                tool: None,
+                connection: Some("local".into()),
+                errors_only: None,
+                limit: None,
+            }))
+            .await;
+        assert!(empty.is_err());
+
+        // Unrestricted server sees prod and unknown resource errors too.
+        let open = server(Arc::clone(&store));
+        let all_errs = open
+            .list_activity_log(Parameters(ListActivityLogParams {
+                tool: None,
+                connection: None,
+                errors_only: Some(true),
+                limit: Some(10),
+            }))
+            .await
+            .unwrap();
+        assert!(all_errs.contains("prod-pg"), "{all_errs}");
+        assert!(all_errs.contains("qdx://nope"), "{all_errs}");
+    }
+
+    #[tokio::test]
+    async fn diagnose_connection_reports_health_errors_and_redacted_history() {
+        let dir = TempDir::new().unwrap();
+        let store = temp_store(&dir);
+        add_profile(
+            &store,
+            "local-pg",
+            DriverKind::Postgres,
+            "postgres://dev:pw@127.0.0.1:1/app",
+            false,
+        );
+        let history = HistoryStore::with_dir(dir.path());
+        history
+            .record("local-pg", DriverKind::Postgres, "SELECT 'secret'", 1, 4)
+            .unwrap();
+        history
+            .record("local-pg", DriverKind::Postgres, "DELETE FROM users", 0, 2)
+            .unwrap();
+        let activity = ActivityLogStore::with_dir(dir.path());
+        activity
+            .record(
+                "run_query",
+                Some("local-pg".into()),
+                false,
+                15,
+                Some("connection refused".into()),
+            )
+            .unwrap();
+        activity
+            .record(
+                "run_query",
+                Some("other-pg".into()),
+                false,
+                15,
+                Some("other error".into()),
+            )
+            .unwrap();
+
+        // Failing health check still returns a full report (not an MCP error).
+        let stand_in = Arc::new(SqlStandIn::default());
+        let (_tmp, srv) = server_over_sql(Arc::clone(&stand_in), false).await;
+        let report_raw = srv
+            .diagnose_connection(Parameters(ConnectionParam {
+                connection: "shop-mysql".into(),
+            }))
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+        assert_eq!(report["health"]["ok"], true);
+        assert_eq!(report["profile"]["name"], "shop-mysql");
+        assert!(report["issues"].as_array().unwrap().is_empty());
+
+        // Broken profile (no driver / unreachable) reports health.ok = false and recent errors/reads.
+        let broken = server(Arc::clone(&store));
+        let broken_raw = broken
+            .diagnose_connection(Parameters(ConnectionParam {
+                connection: "local-pg".into(),
+            }))
+            .await
+            .unwrap();
+        let broken_report: serde_json::Value = serde_json::from_str(&broken_raw).unwrap();
+        assert_eq!(broken_report["health"]["ok"], false);
+        assert!(broken_report["health"]["error"].as_str().is_some());
+        assert_eq!(broken_report["recent_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            broken_report["recent_errors"][0]["note"],
+            "connection refused"
+        );
+        assert_eq!(broken_report["recent_queries"].as_array().unwrap().len(), 1);
+        assert!(!broken_raw.contains("DELETE FROM users"), "{broken_raw}");
+        assert!(!broken_raw.contains("'secret'"), "{broken_raw}");
+        assert!(!broken_raw.contains("other error"), "{broken_raw}");
+        assert!(!broken_report["issues"].as_array().unwrap().is_empty());
+
+        // Disallowed connection is refused before touching anything.
+        let restricted = server_with(
+            Arc::clone(&store),
+            McpServerConfig {
+                connections: vec!["other-pg".into()],
+                ..McpServerConfig::default()
+            },
+        );
+        let err = restricted
+            .diagnose_connection(Parameters(ConnectionParam {
+                connection: "local-pg".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("not enabled"), "{err:?}");
     }
 }
