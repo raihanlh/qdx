@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -47,13 +47,17 @@ use crate::dbeaver_import::{DbeaverImportEvent, DbeaverImportView};
 use crate::export_sheet::{ExportSheetEvent, ExportSheetView};
 use crate::inspector::{InspectorEvent, InspectorView};
 use crate::model::{
-    AsyncState, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab, build_mcp_config_snippet,
-    quote_pg_ident, remote_tls_start_refusal, usable_tls_sans,
+    AsyncState, ConnectionStatus, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab,
+    build_mcp_config_snippet, is_connection_level_error, quote_pg_ident, remote_tls_start_refusal,
+    usable_tls_sans,
 };
 use crate::query_pane::{QueryPaneEvent, QueryPaneView, TabsSnapshot};
 use crate::runtime::{TokioBridge, WorkspaceLayoutPrefs};
 use crate::settings_view::{SettingsController, SettingsControllerEvent, SettingsDialogView};
-use crate::sidebar::{SidebarEvent, SidebarView};
+use crate::sidebar::{
+    SidebarEvent, SidebarView, render_connection_status_dot, render_env_badge,
+    summarize_connection_error,
+};
 use crate::staged_bar::render_staged_bar;
 
 /// `true` only when the profile is unlocked AND the statement was proven to be more than a
@@ -206,6 +210,7 @@ pub struct WorkbenchView {
 
     profiles: Vec<ConnectionProfile>,
     active_profile: Option<String>,
+    connection_statuses: HashMap<String, ConnectionStatus>,
     active_database: Option<String>,
     available_databases: Vec<String>,
     active_schema: AsyncState<SchemaTree>,
@@ -531,6 +536,7 @@ impl WorkbenchView {
             remote_api_start_gen: 0,
             profiles,
             active_profile,
+            connection_statuses: HashMap::new(),
             active_database,
             available_databases: Vec::new(),
             active_schema: AsyncState::Idle,
@@ -595,6 +601,8 @@ impl WorkbenchView {
         let mut profiles = self.store.list_profiles().unwrap_or_default();
         profiles.extend(self.manager.cached_remote_profiles());
         self.profiles = profiles;
+        self.connection_statuses
+            .retain(|name, _| self.profiles.iter().any(|p| &p.name == name));
     }
 
     fn active_profile_obj(&self) -> Option<&ConnectionProfile> {
@@ -605,12 +613,14 @@ impl WorkbenchView {
     fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
         let profiles = self.profiles.clone();
         let active = self.active_profile.clone();
+        let connection_statuses = self.connection_statuses.clone();
         let active_db = self.active_database.clone();
         let available_dbs = self.available_databases.clone();
         let schema = self.active_schema.clone();
         let drafts = self.draft_store.list(true).unwrap_or_default();
         self.sidebar.update(cx, |sb, cx| {
             sb.set_profiles(profiles.clone(), active, cx);
+            sb.set_connection_statuses(connection_statuses, cx);
             sb.set_database_state(active_db, available_dbs, cx);
             sb.set_schema_state(schema, cx);
             sb.set_pending_drafts(drafts, cx);
@@ -713,9 +723,12 @@ impl WorkbenchView {
         let rev = self.request_revision;
         self.active_schema = AsyncState::Loading;
         self.active_schema_arc = None;
+        self.connection_statuses
+            .insert(profile_name.clone(), ConnectionStatus::Connecting);
         self.sync_sidebar(cx);
 
         let manager = self.manager.clone();
+        let profile_name_done = profile_name.clone();
         let task = self.tokio.spawn(cx, async move {
             let driver = manager
                 .get_or_connect_for_database(&profile_name, target_db.as_deref())
@@ -733,7 +746,17 @@ impl WorkbenchView {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |view, cx| {
+                if let Some(prof) = view.profiles.iter().find(|p| p.name == profile_name_done) {
+                    let status = match &res {
+                        Ok(_) => ConnectionStatus::Connected,
+                        Err(err) => ConnectionStatus::Error(
+                            summarize_connection_error(&err.to_string(), Some(prof)).title,
+                        ),
+                    };
+                    view.connection_statuses.insert(profile_name_done, status);
+                }
                 if view.request_revision != rev {
+                    view.sync_sidebar(cx);
                     return;
                 }
                 match res {
@@ -849,6 +872,7 @@ impl WorkbenchView {
         let policy = ExecutionPolicy::for_profile(&profile, false, Some(limit), None);
         let manager = self.manager.clone();
 
+        let profile_name_done = profile_name.clone();
         let task = self.tokio.spawn(cx, async move {
             let driver = manager
                 .get_or_connect_for_database(&profile_name, target_db.as_deref())
@@ -873,6 +897,7 @@ impl WorkbenchView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                let mut status_changed = false;
                 if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                     target_tab.is_loading = false;
                     match res {
@@ -880,11 +905,34 @@ impl WorkbenchView {
                             target_tab.object_schema = schema.map(Arc::new);
                             target_tab.results = Arc::new(vec![qres]);
                             target_tab.active_sub_tab = ResultSubTab::Result(0);
+                            if view.connection_statuses.get(&profile_name_done)
+                                != Some(&ConnectionStatus::Connected)
+                            {
+                                view.connection_statuses
+                                    .insert(profile_name_done, ConnectionStatus::Connected);
+                                status_changed = true;
+                            }
                         }
                         Err(err) => {
+                            if is_connection_level_error(&err)
+                                && let Some(prof) =
+                                    view.profiles.iter().find(|p| p.name == profile_name_done)
+                            {
+                                view.connection_statuses.insert(
+                                    profile_name_done,
+                                    ConnectionStatus::Error(
+                                        summarize_connection_error(&err.to_string(), Some(prof))
+                                            .title,
+                                    ),
+                                );
+                                status_changed = true;
+                            }
                             target_tab.last_error = Some(err.to_string());
                         }
                     }
+                }
+                if status_changed {
+                    view.sync_sidebar(cx);
                 }
                 view.push_tabs_to_pane(window, cx);
             });
@@ -1204,6 +1252,7 @@ impl WorkbenchView {
         let profile_name = profile.name.clone();
         let driver_kind = profile.driver;
 
+        let profile_name_done = profile_name.clone();
         let task = self.tokio.spawn(cx, async move {
             let driver = manager
                 .get_or_connect_for_database(&profile_name, target_db.as_deref())
@@ -1214,10 +1263,18 @@ impl WorkbenchView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                let mut status_changed = false;
                 if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                     target_tab.is_loading = false;
                     match res {
                         Ok(results) => {
+                            if view.connection_statuses.get(&profile_name_done)
+                                != Some(&ConnectionStatus::Connected)
+                            {
+                                view.connection_statuses
+                                    .insert(profile_name_done, ConnectionStatus::Connected);
+                                status_changed = true;
+                            }
                             let elapsed_ms = results.first().map_or(0, |r| r.elapsed_ms);
                             let row_count = results
                                 .first()
@@ -1253,12 +1310,29 @@ impl WorkbenchView {
                                     );
                                 });
                                 view.sync_sidebar(cx);
+                                status_changed = false;
                             }
                         }
                         Err(err) => {
+                            if is_connection_level_error(&err)
+                                && let Some(prof) =
+                                    view.profiles.iter().find(|p| p.name == profile_name_done)
+                            {
+                                view.connection_statuses.insert(
+                                    profile_name_done,
+                                    ConnectionStatus::Error(
+                                        summarize_connection_error(&err.to_string(), Some(prof))
+                                            .title,
+                                    ),
+                                );
+                                status_changed = true;
+                            }
                             target_tab.last_error = Some(err.to_string());
                         }
                     }
+                }
+                if status_changed {
+                    view.sync_sidebar(cx);
                 }
                 view.push_tabs_to_pane(window, cx);
             });
@@ -1352,6 +1426,7 @@ impl WorkbenchView {
         let policy = ExecutionPolicy::for_profile(&profile, false, None, None);
         let manager = self.manager.clone();
 
+        let profile_name_done = profile_name.clone();
         let task = self.tokio.spawn(cx, async move {
             let driver = manager
                 .get_or_connect_for_database(&profile_name, target_db.as_deref())
@@ -1362,17 +1437,41 @@ impl WorkbenchView {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                let mut status_changed = false;
                 if let Some(target_tab) = view.tabs.iter_mut().find(|t| t.id == tab_id) {
                     target_tab.is_loading = false;
                     match res {
                         Ok(plan) => {
                             target_tab.explain_plan = Some(plan);
                             target_tab.active_sub_tab = ResultSubTab::Explain;
+                            if view.connection_statuses.get(&profile_name_done)
+                                != Some(&ConnectionStatus::Connected)
+                            {
+                                view.connection_statuses
+                                    .insert(profile_name_done, ConnectionStatus::Connected);
+                                status_changed = true;
+                            }
                         }
                         Err(err) => {
+                            if is_connection_level_error(&err)
+                                && let Some(prof) =
+                                    view.profiles.iter().find(|p| p.name == profile_name_done)
+                            {
+                                view.connection_statuses.insert(
+                                    profile_name_done,
+                                    ConnectionStatus::Error(
+                                        summarize_connection_error(&err.to_string(), Some(prof))
+                                            .title,
+                                    ),
+                                );
+                                status_changed = true;
+                            }
                             target_tab.last_error = Some(err.to_string());
                         }
                     }
+                }
+                if status_changed {
+                    view.sync_sidebar(cx);
                 }
                 view.push_tabs_to_pane(window, cx);
             });
@@ -1400,7 +1499,8 @@ impl WorkbenchView {
             .store
             .set_show_all_databases(&name, !current.show_all_databases)
         {
-            self.reload_profiles();
+            self.connection_statuses.remove(&name);
+        self.reload_profiles();
             if self.active_profile.as_deref() == Some(name.as_str()) {
                 if !updated.show_all_databases {
                     self.available_databases.clear();
@@ -1437,7 +1537,8 @@ impl WorkbenchView {
             return;
         };
         if let Ok(updated) = self.store.set_readonly(&name, !current.readonly) {
-            self.reload_profiles();
+            self.connection_statuses.remove(&name);
+        self.reload_profiles();
             self.sync_sidebar(cx);
             self.push_tabs_to_pane(window, cx);
             let msg = if updated.readonly {
@@ -1723,6 +1824,8 @@ impl WorkbenchView {
                         tab.driver = updated.driver;
                     }
                 }
+                this.connection_statuses.remove(&orig);
+                this.connection_statuses.remove(&updated.name);
                 this.reload_profiles();
                 let was_active = this.active_profile.as_deref() == Some(orig.as_str());
 
@@ -1794,6 +1897,9 @@ impl WorkbenchView {
             let secret = match self.store.resolve_secret(&name) {
                 Ok(s) => s,
                 Err(err) => {
+                    self.connection_statuses
+                        .insert(name, ConnectionStatus::Error(err.to_string()));
+                    self.sync_sidebar(cx);
                     window.push_notification(err.to_string(), cx);
                     return;
                 }
@@ -1803,24 +1909,33 @@ impl WorkbenchView {
             })
         };
 
-        cx.spawn_in(window, async move |_, cx| {
+        self.connection_statuses
+            .insert(name.clone(), ConnectionStatus::Connecting);
+        self.sync_sidebar(cx);
+
+        cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
-            let _ = cx.update(|window, cx| {
-                let msg = match res {
-                    Ok(h) => format!(
-                        "Connected to '{}' ({}) in {} ms",
-                        profile.name, h.driver_version, h.latency_ms
+            let _ = this.update_in(cx, |view, window, cx| {
+                let (status, msg) = match res {
+                    Ok(h) => (
+                        ConnectionStatus::Connected,
+                        format!(
+                            "Connected to '{}' ({}) in {} ms",
+                            profile.name, h.driver_version, h.latency_ms
+                        ),
                     ),
-                    Err(err) => format!(
-                        "Connection failed for '{}': {}",
-                        profile.name,
-                        crate::sidebar::summarize_connection_error(
-                            &err.to_string(),
-                            Some(&profile),
+                    Err(err) => {
+                        let title = summarize_connection_error(&err.to_string(), Some(&profile)).title;
+                        (
+                            ConnectionStatus::Error(title.clone()),
+                            format!("Connection failed for '{}': {title}", profile.name),
                         )
-                        .title
-                    ),
+                    }
                 };
+                if view.profiles.iter().any(|p| p.name == name) {
+                    view.connection_statuses.insert(name, status);
+                    view.sync_sidebar(cx);
+                }
                 window.push_notification(msg, cx);
             });
         })
@@ -1837,7 +1952,8 @@ impl WorkbenchView {
         }
         match self.store.duplicate_profile(&name) {
             Ok(copy) => {
-                self.reload_profiles();
+                self.connection_statuses.remove(&name);
+        self.reload_profiles();
                 self.sync_sidebar(cx);
                 window.push_notification(format!("Duplicated '{}' as '{}'", name, copy.name), cx);
             }
@@ -1954,6 +2070,7 @@ impl WorkbenchView {
             self.active_tab_ix = self.tabs.len() - 1;
         }
 
+        self.connection_statuses.remove(&name);
         self.reload_profiles();
         if self.active_profile.as_deref() == Some(name.as_str()) {
             let next = self
@@ -2990,13 +3107,19 @@ impl Render for WorkbenchView {
                             .gap_2()
                             .items_center()
                             .when_some(active_profile.as_ref(), |row, prof| {
-                                let env_color = match prof.env {
-                                    EnvironmentTag::Local => cx.theme().success,
-                                    EnvironmentTag::Development => cx.theme().info,
-                                    EnvironmentTag::Staging => cx.theme().warning,
-                                    EnvironmentTag::Prod => cx.theme().danger,
-                                };
-                                row.child(div().size_2().rounded_full().bg(env_color))
+                                let active_status = self
+                                    .connection_statuses
+                                    .get(&prof.name)
+                                    .cloned()
+                                    .unwrap_or_else(|| match &self.active_schema {
+                                        AsyncState::Loading => ConnectionStatus::Connecting,
+                                        AsyncState::Loaded(_) => ConnectionStatus::Connected,
+                                        AsyncState::Failed(err) => ConnectionStatus::Error(
+                                            summarize_connection_error(err, Some(prof)).title,
+                                        ),
+                                        AsyncState::Idle => ConnectionStatus::Disconnected,
+                                    });
+                                row.child(render_connection_status_dot(&active_status, cx))
                                     .child(
                                         div().text_xs().child(
                                             match self
@@ -3005,13 +3128,12 @@ impl Render for WorkbenchView {
                                                 .and_then(|t| t.database.as_deref())
                                                 .or(self.active_database.as_deref())
                                             {
-                                                Some(db) => {
-                                                    format!("{} / {db} ({})", prof.name, prof.env)
-                                                }
-                                                None => format!("{} ({})", prof.name, prof.env),
+                                                Some(db) => format!("{} / {db}", prof.name),
+                                                None => prof.name.clone(),
                                             },
                                         ),
                                     )
+                                    .child(render_env_badge(prof.env, cx))
                                     .child(
                                         div()
                                             .text_xs()
@@ -3021,9 +3143,9 @@ impl Render for WorkbenchView {
                                                 cx.theme().muted_foreground
                                             })
                                             .child(if prof.readonly {
-                                                "· readonly"
+                                                "· Read-only"
                                             } else {
-                                                "· read/write"
+                                                "· Read/Write"
                                             }),
                                     )
                             })

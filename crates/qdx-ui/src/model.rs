@@ -42,6 +42,50 @@ impl<T> AsyncState<T> {
     }
 }
 
+/// Live runtime connection state for a configured database profile.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+impl ConnectionStatus {
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Disconnected => "Not connected",
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::Error(_) => "Connection error",
+        }
+    }
+
+    #[must_use]
+    pub fn tooltip_prefix(&self) -> String {
+        match self {
+            Self::Disconnected => "Not connected".to_string(),
+            Self::Connecting => "Connecting…".to_string(),
+            Self::Connected => "Connected".to_string(),
+            Self::Error(msg) => format!("Error: {msg}"),
+        }
+    }
+}
+
+/// Returns `true` when an error indicates the connection itself failed or could not be
+/// reached, as opposed to a query syntax, policy, or configuration error.
+#[must_use]
+pub fn is_connection_level_error(err: &qdx_core::QdxError) -> bool {
+    matches!(
+        err,
+        qdx_core::QdxError::Connection(_)
+            | qdx_core::QdxError::Io(_)
+            | qdx_core::QdxError::Unauthorized(_)
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryHistoryEntry {
     pub id: Uuid,
@@ -757,5 +801,46 @@ mod tests {
             );
             assert_eq!(tab.view_mode, ViewMode::Table);
         }
+    }
+
+    #[test]
+    fn connection_status_labels_and_error_classification() {
+        assert_eq!(ConnectionStatus::default(), ConnectionStatus::Disconnected);
+        assert_eq!(ConnectionStatus::Disconnected.label(), "Not connected");
+        assert_eq!(ConnectionStatus::Connecting.label(), "Connecting…");
+        assert_eq!(ConnectionStatus::Connected.label(), "Connected");
+        assert_eq!(
+            ConnectionStatus::Error("refused".into()).label(),
+            "Connection error"
+        );
+        assert_eq!(
+            ConnectionStatus::Error("refused".into()).tooltip_prefix(),
+            "Error: refused"
+        );
+        assert_eq!(
+            ConnectionStatus::Disconnected.tooltip_prefix(),
+            "Not connected"
+        );
+        assert_eq!(ConnectionStatus::Connecting.tooltip_prefix(), "Connecting…");
+        assert_eq!(ConnectionStatus::Connected.tooltip_prefix(), "Connected");
+
+        assert!(is_connection_level_error(&qdx_core::QdxError::Connection(
+            "lost".into()
+        )));
+        assert!(is_connection_level_error(&qdx_core::QdxError::Unauthorized(
+            "bad key".into()
+        )));
+        assert!(is_connection_level_error(&qdx_core::QdxError::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused")
+        )));
+        assert!(!is_connection_level_error(&qdx_core::QdxError::Query(
+            "syntax error".into()
+        )));
+        assert!(!is_connection_level_error(
+            &qdx_core::QdxError::ReadOnlyViolation("blocked".into())
+        ));
+        assert!(!is_connection_level_error(&qdx_core::QdxError::Config(
+            "bad config".into()
+        )));
     }
 }

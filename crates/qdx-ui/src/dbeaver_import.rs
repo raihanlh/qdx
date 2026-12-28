@@ -18,12 +18,13 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use qdx_core::{
-    DbeaverDiscoveryResult, DbeaverImportReport, EnvironmentTag, ProfileStore,
+    DbeaverDiscoveryResult, DbeaverImportReport, ProfileStore,
     default_dbeaver_workspace_paths, discover_dbeaver_workspace, driver_catalog,
     import_dbeaver_candidates,
 };
 
 use crate::results_grid::render_empty_state;
+use crate::sidebar::render_env_badge;
 
 #[derive(Debug, Clone)]
 pub enum DbeaverImportEvent {
@@ -202,12 +203,6 @@ impl Render for DbeaverImportView {
                                     let supported = c.driver_kind.is_some();
                                     let checked = supported && self.selected_ids.contains(&c.id);
                                     let logo = Self::logo_for_catalog_id(c.catalog_id);
-                                    let env_color = match c.env {
-                                        EnvironmentTag::Local => cx.theme().success,
-                                        EnvironmentTag::Development => cx.theme().info,
-                                        EnvironmentTag::Staging => cx.theme().warning,
-                                        EnvironmentTag::Prod => cx.theme().danger,
-                                    };
                                     let endpoint = match c.port {
                                         Some(p) => format!("{}:{p}", c.host),
                                         None => c.host.clone(),
@@ -282,13 +277,7 @@ impl Render for DbeaverImportView {
                                             h_flex()
                                                 .gap_1p5()
                                                 .items_center()
-                                                .child(div().size_2().rounded_full().bg(env_color))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(c.env.as_str()),
-                                                )
+                                                .child(render_env_badge(c.env, cx))
                                                 .when(c.show_all_databases, |b| {
                                                     b.child(
                                                         div()

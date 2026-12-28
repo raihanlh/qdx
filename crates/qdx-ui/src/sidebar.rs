@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -17,14 +17,14 @@ use gpui_kit::component::{
 use gpui_kit::{
     Anchor, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Render, SharedString, StyleRefinement,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, relative, svg,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, relative, rems, svg,
 };
 use qdx_core::{
     ConnectionProfile, ContainerKind, DriverKind, EnvironmentTag, QueryDraft, SchemaTree,
     driver_catalog,
 };
 
-use crate::model::AsyncState;
+use crate::model::{AsyncState, ConnectionStatus};
 use crate::results_grid::render_empty_state;
 use crate::runtime::{ConnectionGroupBy, ConnectionSortBy};
 
@@ -329,11 +329,113 @@ pub fn summarize_connection_error(
     }
 }
 
+pub(crate) fn env_badge_colors(
+    env: EnvironmentTag,
+    cx: &gpui_kit::App,
+) -> (gpui_kit::Hsla, gpui_kit::Hsla, gpui_kit::Hsla) {
+    match env {
+        EnvironmentTag::Local => (
+            cx.theme().success.opacity(0.12),
+            cx.theme().success.opacity(0.28),
+            cx.theme().success_foreground,
+        ),
+        EnvironmentTag::Development => (
+            cx.theme().info.opacity(0.14),
+            cx.theme().info.opacity(0.30),
+            cx.theme().info_foreground,
+        ),
+        EnvironmentTag::Staging => (
+            cx.theme().warning.opacity(0.14),
+            cx.theme().warning.opacity(0.30),
+            cx.theme().warning_foreground,
+        ),
+        EnvironmentTag::Prod => (
+            cx.theme().danger.opacity(0.14),
+            cx.theme().danger.opacity(0.30),
+            cx.theme().danger_foreground,
+        ),
+    }
+}
+
+pub(crate) fn render_env_badge(env: EnvironmentTag, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+    let (bg, border, fg) = env_badge_colors(env, cx);
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .flex_shrink_0()
+        .child(env.display_name())
+        .into_any_element()
+}
+
+pub(crate) fn render_connection_status_dot(
+    status: &ConnectionStatus,
+    cx: &gpui_kit::App,
+) -> gpui_kit::AnyElement {
+    match status {
+        ConnectionStatus::Connected => div()
+            .size_2()
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(cx.theme().success)
+            .into_any_element(),
+        ConnectionStatus::Connecting => div()
+            .size_2()
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(cx.theme().warning)
+            .into_any_element(),
+        ConnectionStatus::Error(_) => div()
+            .size_2()
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(cx.theme().danger)
+            .into_any_element(),
+        ConnectionStatus::Disconnected => div()
+            .size_2()
+            .rounded_full()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(cx.theme().muted_foreground.opacity(0.55))
+            .bg(cx.theme().muted_foreground.opacity(0.22))
+            .into_any_element(),
+    }
+}
+
+fn resolve_connection_status(
+    statuses: &HashMap<String, ConnectionStatus>,
+    active_profile: Option<&str>,
+    schema_state: &AsyncState<SchemaTree>,
+    profile: &ConnectionProfile,
+) -> ConnectionStatus {
+    if let Some(status) = statuses.get(&profile.name) {
+        return status.clone();
+    }
+    if active_profile == Some(profile.name.as_str()) {
+        return match schema_state {
+            AsyncState::Loading => ConnectionStatus::Connecting,
+            AsyncState::Loaded(_) => ConnectionStatus::Connected,
+            AsyncState::Failed(err) => {
+                ConnectionStatus::Error(summarize_connection_error(err, Some(profile)).title)
+            }
+            AsyncState::Idle => ConnectionStatus::Disconnected,
+        };
+    }
+    ConnectionStatus::Disconnected
+}
+
 /// Left Sidebar (`240px` default, `180px–420px`) holding connection switcher,
 /// quick schema filter, unified schema tree, and pending MCP drafts.
 pub struct SidebarView {
     profiles: Vec<ConnectionProfile>,
     active_profile: Option<String>,
+    connection_statuses: HashMap<String, ConnectionStatus>,
     active_database: Option<String>,
     available_databases: Vec<String>,
     driver_version: Option<String>,
@@ -385,6 +487,7 @@ impl SidebarView {
         Self {
             profiles: Vec::new(),
             active_profile: None,
+            connection_statuses: HashMap::new(),
             active_database: None,
             available_databases: Vec::new(),
             driver_version: None,
@@ -458,6 +561,24 @@ impl SidebarView {
         self.schema_state = state;
         self.rebuild_tree(cx);
         cx.notify();
+    }
+
+    pub fn set_connection_statuses(
+        &mut self,
+        statuses: HashMap<String, ConnectionStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connection_statuses = statuses;
+        cx.notify();
+    }
+
+    fn connection_status_for(&self, profile: &ConnectionProfile) -> ConnectionStatus {
+        resolve_connection_status(
+            &self.connection_statuses,
+            self.active_profile.as_deref(),
+            &self.schema_state,
+            profile,
+        )
     }
 
     pub fn set_pending_drafts(&mut self, drafts: Vec<QueryDraft>, cx: &mut Context<Self>) {
@@ -1065,12 +1186,7 @@ impl Render for SidebarView {
                     ),
             )
             .when_some(active.as_ref(), |col, profile| {
-                let env_color = match profile.env {
-                    EnvironmentTag::Local => cx.theme().success,
-                    EnvironmentTag::Development => cx.theme().info,
-                    EnvironmentTag::Staging => cx.theme().warning,
-                    EnvironmentTag::Prod => cx.theme().danger,
-                };
+                let active_status = self.connection_status_for(profile);
                 let lock_icon = if profile.readonly {
                     LucideIcon::Lock
                 } else {
@@ -1086,11 +1202,6 @@ impl Render for SidebarView {
                 let endpoint_text = match profile.port {
                     Some(port) => format!("{}:{port}", profile.host),
                     None => profile.host.clone(),
-                };
-                let status_label = if profile.readonly {
-                    format!("{} · RO", profile.env)
-                } else {
-                    profile.env.to_string()
                 };
                 let mut trigger_style = StyleRefinement::default();
                 trigger_style.size.width = Some(relative(1.0).into());
@@ -1291,13 +1402,10 @@ impl Render for SidebarView {
                                                                                     .foreground,
                                                                             ),
                                                                     )
-                                                                    .child(
-                                                                        div()
-                                                                            .size_2()
-                                                                            .rounded_full()
-                                                                            .flex_shrink_0()
-                                                                            .bg(env_color),
-                                                                    )
+                                                                    .child(render_connection_status_dot(
+                                                                        &active_status,
+                                                                        cx,
+                                                                    ))
                                                                     .child(
                                                                         div()
                                                                             .flex_1()
@@ -1332,23 +1440,38 @@ impl Render for SidebarView {
                                                     sort_by,
                                                     sort_desc,
                                                     grouped_profiles,
+                                                    row_statuses,
                                                 ) = {
                                                     let sb = view_for_menu.read(cx);
                                                     let search_query =
                                                         search_input_inner.read(cx).value();
+                                                    let grouped = organize_connections(
+                                                        &sb.profiles,
+                                                        search_query.as_ref(),
+                                                        sb.group_by,
+                                                        sb.sort_by,
+                                                        sb.sort_desc,
+                                                    );
+                                                    let mut statuses = HashMap::new();
+                                                    for (_, items) in &grouped {
+                                                        for p in items {
+                                                            statuses.insert(
+                                                                p.name.clone(),
+                                                                sb.connection_status_for(p),
+                                                            );
+                                                        }
+                                                    }
                                                     (
                                                         sb.group_by,
                                                         sb.sort_by,
                                                         sb.sort_desc,
-                                                        organize_connections(
-                                                            &sb.profiles,
-                                                            search_query.as_ref(),
-                                                            sb.group_by,
-                                                            sb.sort_by,
-                                                            sb.sort_desc,
-                                                        ),
+                                                        grouped,
+                                                        statuses,
                                                     )
                                                 };
+                                                let any_readonly = grouped_profiles.iter().any(
+                                                    |(_, items)| items.iter().any(|p| p.readonly),
+                                                );
                                                 let view_group = view_for_menu.clone();
                                                 let view_sort = view_for_menu.clone();
                                                 let view_dir = view_for_menu.clone();
@@ -1387,7 +1510,7 @@ impl Render for SidebarView {
                                                 ];
 
                                                 v_flex()
-                                                    .w(px(320.0))
+                                                    .w(rems(22.5))
                                                     .gap_2()
                                                     .child(
                                                         Input::new(&search_input_inner)
@@ -1516,7 +1639,7 @@ impl Render for SidebarView {
                                                     .child(
                                                         div()
                                                             .w_full()
-                                                            .max_h(px(300.0))
+                                                            .max_h(rems(20.0))
                                                             .overflow_y_scrollbar()
                                                             .child(if !has_results {
                                                                 v_flex()
@@ -1576,12 +1699,10 @@ impl Render for SidebarView {
                                                                                 let name_sel = p.name.clone();
                                                                                 let view_sel = view_for_menu.clone();
                                                                                 let pop_sel = popover_entity.clone();
-                                                                                let item_env_color = match p.env {
-                                                                                    EnvironmentTag::Local => cx.theme().success,
-                                                                                    EnvironmentTag::Development => cx.theme().info,
-                                                                                    EnvironmentTag::Staging => cx.theme().warning,
-                                                                                    EnvironmentTag::Prod => cx.theme().danger,
-                                                                                };
+                                                                                let row_status = row_statuses
+                                                                                    .get(&p.name)
+                                                                                    .cloned()
+                                                                                    .unwrap_or(ConnectionStatus::Disconnected);
                                                                                 let endpoint = match p.port {
                                                                                     Some(port) => format!("{}:{port}", p.host),
                                                                                     None => p.host.clone(),
@@ -1620,13 +1741,7 @@ impl Render for SidebarView {
                                                                                                         .flex_shrink_0()
                                                                                                         .text_color(cx.theme().foreground),
                                                                                                 )
-                                                                                                .child(
-                                                                                                    div()
-                                                                                                        .size_2()
-                                                                                                        .rounded_full()
-                                                                                                        .flex_shrink_0()
-                                                                                                        .bg(item_env_color),
-                                                                                                )
+                                                                                                .child(render_connection_status_dot(&row_status, cx))
                                                                                                 .child(
                                                                                                     div()
                                                                                                         .flex_1()
@@ -1649,38 +1764,55 @@ impl Render for SidebarView {
                                                                                                 .when(p.is_remote(), |r| {
                                                                                                     r.child(
                                                                                                         div()
-                                                                                                            .px_1()
+                                                                                                            .px_1p5()
+                                                                                                            .py_0p5()
                                                                                                             .rounded(cx.theme().radius)
+                                                                                                            .border_1()
+                                                                                                            .border_color(cx.theme().border)
                                                                                                             .bg(cx.theme().muted)
                                                                                                             .text_xs()
-                                                                                                            .text_color(cx.theme().primary)
-                                                                                                            .child("remote"),
+                                                                                                            .text_color(cx.theme().muted_foreground)
+                                                                                                            .child("Remote"),
+                                                                                                    )
+                                                                                                })
+                                                                                                .child(render_env_badge(p.env, cx))
+                                                                                                .when(any_readonly, |r| {
+                                                                                                    r.child(
+                                                                                                        div()
+                                                                                                            .w_3p5()
+                                                                                                            .flex()
+                                                                                                            .items_center()
+                                                                                                            .justify_center()
+                                                                                                            .flex_shrink_0()
+                                                                                                            .when(p.readonly, |slot| {
+                                                                                                                slot.child(
+                                                                                                                    Icon::new(LucideIcon::Lock)
+                                                                                                                        .xsmall()
+                                                                                                                        .text_color(cx.theme().warning),
+                                                                                                                )
+                                                                                                            }),
                                                                                                     )
                                                                                                 })
                                                                                                 .child(
                                                                                                     div()
-                                                                                                        .text_xs()
-                                                                                                        .text_color(cx.theme().muted_foreground)
-                                                                                                        .child(p.env.to_string()),
-                                                                                                )
-                                                                                                .when(p.readonly, |r| {
-                                                                                                    r.child(
-                                                                                                        Icon::new(LucideIcon::Lock)
-                                                                                                            .xsmall()
-                                                                                                            .text_color(cx.theme().warning),
-                                                                                                    )
-                                                                                                })
-                                                                                                .when(is_current, |r| {
-                                                                                                    r.child(
-                                                                                                        Icon::new(LucideIcon::Check)
-                                                                                                            .xsmall()
-                                                                                                            .text_color(cx.theme().primary),
-                                                                                                    )
-                                                                                                }),
+                                                                                                        .w_3p5()
+                                                                                                        .flex()
+                                                                                                        .items_center()
+                                                                                                        .justify_center()
+                                                                                                        .flex_shrink_0()
+                                                                                                        .when(is_current, |slot| {
+                                                                                                            slot.child(
+                                                                                                                Icon::new(LucideIcon::Check)
+                                                                                                                    .xsmall()
+                                                                                                                    .text_color(cx.theme().primary),
+                                                                                                            )
+                                                                                                        }),
+                                                                                                ),
                                                                                         ),
                                                                                 )
                                                                                 .tooltip(SharedString::from(format!(
-                                                                                    "{} · {} (right-click for options)",
+                                                                                    "{} · {} · {} (right-click for options)",
+                                                                                    row_status.tooltip_prefix(),
                                                                                     p.driver.display_name(),
                                                                                     sub
                                                                                 )))
@@ -1826,9 +1958,13 @@ impl Render for SidebarView {
                         )
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap_1p5()
+                                .gap_x_1p5()
+                                .gap_y_1()
                                 .px_0p5()
                                 .child(
                                     div()
@@ -1877,20 +2013,7 @@ impl Render for SidebarView {
                                                 }
                                             })
                                         })
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(cx.theme().radius)
-                                                .bg(cx.theme().muted)
-                                                .text_xs()
-                                                .text_color(if profile.readonly {
-                                                    cx.theme().warning
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                })
-                                                .child(status_label),
-                                        ),
+                                        .child(render_env_badge(profile.env, cx)),
                                 ),
                         )
                         .when(profile.show_all_databases, |hdr| {
@@ -2208,6 +2331,7 @@ impl Render for SidebarView {
                             AsyncState::Failed(err) => {
                                 let summary = summarize_connection_error(err, active.as_ref());
                                 v_flex()
+                                    .min_w_0()
                                     .m_2p5()
                                     .p_3()
                                     .gap_2()
@@ -2243,6 +2367,7 @@ impl Render for SidebarView {
                                     )
                                     .child(
                                         h_flex()
+                                            .flex_wrap()
                                             .gap_1p5()
                                             .pt_0p5()
                                             .child(
@@ -2328,8 +2453,14 @@ impl Render for SidebarView {
                                 .ghost()
                                 .xsmall()
                                 .w_full()
-                                .justify_between()
-                                .label(format!("✦ {}", draft.title))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .truncate()
+                                        .child(format!("✦ {}", draft.title)),
+                                )
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(SidebarEvent::OpenDraft(id.clone()));
                                 }))
