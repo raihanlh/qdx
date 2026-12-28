@@ -3997,3 +3997,113 @@ async fn workspace_connection_transfer_duplicates_and_moves_with_revaulted_secre
         format!("postgres://analyst:{CONN_SECRET}@wh.internal:5432/analytics?sslmode=verify-full")
     );
 }
+
+#[gpui_kit::test]
+async fn api_sidebar_right_click_popover_matches_databases_styling(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets,
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = open_workbench(cx, &dir, store, manager, tokio);
+    cx.run_until_parked();
+
+    let col_id = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+                let api = wb.ensure_api_workspace(window, cx);
+                api.update(cx, |ws, cx| {
+                    let col = qdx_api::model::Collection {
+                        id: "col-payments-ctx".into(),
+                        name: "Payments".into(),
+                        ..qdx_api::model::Collection::default()
+                    };
+                    ws.api_store().upsert_collection(&col).unwrap();
+                    ws.refresh_data(window, cx);
+                    col.id
+                })
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Right-click the collection row to open the Databases-style Popover context menu.
+    use gpui_kit::SharedString;
+    let col_row_id = SharedString::from(format!("api-col-pin-{col_id}"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(col_row_id.clone()).is_some());
+        window.right_click(col_row_id.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify all original collection menu actions render in the Popover and Pin works.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-pin-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-new-req-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!(
+                    "api-col-ctx-new-folder-{col_id}"
+                )))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-run-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-load-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-move-ws-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-dup-ws-{col_id}")))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(SharedString::from(format!("api-col-ctx-delete-{col_id}")))
+                .is_some()
+        );
+        window.click(SharedString::from(format!("api-col-ctx-pin-{col_id}")), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, _, cx| {
+        let api = view.read(cx).api_workspace_entity().expect("api mounted");
+        let cols = api.read(cx).api_store().list_collections().unwrap();
+        let col = cols.iter().find(|c| c.id == col_id).expect("collection exists");
+        assert!(col.pinned, "Pin action from Popover menu must pin collection");
+    })
+    .unwrap();
+}

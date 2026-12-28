@@ -8,15 +8,15 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Anchor, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use qdx_api::mock::MockRequestLog;
 use qdx_api::model::{
@@ -164,6 +164,7 @@ pub struct ApiSidebarView {
     expanded_ids: BTreeSet<String>,
     has_saved_expanded: bool,
     selected_env_edit_id: Option<String>,
+    open_context_menu: Option<String>,
 
     filter_input: Entity<InputState>,
     new_env_name_input: Entity<InputState>,
@@ -226,6 +227,7 @@ impl ApiSidebarView {
             expanded_ids: BTreeSet::new(),
             has_saved_expanded: false,
             selected_env_edit_id: None,
+            open_context_menu: None,
             filter_input,
             new_env_name_input,
             new_var_key_input,
@@ -295,6 +297,7 @@ impl ApiSidebarView {
         cx: &mut Context<Self>,
     ) {
         self.section = sec;
+        self.open_context_menu = None;
         if let Some(ph) = sec.filter_placeholder() {
             let saved = self.current_filter();
             self.filter_input.update(cx, |input, cx| {
@@ -478,6 +481,7 @@ impl ApiSidebarView {
     ) {
         let col_id = tree.collection.id.clone();
         let col_name = tree.collection.name.clone();
+        let col_name_header = col_name.clone();
         let pinned = tree.collection.pinned;
         let expanded = !q.is_empty() || self.expanded_ids.contains(&col_id);
         let col_id_toggle = col_id.clone();
@@ -581,8 +585,16 @@ impl ApiSidebarView {
                                 });
                             })),
                     ),
-            )
-            .context_menu(move |menu, _, _| {
+            );
+
+        let ctx_key = format!("col:{col_id}");
+        let col_wrapped = self.wrap_row_context_menu(
+            ctx_key,
+            col_row,
+            move |ctx_pop, cx| {
+                let fg = cx.theme().foreground;
+                let primary_fg = cx.theme().primary;
+                let danger_fg = cx.theme().danger;
                 let v_pin = view.clone();
                 let v1 = view.clone();
                 let v2 = view.clone();
@@ -591,6 +603,14 @@ impl ApiSidebarView {
                 let v5 = view.clone();
                 let v6 = view.clone();
                 let v7 = view.clone();
+                let cp_pin = ctx_pop.clone();
+                let cp1 = ctx_pop.clone();
+                let cp2 = ctx_pop.clone();
+                let cp3 = ctx_pop.clone();
+                let cp4 = ctx_pop.clone();
+                let cp5 = ctx_pop.clone();
+                let cp6 = ctx_pop.clone();
+                let cp7 = ctx_pop.clone();
                 let c_pin = col_id_menu_pin.clone();
                 let c1 = col_id_new.clone();
                 let c2 = col_id_folder.clone();
@@ -599,69 +619,178 @@ impl ApiSidebarView {
                 let c5 = col_id_del.clone();
                 let c6 = col_id_move.clone();
                 let c7 = col_id_dup.clone();
-                menu.item(PopupMenuItem::new(pin_label).on_click(move |_, _, cx| {
-                    v_pin.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::TogglePinCollection {
-                            collection_id: c_pin.clone(),
-                            pinned: !pinned,
-                        });
-                    });
-                }))
-                .separator()
-                .item(PopupMenuItem::new("New request").on_click(move |_, _, cx| {
-                    v1.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::NewRequest {
-                            collection_id: c1.clone(),
-                            folder_id: None,
-                        });
-                    });
-                }))
-                .item(PopupMenuItem::new("New folder").on_click(move |_, _, cx| {
-                    v2.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::NewFolder {
-                            collection_id: c2.clone(),
-                            parent_folder_id: None,
-                        });
-                    });
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Run collection").on_click(move |_, _, cx| {
-                    v3.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::RunCollection {
-                            collection_id: c3.clone(),
-                            folder_id: None,
-                        });
-                    });
-                }))
-                .item(PopupMenuItem::new("Load test…").on_click(move |_, _, cx| {
-                    v4.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::LoadTestCollection {
-                            collection_id: c4.clone(),
-                            folder_id: None,
-                        });
-                    });
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Move to workspace…").on_click(move |_, _, cx| {
-                    v6.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::MoveCollectionToWorkspace(c6.clone()));
-                    });
-                }))
-                .item(PopupMenuItem::new("Duplicate to workspace…").on_click(move |_, _, cx| {
-                    v7.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::DuplicateCollectionToWorkspace(
-                            c7.clone(),
-                        ));
-                    });
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Delete collection").on_click(move |_, _, cx| {
-                    v5.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::DeleteCollection(c5.clone()));
-                    });
-                }))
-            });
-        rows.push(col_row.into_any_element());
+
+                ctx_menu_container(col_name_header.clone(), cx)
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-pin-{c_pin}"),
+                            LucideIcon::Pin,
+                            if pinned { primary_fg } else { fg },
+                            pin_label,
+                            fg,
+                            pinned,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_pin.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_pin.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::TogglePinCollection {
+                                    collection_id: c_pin.clone(),
+                                    pinned: !pinned,
+                                });
+                            });
+                        }),
+                    )
+                    .child(ctx_divider(cx))
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-new-req-{c1}"),
+                            LucideIcon::Plus,
+                            fg,
+                            "New request",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp1.update(cx, |st, cx| st.dismiss(window, cx));
+                            v1.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::NewRequest {
+                                    collection_id: c1.clone(),
+                                    folder_id: None,
+                                });
+                            });
+                        }),
+                    )
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-new-folder-{c2}"),
+                            LucideIcon::Folder,
+                            fg,
+                            "New folder",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp2.update(cx, |st, cx| st.dismiss(window, cx));
+                            v2.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::NewFolder {
+                                    collection_id: c2.clone(),
+                                    parent_folder_id: None,
+                                });
+                            });
+                        }),
+                    )
+                    .child(ctx_divider(cx))
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-run-{c3}"),
+                            LucideIcon::Play,
+                            fg,
+                            "Run collection",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp3.update(cx, |st, cx| st.dismiss(window, cx));
+                            v3.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::RunCollection {
+                                    collection_id: c3.clone(),
+                                    folder_id: None,
+                                });
+                            });
+                        }),
+                    )
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-load-{c4}"),
+                            LucideIcon::Activity,
+                            fg,
+                            "Load test…",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp4.update(cx, |st, cx| st.dismiss(window, cx));
+                            v4.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::LoadTestCollection {
+                                    collection_id: c4.clone(),
+                                    folder_id: None,
+                                });
+                            });
+                        }),
+                    )
+                    .child(ctx_divider(cx))
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-move-ws-{c6}"),
+                            LucideIcon::ArrowUpRight,
+                            fg,
+                            "Move to workspace…",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp6.update(cx, |st, cx| st.dismiss(window, cx));
+                            v6.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::MoveCollectionToWorkspace(c6.clone()));
+                            });
+                        }),
+                    )
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-dup-ws-{c7}"),
+                            LucideIcon::Files,
+                            fg,
+                            "Duplicate to workspace…",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp7.update(cx, |st, cx| st.dismiss(window, cx));
+                            v7.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::DuplicateCollectionToWorkspace(
+                                    c7.clone(),
+                                ));
+                            });
+                        }),
+                    )
+                    .child(ctx_divider(cx))
+                    .child(
+                        ctx_row_btn(
+                            format!("api-col-ctx-delete-{c5}"),
+                            LucideIcon::Trash,
+                            danger_fg,
+                            "Delete collection",
+                            danger_fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp5.update(cx, |st, cx| st.dismiss(window, cx));
+                            v5.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::DeleteCollection(c5.clone()));
+                            });
+                        }),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        );
+        rows.push(col_wrapped);
 
         if expanded {
             self.push_folder_children(tree, None, 1, q, rows, cx);
@@ -698,6 +827,7 @@ impl ApiSidebarView {
             let cid_l = cid.clone();
             let view = cx.entity();
 
+            let fld_name_header = folder.name.clone();
             let row = h_flex()
                 .id(SharedString::from(format!("api-fld-{fid}")))
                 .w_full()
@@ -730,43 +860,97 @@ impl ApiSidebarView {
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
                         .child(SharedString::from(folder.name.clone())),
-                )
-                .context_menu(move |menu, _, _| {
+                );
+
+            let ctx_key = format!("fld:{fid}");
+            let wrapped = self.wrap_row_context_menu(
+                ctx_key,
+                row,
+                move |ctx_pop, cx| {
+                    let fg = cx.theme().foreground;
+                    let primary_fg = cx.theme().primary;
                     let v1 = view.clone();
                     let v2 = view.clone();
                     let v3 = view.clone();
+                    let cp1 = ctx_pop.clone();
+                    let cp2 = ctx_pop.clone();
+                    let cp3 = ctx_pop.clone();
                     let c1 = cid_n.clone();
                     let f1 = fid_n.clone();
                     let c2 = cid_r.clone();
                     let f2 = fid_r.clone();
                     let c3 = cid_l.clone();
                     let f3 = fid_l.clone();
-                    menu.item(PopupMenuItem::new("New request").on_click(move |_, _, cx| {
-                        v1.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::NewRequest {
-                                collection_id: c1.clone(),
-                                folder_id: Some(f1.clone()),
-                            });
-                        });
-                    }))
-                    .item(PopupMenuItem::new("Run folder").on_click(move |_, _, cx| {
-                        v2.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::RunCollection {
-                                collection_id: c2.clone(),
-                                folder_id: Some(f2.clone()),
-                            });
-                        });
-                    }))
-                    .item(PopupMenuItem::new("Load test folder…").on_click(move |_, _, cx| {
-                        v3.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::LoadTestCollection {
-                                collection_id: c3.clone(),
-                                folder_id: Some(f3.clone()),
-                            });
-                        });
-                    }))
-                });
-            out.push(row.into_any_element());
+
+                    ctx_menu_container(fld_name_header.clone(), cx)
+                        .child(
+                            ctx_row_btn(
+                                format!("api-fld-ctx-new-req-{f1}"),
+                                LucideIcon::Plus,
+                                fg,
+                                "New request",
+                                fg,
+                                false,
+                                primary_fg,
+                            )
+                            .on_click(move |_, window, cx| {
+                                cp1.update(cx, |st, cx| st.dismiss(window, cx));
+                                v1.update(cx, |this, cx| {
+                                    this.open_context_menu = None;
+                                    cx.emit(ApiSidebarEvent::NewRequest {
+                                        collection_id: c1.clone(),
+                                        folder_id: Some(f1.clone()),
+                                    });
+                                });
+                            }),
+                        )
+                        .child(
+                            ctx_row_btn(
+                                format!("api-fld-ctx-run-{f2}"),
+                                LucideIcon::Play,
+                                fg,
+                                "Run folder",
+                                fg,
+                                false,
+                                primary_fg,
+                            )
+                            .on_click(move |_, window, cx| {
+                                cp2.update(cx, |st, cx| st.dismiss(window, cx));
+                                v2.update(cx, |this, cx| {
+                                    this.open_context_menu = None;
+                                    cx.emit(ApiSidebarEvent::RunCollection {
+                                        collection_id: c2.clone(),
+                                        folder_id: Some(f2.clone()),
+                                    });
+                                });
+                            }),
+                        )
+                        .child(
+                            ctx_row_btn(
+                                format!("api-fld-ctx-load-{f3}"),
+                                LucideIcon::Activity,
+                                fg,
+                                "Load test folder…",
+                                fg,
+                                false,
+                                primary_fg,
+                            )
+                            .on_click(move |_, window, cx| {
+                                cp3.update(cx, |st, cx| st.dismiss(window, cx));
+                                v3.update(cx, |this, cx| {
+                                    this.open_context_menu = None;
+                                    cx.emit(ApiSidebarEvent::LoadTestCollection {
+                                        collection_id: c3.clone(),
+                                        folder_id: Some(f3.clone()),
+                                    });
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            );
+            out.push(wrapped);
 
             if expanded {
                 self.push_folder_children(tree, Some(&fid), depth + 1, q, out, cx);
@@ -797,7 +981,8 @@ impl ApiSidebarView {
         let m_label = crate::api::method_short_label(&req.method, req.protocol);
         let m_color = crate::api::method_color(&req.method, req.protocol, cx);
 
-        h_flex()
+        let req_name_header = req.name.clone();
+        let req_row = h_flex()
             .id(SharedString::from(format!("api-req-{rid}")))
             .w_full()
             .min_w_0()
@@ -828,32 +1013,86 @@ impl ApiSidebarView {
                     .text_xs()
                     .truncate()
                     .child(SharedString::from(req.name.clone())),
-            )
-            .context_menu(move |menu, _, _| {
+            );
+
+        let ctx_key = format!("req:{rid}");
+        self.wrap_row_context_menu(
+            ctx_key,
+            req_row,
+            move |ctx_pop, cx| {
+                let fg = cx.theme().foreground;
+                let primary_fg = cx.theme().primary;
+                let danger_fg = cx.theme().danger;
                 let v1 = view.clone();
                 let v2 = view.clone();
                 let v3 = view.clone();
+                let cp1 = ctx_pop.clone();
+                let cp2 = ctx_pop.clone();
+                let cp3 = ctx_pop.clone();
                 let r1 = rid_load.clone();
                 let r2 = rid_dup.clone();
                 let r3 = rid_del.clone();
-                menu.item(PopupMenuItem::new("Load test…").on_click(move |_, _, cx| {
-                    v1.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::LoadTestRequest(r1.clone()));
-                    });
-                }))
-                .item(PopupMenuItem::new("Duplicate").on_click(move |_, _, cx| {
-                    v2.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::DuplicateRequest(r2.clone()));
-                    });
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Delete request").on_click(move |_, _, cx| {
-                    v3.update(cx, |_, cx| {
-                        cx.emit(ApiSidebarEvent::DeleteRequest(r3.clone()));
-                    });
-                }))
-            })
-            .into_any_element()
+
+                ctx_menu_container(req_name_header.clone(), cx)
+                    .child(
+                        ctx_row_btn(
+                            format!("api-req-ctx-load-{r1}"),
+                            LucideIcon::Activity,
+                            fg,
+                            "Load test…",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp1.update(cx, |st, cx| st.dismiss(window, cx));
+                            v1.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::LoadTestRequest(r1.clone()));
+                            });
+                        }),
+                    )
+                    .child(
+                        ctx_row_btn(
+                            format!("api-req-ctx-dup-{r2}"),
+                            LucideIcon::Files,
+                            fg,
+                            "Duplicate",
+                            fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp2.update(cx, |st, cx| st.dismiss(window, cx));
+                            v2.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::DuplicateRequest(r2.clone()));
+                            });
+                        }),
+                    )
+                    .child(ctx_divider(cx))
+                    .child(
+                        ctx_row_btn(
+                            format!("api-req-ctx-delete-{r3}"),
+                            LucideIcon::Trash,
+                            danger_fg,
+                            "Delete request",
+                            danger_fg,
+                            false,
+                            primary_fg,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp3.update(cx, |st, cx| st.dismiss(window, cx));
+                            v3.update(cx, |this, cx| {
+                                this.open_context_menu = None;
+                                cx.emit(ApiSidebarEvent::DeleteRequest(r3.clone()));
+                            });
+                        }),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        )
     }
 
     fn render_environments(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -933,7 +1172,8 @@ impl ApiSidebarView {
                 let is_globals = env.is_globals;
                 let dot = Self::env_dot_color(env.env_tag, cx);
                 let view = cx.entity();
-                h_flex()
+                let env_name_header = env.name.clone();
+                let env_row = h_flex()
                     .id(SharedString::from(format!("api-env-row-{id}")))
                     .w_full()
                     .px_2()
@@ -969,58 +1209,118 @@ impl ApiSidebarView {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(ApiSidebarEvent::SelectEnvironment(Some(id_act.clone())));
                             })),
-                    )
-                    .context_menu(move |menu, _, _| {
+                    );
+
+                let ctx_key = format!("env:{id}");
+                self.wrap_row_context_menu(
+                    ctx_key,
+                    env_row,
+                    move |ctx_pop, cx| {
+                        let fg = cx.theme().foreground;
+                        let primary_fg = cx.theme().primary;
+                        let danger_fg = cx.theme().danger;
                         let v_act = view.clone();
                         let v_dup = view.clone();
                         let v_move = view.clone();
                         let v_del = view.clone();
+                        let cp_act = ctx_pop.clone();
+                        let cp_dup = ctx_pop.clone();
+                        let cp_move = ctx_pop.clone();
+                        let cp_del = ctx_pop.clone();
                         let id_act_menu = id_act_menu.clone();
                         let id_dup_menu = id_dup.clone();
                         let id_move_menu = id_move.clone();
                         let id_del_menu = id_del.clone();
-                        let mut menu = menu
-                            .item(PopupMenuItem::new("Set active").on_click(move |_, _, cx| {
-                                v_act.update(cx, |_, cx| {
-                                    cx.emit(ApiSidebarEvent::SelectEnvironment(Some(
-                                        id_act_menu.clone(),
-                                    )));
-                                });
-                            }))
-                            .separator()
-                            .item(PopupMenuItem::new("Duplicate to workspace…").on_click(
-                                move |_, _, cx| {
-                                    v_dup.update(cx, |_, cx| {
+
+                        ctx_menu_container(env_name_header.clone(), cx)
+                            .child(
+                                ctx_row_btn(
+                                    format!("api-env-ctx-active-{id_act_menu}"),
+                                    LucideIcon::Check,
+                                    if is_active { primary_fg } else { fg },
+                                    "Set active",
+                                    fg,
+                                    is_active,
+                                    primary_fg,
+                                )
+                                .on_click(move |_, window, cx| {
+                                    cp_act.update(cx, |st, cx| st.dismiss(window, cx));
+                                    v_act.update(cx, |this, cx| {
+                                        this.open_context_menu = None;
+                                        cx.emit(ApiSidebarEvent::SelectEnvironment(Some(
+                                            id_act_menu.clone(),
+                                        )));
+                                    });
+                                }),
+                            )
+                            .child(ctx_divider(cx))
+                            .child(
+                                ctx_row_btn(
+                                    format!("api-env-ctx-dup-ws-{id_dup_menu}"),
+                                    LucideIcon::Files,
+                                    fg,
+                                    "Duplicate to workspace…",
+                                    fg,
+                                    false,
+                                    primary_fg,
+                                )
+                                .on_click(move |_, window, cx| {
+                                    cp_dup.update(cx, |st, cx| st.dismiss(window, cx));
+                                    v_dup.update(cx, |this, cx| {
+                                        this.open_context_menu = None;
                                         cx.emit(ApiSidebarEvent::DuplicateEnvironmentToWorkspace(
                                             id_dup_menu.clone(),
                                         ));
                                     });
-                                },
-                            ));
-                        if !is_globals {
-                            menu = menu
-                                .item(PopupMenuItem::new("Move to workspace…").on_click(
-                                    move |_, _, cx| {
-                                        v_move.update(cx, |_, cx| {
+                                }),
+                            )
+                            .when(!is_globals, |col| {
+                                col.child(
+                                    ctx_row_btn(
+                                        format!("api-env-ctx-move-ws-{id_move_menu}"),
+                                        LucideIcon::ArrowUpRight,
+                                        fg,
+                                        "Move to workspace…",
+                                        fg,
+                                        false,
+                                        primary_fg,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        cp_move.update(cx, |st, cx| st.dismiss(window, cx));
+                                        v_move.update(cx, |this, cx| {
+                                            this.open_context_menu = None;
                                             cx.emit(ApiSidebarEvent::MoveEnvironmentToWorkspace(
                                                 id_move_menu.clone(),
                                             ));
                                         });
-                                    },
-                                ))
-                                .separator()
-                                .item(PopupMenuItem::new("Delete environment").on_click(
-                                    move |_, _, cx| {
-                                        v_del.update(cx, |_, cx| {
+                                    }),
+                                )
+                                .child(ctx_divider(cx))
+                                .child(
+                                    ctx_row_btn(
+                                        format!("api-env-ctx-delete-{id_del_menu}"),
+                                        LucideIcon::Trash,
+                                        danger_fg,
+                                        "Delete environment",
+                                        danger_fg,
+                                        false,
+                                        primary_fg,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        cp_del.update(cx, |st, cx| st.dismiss(window, cx));
+                                        v_del.update(cx, |this, cx| {
+                                            this.open_context_menu = None;
                                             cx.emit(ApiSidebarEvent::DeleteEnvironment(
                                                 id_del_menu.clone(),
                                             ));
                                         });
-                                    },
-                                ));
-                        }
-                        menu
-                    })
+                                    }),
+                                )
+                            })
+                            .into_any_element()
+                    },
+                    cx,
+                )
             }))
             .when_some(selected_env, |el, env| {
                 let eid = env.id.clone();
@@ -1448,6 +1748,146 @@ impl ApiSidebarView {
                     )
             }))
     }
+    fn wrap_row_context_menu<T: IntoElement + 'static>(
+        &self,
+        ctx_key: String,
+        trigger: T,
+        content_builder: impl Fn(
+                Entity<gpui_kit::component::popover::PopoverState>,
+                &gpui_kit::App,
+            ) -> gpui_kit::AnyElement
+            + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let ctx_open = self.open_context_menu.as_deref() == Some(ctx_key.as_str());
+        let mut row_trigger_style = StyleRefinement::default();
+        row_trigger_style.size.width = Some(relative(1.0).into());
+        let view_for_open = cx.entity();
+        let key_for_open = ctx_key.clone();
+        Popover::new(SharedString::from(format!("api-ctx-popover-{ctx_key}")))
+            .mouse_button(MouseButton::Right)
+            .anchor(Anchor::LeftCenter)
+            .offset(px(4.0))
+            .trigger_style(row_trigger_style)
+            .open(ctx_open)
+            .on_open_change(move |open, _, cx| {
+                let key = key_for_open.clone();
+                view_for_open.update(cx, |this, cx| {
+                    if *open {
+                        this.open_context_menu = Some(key);
+                    } else if this.open_context_menu.as_deref() == Some(key.as_str()) {
+                        this.open_context_menu = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(ContextMenuTrigger::new(trigger))
+            .content(move |_, _, cx| {
+                let ctx_pop = cx.entity();
+                content_builder(ctx_pop, cx)
+            })
+            .into_any_element()
+    }
+}
+
+struct ContextMenuTrigger {
+    inner: gpui_kit::AnyElement,
+    selected: bool,
+}
+
+impl ContextMenuTrigger {
+    fn new(inner: impl IntoElement + 'static) -> Self {
+        Self {
+            inner: inner.into_any_element(),
+            selected: false,
+        }
+    }
+}
+
+impl gpui_kit::component::Selectable for ContextMenuTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl gpui_kit::RenderOnce for ContextMenuTrigger {
+    fn render(self, _: &mut Window, _: &mut gpui_kit::App) -> impl IntoElement {
+        self.inner
+    }
+}
+
+impl IntoElement for ContextMenuTrigger {
+    type Element = gpui_kit::AnyElement;
+
+    fn into_element(self) -> Self::Element {
+        self.inner
+    }
+}
+
+fn ctx_menu_container(title: String, cx: &gpui_kit::App) -> gpui_kit::Div {
+    v_flex().w(px(216.0)).gap_0p5().child(
+        div()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(title),
+    )
+}
+
+fn ctx_divider(cx: &gpui_kit::App) -> gpui_kit::Div {
+    div().my_1().h(px(1.0)).w_full().bg(cx.theme().border)
+}
+
+fn ctx_row_btn(
+    id: String,
+    icon: LucideIcon,
+    icon_color: gpui_kit::Hsla,
+    label: &str,
+    label_color: gpui_kit::Hsla,
+    trailing_check: bool,
+    primary_fg: gpui_kit::Hsla,
+) -> Button {
+    Button::new(SharedString::from(id))
+        .ghost()
+        .small()
+        .w_full()
+        .child(
+            h_flex()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(icon).xsmall().text_color(icon_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(label_color)
+                                .truncate()
+                                .child(label.to_string()),
+                        ),
+                )
+                .when(trailing_check, |r| {
+                    r.child(Icon::new(LucideIcon::Check).xsmall().text_color(primary_fg))
+                }),
+        )
 }
 
 impl Render for ApiSidebarView {
