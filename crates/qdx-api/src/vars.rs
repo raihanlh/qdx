@@ -448,13 +448,75 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 /// # Errors
 /// - [`ApiError::Variable`] on template depth/size violations.
 /// - [`ApiError::Validation`] when the interpolated URL does not parse.
+fn parse_request_url(raw: &str) -> std::result::Result<Url, url::ParseError> {
+    let trimmed = raw.trim();
+    let parsed_err = match Url::parse(trimmed) {
+        Ok(url) if url.host_str().is_some() || !url.cannot_be_a_base() || trimmed.contains("://") => {
+            return Ok(url);
+        }
+        Ok(_) => url::ParseError::RelativeUrlWithoutBase,
+        Err(e) => e,
+    };
+    if parsed_err != url::ParseError::RelativeUrlWithoutBase
+        || trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains("://")
+        || trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(parsed_err);
+    }
+
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = match authority.rsplit_once(':') {
+        Some((h, port))
+            if !authority.starts_with('[')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
+        Some((h, port))
+            if authority.starts_with('[')
+                && h.ends_with(']')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
+        _ => authority,
+    };
+
+    let is_loopback = host_part.eq_ignore_ascii_case("localhost")
+        || host_part == "[::1]"
+        || host_part
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if is_loopback {
+        return Url::parse(&format!("http://{trimmed}")).map_err(|_| parsed_err);
+    }
+
+    let is_dotted_host = host_part.contains('.')
+        && !host_part.starts_with('.')
+        && !host_part.ends_with('.')
+        && host_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if is_dotted_host {
+        return Url::parse(&format!("https://{trimmed}")).map_err(|_| parsed_err);
+    }
+
+    Err(parsed_err)
+}
+
 pub fn apply_url_with_params(
     base_url: &str,
     params: &[KeyValueRow],
     vars: &VariableContext,
 ) -> Result<String> {
     let expanded_base = vars.interpolate_bounded(base_url, MAX_HELPER_EXPANSION_BYTES)?;
-    let mut url = Url::parse(expanded_base.trim()).map_err(|err| {
+    let mut url = parse_request_url(&expanded_base).map_err(|err| {
         ApiError::Validation(format!("invalid request URL '{expanded_base}': {err}"))
     })?;
 
@@ -727,6 +789,41 @@ mod tests {
         );
 
         // Invalid base URL fails cleanly.
+        assert!(apply_url_with_params("not a url at all", &[], &vars).is_err());
+    }
+
+    #[test]
+    fn apply_url_with_params_defaults_scheme_for_schemeless_hosts() {
+        let vars = VariableContext::new().with_environment([
+            ("webfront_auth_url", "auth.example.com"),
+            ("local_api", "localhost:8080"),
+            ("ip_api", "127.0.0.1:3000"),
+        ]);
+
+        assert_eq!(
+            apply_url_with_params("{{webfront_auth_url}}/api/jwt/public", &[], &vars).unwrap(),
+            "https://auth.example.com/api/jwt/public"
+        );
+        assert_eq!(
+            apply_url_with_params("{{local_api}}/health", &[], &vars).unwrap(),
+            "http://localhost:8080/health"
+        );
+        assert_eq!(
+            apply_url_with_params("{{ip_api}}/v1", &[], &vars).unwrap(),
+            "http://127.0.0.1:3000/v1"
+        );
+        assert_eq!(
+            apply_url_with_params("http://auth.example.com/plain", &[], &vars).unwrap(),
+            "http://auth.example.com/plain"
+        );
+        assert_eq!(
+            apply_url_with_params("https://auth.example.com/secure", &[], &vars).unwrap(),
+            "https://auth.example.com/secure"
+        );
+
+        assert!(apply_url_with_params("/api/foo", &[], &vars).is_err());
+        assert!(apply_url_with_params("{{missing}}/api", &[], &vars).is_err());
+        assert!(apply_url_with_params("foo", &[], &vars).is_err());
         assert!(apply_url_with_params("not a url at all", &[], &vars).is_err());
     }
 }

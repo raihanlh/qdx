@@ -343,7 +343,12 @@ pub async fn stream_sse(
         // Deliberately no total timeout: SSE streams are long-lived.
         .danger_accept_invalid_certs(!verify_tls)
         .build()
-        .map_err(|err| ApiError::Http(format!("failed to build SSE client: {err}")))?;
+        .map_err(|err| {
+            ApiError::Http(format!(
+                "failed to build SSE client: {}",
+                crate::error::format_error_chain(&err)
+            ))
+        })?;
 
     let mut request = client
         .get(url)
@@ -382,7 +387,12 @@ pub async fn stream_sse(
         };
         match next {
             None => break, // server closed the stream
-            Some(Err(err)) => return Err(ApiError::Http(format!("SSE stream error: {err}"))),
+            Some(Err(err)) => {
+                return Err(ApiError::Http(format!(
+                    "SSE stream error: {}",
+                    crate::error::format_error_chain(&err)
+                )));
+            }
             Some(Ok(chunk)) => {
                 for event in parser.feed(&chunk) {
                     if tx.send(event).await.is_err() {
@@ -892,7 +902,12 @@ pub async fn call_grpc_unary(options: &GrpcCallOptions) -> Result<ApiResponse> {
     }
     let client = builder
         .build()
-        .map_err(|err| ApiError::Http(format!("failed to build gRPC client: {err}")))?;
+        .map_err(|err| {
+            ApiError::Http(format!(
+                "failed to build gRPC client: {}",
+                crate::error::format_error_chain(&err)
+            ))
+        })?;
 
     let content_type = if options.use_grpc_web {
         "application/grpc-web+json"

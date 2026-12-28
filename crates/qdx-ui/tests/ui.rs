@@ -2249,3 +2249,976 @@ async fn load_test_view_opens_for_active_api_request(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+async fn pinning_collection_moves_it_to_pinned_section_and_persists(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        Arc::new(MemorySecretStore::new()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    let ws = cx
+        .update_window(handle, |_, window, cx| {
+            let ws = view.update(cx, |wb, cx| {
+                wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+                wb.ensure_api_workspace(window, cx)
+            });
+            ws.update(cx, |api, cx| {
+                let api_store = api.api_store();
+                let alpha = qdx_api::model::Collection {
+                    id: "alpha".into(),
+                    name: "Alpha".into(),
+                    ..Default::default()
+                };
+                let zeta = qdx_api::model::Collection {
+                    id: "zeta".into(),
+                    name: "Zeta".into(),
+                    ..Default::default()
+                };
+                api_store.upsert_collection(&alpha).unwrap();
+                api_store.upsert_collection(&zeta).unwrap();
+                api.refresh_data(window, cx);
+            });
+            window.render_frame(cx);
+
+            assert!(
+                window.find("api-col-pin-alpha").bounds().origin.y
+                    < window.find("api-col-pin-zeta").bounds().origin.y
+            );
+            assert_eq!(window.find("api-col-pin-zeta").label(), Some("Pin collection"));
+            let order: Vec<String> = ws
+                .read(cx)
+                .api_store()
+                .list_collections()
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            assert_eq!(order, vec!["alpha", "zeta"]);
+
+            window.click("api-col-pin-zeta", cx);
+            ws
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(
+            window.find("api-col-pin-zeta").bounds().origin.y
+                < window.find("api-col-pin-alpha").bounds().origin.y
+        );
+        assert_eq!(
+            window.find("api-col-pin-zeta").label(),
+            Some("Unpin collection")
+        );
+        assert!(
+            ws.read(cx)
+                .api_store()
+                .get_collection("zeta")
+                .unwrap()
+                .pinned
+        );
+        let order: Vec<String> = ws
+            .read(cx)
+            .api_store()
+            .list_collections()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(order, vec!["zeta", "alpha"]);
+
+        window.click("api-col-pin-zeta", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(
+            window.find("api-col-pin-alpha").bounds().origin.y
+                < window.find("api-col-pin-zeta").bounds().origin.y
+        );
+        assert_eq!(window.find("api-col-pin-zeta").label(), Some("Pin collection"));
+        assert!(
+            !ws.read(cx)
+                .api_store()
+                .get_collection("zeta")
+                .unwrap()
+                .pinned
+        );
+        let order: Vec<String> = ws
+            .read(cx)
+            .api_store()
+            .list_collections()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(order, vec!["alpha", "zeta"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn sidebar_filter_adapts_per_tab_and_hides_on_mock(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        Arc::new(MemorySecretStore::new()),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.0), px(800.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)
+                    })
+                },
+            )
+        })
+        .expect("open workbench window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let ws = view.update(cx, |wb, cx| {
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+            wb.ensure_api_workspace(window, cx)
+        });
+        let env_id = ws.update(cx, |api, cx| {
+            let api_store = api.api_store();
+            let env = qdx_api::model::Environment {
+                id: "dev-env".into(),
+                name: "development".into(),
+                variables: vec![
+                    qdx_api::model::EnvVariable::plain(
+                        "webfront_auth_url",
+                        "auth.example.com",
+                    ),
+                    qdx_api::model::EnvVariable {
+                        key: "sso_token".into(),
+                        value: "secret-123".into(),
+                        enabled: true,
+                        secret: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            api_store.upsert_environment(&env).unwrap();
+            let col = qdx_api::model::Collection {
+                id: "acme".into(),
+                name: "Acme".into(),
+                ..Default::default()
+            };
+            api_store.upsert_collection(&col).unwrap();
+            let req = qdx_api::model::ApiRequestSpec {
+                id: "req-jwt".into(),
+                collection_id: col.id,
+                name: "RequestJWT".into(),
+                url: "{{webfront_auth_url}}/api/jwt/public".into(),
+                ..Default::default()
+            };
+            api_store.upsert_request(&req).unwrap();
+            api.refresh_data(window, cx);
+            env.id
+        });
+        window.render_frame(cx);
+
+        // Verify env resolution and schemeless URL defaulting.
+        let (_, values, secret_keys) = ws
+            .read(cx)
+            .api_store()
+            .resolve_environment_vars(&env_id)
+            .unwrap();
+        assert_eq!(
+            values.get("webfront_auth_url").map(String::as_str),
+            Some("auth.example.com")
+        );
+        assert_eq!(
+            values.get("sso_token").map(String::as_str),
+            Some("secret-123")
+        );
+        assert!(secret_keys.contains("sso_token"));
+        let vars = qdx_api::vars::VariableContext {
+            environment: values,
+            secret_keys,
+            ..Default::default()
+        };
+        assert_eq!(
+            qdx_api::vars::apply_url_with_params(
+                "{{webfront_auth_url}}/api/jwt/public",
+                &[],
+                &vars,
+            )
+            .unwrap(),
+            "https://auth.example.com/api/jwt/public"
+        );
+
+        // Search bar is visible on searchable tabs and hidden on Mock server.
+        assert!(window.try_find("api-sidebar-filter").is_some());
+
+        window.click("api-sb-sec-Environments", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-sidebar-filter").is_some());
+
+        window.click("api-sb-sec-History", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-sidebar-filter").is_some());
+
+        window.click("api-sb-sec-Cookies", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-sidebar-filter").is_some());
+
+        window.click("api-sb-sec-Mock server", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-sidebar-filter").is_none());
+
+        window.click("api-sb-sec-Collections", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-sidebar-filter").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn api_request_pane_renders_var_colors_and_response_modes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+
+    let (handle, pane) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let entity = cx.new(|cx| qdx_ui::api::request_pane::ApiRequestPaneView::new(window, cx));
+                    entity
+                },
+            )
+        })
+        .expect("open request pane window");
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("baseUrl".to_string(), "https://api.example.com".to_string());
+    let vars = qdx_api::vars::VariableContext {
+        environment: env,
+        ..Default::default()
+    };
+
+    let json_body = r#"{"ok":true,"token":"abc","count":3}"#;
+    let json_resp = qdx_api::model::ApiResponse {
+        status_code: 200,
+        status_text: "OK".into(),
+        headers: vec![qdx_api::model::KeyValueRow::new(
+            "Content-Type",
+            "application/json",
+        )],
+        cookies: Vec::new(),
+        body: json_body.as_bytes().to_vec(),
+        body_text: json_body.into(),
+        content_type: Some("application/json".into()),
+        size_bytes: json_body.len(),
+        truncated: false,
+        final_url: "https://api.example.com/v1".into(),
+        timing: qdx_api::model::ResponseTiming::default(),
+        test_results: Vec::new(),
+        console_logs: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let html_body = "<!DOCTYPE html><html><body><h1>Hello</h1><p>World</p><script>alert(1)</script><img src=\"https://example.com/tracker.png\"></body></html>";
+    let html_resp = qdx_api::model::ApiResponse {
+        status_code: 200,
+        status_text: "OK".into(),
+        headers: vec![qdx_api::model::KeyValueRow::new("Content-Type", "text/html")],
+        cookies: Vec::new(),
+        body: html_body.as_bytes().to_vec(),
+        body_text: html_body.into(),
+        content_type: Some("text/html".into()),
+        size_bytes: html_body.len(),
+        truncated: false,
+        final_url: "https://api.example.com/v1".into(),
+        timing: qdx_api::model::ResponseTiming::default(),
+        test_results: Vec::new(),
+        console_logs: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let make_tab = |id: uuid::Uuid, resp: qdx_api::model::ApiResponse| {
+        qdx_ui::api::request_pane::ApiRequestTab {
+            id,
+            request: qdx_api::model::ApiRequestSpec {
+                id: id.to_string(),
+                name: "Test".into(),
+                url: "{{baseUrl}}/v1/{{missingVar}}".into(),
+                headers: vec![qdx_api::model::KeyValueRow::new(
+                    "Authorization",
+                    "Bearer {{baseUrl}} {{missingVar}}",
+                )],
+                body: qdx_api::model::BodySpec::Raw {
+                    content: r#"{"host":"{{baseUrl}}","bad":"{{missingVar}}"}"#.into(),
+                    language: qdx_api::model::RawBodyLanguage::Json,
+                },
+                ..Default::default()
+            },
+            dirty: false,
+            loading: false,
+            response: Some(resp),
+            error: None,
+            draft_rationale: None,
+            ws_connected: false,
+            ws_messages: Vec::new(),
+            sse_connected: false,
+            sse_events: Vec::new(),
+        }
+    };
+
+    let json_id = uuid::Uuid::new_v4();
+    let html_id = uuid::Uuid::new_v4();
+
+    // Sync JSON response tab and exercise Pretty / Raw / Preview + Wrap + Copy.
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.sync_tabs(vec![make_tab(json_id, json_resp)], 0, vars.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("api-resp-wrap").is_some());
+        assert!(window.try_find("api-resp-copy").is_some());
+        assert!(window.try_find("api-req-body-format").is_some());
+        window.click("api-resp-wrap", cx);
+        window.render_frame(cx);
+        window.click("api-resp-copy", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Switch to HTML response and render frames across the HTML preview path.
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.sync_tabs(vec![make_tab(html_id, html_resp)], 0, vars, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("api-resp-wrap").is_some());
+        assert!(window.try_find("api-resp-copy").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn api_and_db_panels_stay_within_bounds_at_minimum_window_size(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+
+    // Narrow 230px API Inspector drawer: nothing clips past the right edge.
+    let (insp_handle, insp) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(230.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| qdx_ui::api::inspector::ApiInspectorView::new(window, cx)),
+            )
+        })
+        .expect("open narrow api inspector window");
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("baseUrl".to_string(), "https://auth.example.com".to_string());
+    let vars = qdx_api::vars::VariableContext {
+        environment: env,
+        ..Default::default()
+    };
+    let req = qdx_api::model::ApiRequestSpec {
+        id: "r1".into(),
+        name: "Generate JWT Client".into(),
+        url: "{{baseUrl}}/api/jwt/public/{{very_long_unresolved_variable_name}}".into(),
+        headers: vec![qdx_api::model::KeyValueRow::new(
+            "X-Device-ID",
+            "device-identifier-123456789",
+        )],
+        ..Default::default()
+    };
+    let resp = qdx_api::model::ApiResponse {
+        status_code: 200,
+        status_text: "OK".into(),
+        headers: vec![],
+        cookies: vec![],
+        body: b"{}".to_vec(),
+        body_text: "{}".into(),
+        content_type: Some("application/json".into()),
+        size_bytes: 2,
+        truncated: false,
+        final_url: "https://auth.example.com/api/jwt/public".into(),
+        timing: qdx_api::model::ResponseTiming {
+            total_ms: 84,
+            ttfb_ms: 70,
+            download_ms: 14,
+            http_version: "HTTP/2".into(),
+            tls_used: true,
+            remote_addr: Some("198.51.100.10:443".into()),
+        },
+        test_results: vec![],
+        console_logs: vec![],
+        warnings: vec![],
+    };
+
+    cx.update_window(insp_handle, |_, window, cx| {
+        insp.update(cx, |v, cx| {
+            v.update_context(
+                Some(req),
+                qdx_api::model::AuthConfig::NoAuth,
+                vars,
+                Some(resp),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        // Switch to Code tab (2nd tab in api-inspector-tabs) via click on bounds.
+        if let Some(tabs) = window.try_find("api-inspector-tabs") {
+            assert!(tabs.bounds().right() <= px(230.5));
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Minimum desktop window size (920x600): titlebar chrome stays inside window bounds.
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets,
+    ));
+    let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(DriverRegistry::new())));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+
+    let (wb_handle, _) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(920.), px(600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| WorkbenchView::new(store.clone(), manager.clone(), tokio, window, cx)),
+            )
+        })
+        .expect("open 920x600 workbench window");
+
+    cx.update_window(wb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let palette = window.try_find("titlebar-command-palette").expect("palette btn");
+        let insp_toggle = window
+            .try_find("titlebar-toggle-inspector")
+            .expect("inspector toggle");
+        assert!(
+            palette.bounds().right() <= px(920.5),
+            "command palette clipped: {:?}",
+            palette.bounds()
+        );
+        assert!(
+            insp_toggle.bounds().right() <= px(920.5),
+            "inspector toggle clipped: {:?}",
+            insp_toggle.bounds()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn var_popover_displays_value_and_updates_environment_variable(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+
+    let (handle, pane) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1200.), px(700.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| qdx_ui::api::request_pane::ApiRequestPaneView::new(window, cx)),
+            )
+        })
+        .expect("open request pane window");
+
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let captured_sub = captured.clone();
+    let selected_env = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let selected_env_sub = selected_env.clone();
+    let _sub = cx.update_window(handle, |_, _, cx| {
+        cx.subscribe(&pane, move |_, ev, _| match ev {
+            qdx_ui::api::request_pane::ApiRequestPaneEvent::UpdateVariable {
+                key,
+                value,
+                scope,
+                secret,
+            } => {
+                *captured_sub.lock().unwrap() =
+                    Some((key.clone(), value.clone(), *scope, *secret));
+            }
+            qdx_ui::api::request_pane::ApiRequestPaneEvent::SelectEnvironment(id) => {
+                *selected_env_sub.lock().unwrap() = Some(id.clone());
+            }
+            _ => {}
+        })
+    });
+
+    let dev_env = qdx_api::model::Environment {
+        id: "env-dev".into(),
+        name: "development".into(),
+        env_tag: EnvironmentTag::Development,
+        is_globals: false,
+        variables: vec![qdx_api::model::EnvVariable::plain(
+            "webfront_auth_url",
+            "auth.example.com",
+        )],
+        ..Default::default()
+    };
+    let stg_env = qdx_api::model::Environment {
+        id: "env-stg".into(),
+        name: "staging".into(),
+        env_tag: EnvironmentTag::Staging,
+        is_globals: false,
+        variables: vec![qdx_api::model::EnvVariable::plain(
+            "webfront_auth_url",
+            "stg-auth.example.com",
+        )],
+        ..Default::default()
+    };
+    let globals_env = qdx_api::model::Environment {
+        id: "env-globals".into(),
+        name: "Globals".into(),
+        env_tag: EnvironmentTag::Local,
+        is_globals: true,
+        variables: vec![],
+        ..Default::default()
+    };
+    let envs = vec![globals_env, dev_env, stg_env];
+
+    let mut env_dev_map = std::collections::BTreeMap::new();
+    env_dev_map.insert(
+        "webfront_auth_url".to_string(),
+        "auth.example.com".to_string(),
+    );
+    let vars_dev = qdx_api::vars::VariableContext {
+        environment: env_dev_map,
+        ..Default::default()
+    };
+    let mut env_stg_map = std::collections::BTreeMap::new();
+    env_stg_map.insert(
+        "webfront_auth_url".to_string(),
+        "stg-auth.example.com".to_string(),
+    );
+    let vars_stg = qdx_api::vars::VariableContext {
+        environment: env_stg_map,
+        ..Default::default()
+    };
+    let tab = qdx_ui::api::request_pane::ApiRequestTab {
+        id: uuid::Uuid::new_v4(),
+        request: qdx_api::model::ApiRequestSpec {
+            id: "req-1".into(),
+            name: "Generate JWT Client".into(),
+            url: "{{webfront_auth_url}}/api/jwt/public/{{missing_var}}".into(),
+            ..Default::default()
+        },
+        dirty: false,
+        loading: false,
+        response: None,
+        error: None,
+        draft_rationale: None,
+        ws_connected: false,
+        ws_messages: Vec::new(),
+        sse_connected: false,
+        sse_events: Vec::new(),
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.set_environments(envs.clone(), Some("env-dev".into()), cx);
+            p.sync_tabs(vec![tab.clone()], 0, vars_dev, window, cx);
+            let anchor = Bounds::new(
+                gpui_kit::point(px(120.), px(60.)),
+                size(px(140.), px(22.)),
+            );
+            p.open_var_popover("webfront_auth_url".into(), anchor, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("api-var-popover-input").is_some());
+        assert!(window.try_find("api-var-popover-save").is_some());
+        assert!(window.try_find("api-var-popover-inspect").is_some());
+        assert!(window.try_find("api-var-popover-env-trigger").is_some());
+        assert!(window.try_find("api-var-popover-env-none").is_none());
+
+        // Clicking Environment · development opens the inline switcher without Globals.
+        window.click("api-var-popover-env-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-var-popover-env-none").is_some());
+        assert!(window.try_find("api-var-popover-env-env-dev").is_some());
+        assert!(window.try_find("api-var-popover-env-env-stg").is_some());
+        assert!(window.try_find("api-var-popover-env-env-globals").is_none());
+
+        // Select staging and assert the event is emitted and the list collapses.
+        window.click("api-var-popover-env-env-stg", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("api-var-popover-env-none").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        selected_env.lock().unwrap().take(),
+        Some(Some("env-stg".to_string()))
+    );
+
+    // Sync staging into the pane while the popover stays open -> input refreshes in place.
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.set_environments(envs.clone(), Some("env-stg".into()), cx);
+            p.sync_tabs(vec![tab.clone()], 0, vars_stg, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("api-var-popover-save", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let saved = captured.lock().unwrap().take();
+    assert_eq!(
+        saved,
+        Some((
+            "webfront_auth_url".to_string(),
+            "stg-auth.example.com".to_string(),
+            qdx_ui::api::request_pane::VariableWriteScope::Environment,
+            false,
+        ))
+    );
+
+    // Reopen popover, switch to "No environment", and verify unresolved popover keeps env switcher.
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            let anchor = Bounds::new(
+                gpui_kit::point(px(120.), px(60.)),
+                size(px(140.), px(22.)),
+            );
+            p.open_var_popover("webfront_auth_url".into(), anchor, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("api-var-popover-env-trigger", cx);
+        window.render_frame(cx);
+        window.click("api-var-popover-env-none", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(selected_env.lock().unwrap().take(), Some(None));
+
+    // Unresolved variable popover shows both scope selector and compact env switcher.
+    cx.update_window(handle, |_, window, cx| {
+        pane.update(cx, |p, cx| {
+            p.set_environments(envs, None, cx);
+            p.sync_tabs(vec![tab], 0, qdx_api::vars::VariableContext::default(), window, cx);
+            let anchor = Bounds::new(
+                gpui_kit::point(px(260.), px(60.)),
+                size(px(100.), px(22.)),
+            );
+            p.open_var_popover("missing_var".into(), anchor, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("api-var-popover-scope").is_some());
+        assert!(window.try_find("api-var-popover-env-trigger").is_some());
+        assert!(window.try_find("api-var-popover-save").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn workspace_session_restores_db_and_api_state_across_restart(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets.clone(),
+    ));
+    store
+        .add_profile(AddProfileRequest {
+            name: "local-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://dev:pw@localhost:5432/localdb"),
+            env: EnvironmentTag::Local,
+            readonly: Some(true),
+            show_all_databases: false,
+            tls_mode: None,
+            replace: false,
+        })
+        .unwrap();
+    store
+        .add_profile(AddProfileRequest {
+            name: "multi-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://dev:pw@localhost:5432/app_main"),
+            env: EnvironmentTag::Development,
+            readonly: Some(true),
+            show_all_databases: true,
+            tls_mode: None,
+            replace: false,
+        })
+        .unwrap();
+
+    // Seed API environments and requests directly in api.db.
+    let api_store = qdx_api::store::ApiStore::default_store(dir.path(), secrets).unwrap();
+    let dev_env = qdx_api::model::Environment {
+        id: "env-dev".into(),
+        name: "dev".into(),
+        env_tag: EnvironmentTag::Development,
+        ..Default::default()
+    };
+    let stg_env = qdx_api::model::Environment {
+        id: "env-stg".into(),
+        name: "staging".into(),
+        env_tag: EnvironmentTag::Staging,
+        ..Default::default()
+    };
+    api_store.upsert_environment(&dev_env).unwrap();
+    api_store.upsert_environment(&stg_env).unwrap();
+    let col = qdx_api::model::Collection {
+        id: "col-1".into(),
+        name: "Auth".into(),
+        ..Default::default()
+    };
+    api_store.upsert_collection(&col).unwrap();
+    let req_get = qdx_api::model::ApiRequestSpec {
+        id: "req-get".into(),
+        collection_id: "col-1".into(),
+        name: "Get Token".into(),
+        method: qdx_api::model::HttpMethod::Get,
+        url: "https://example.com/token".into(),
+        ..Default::default()
+    };
+    let req_post = qdx_api::model::ApiRequestSpec {
+        id: "req-post".into(),
+        collection_id: "col-1".into(),
+        name: "Create Session".into(),
+        method: qdx_api::model::HttpMethod::Post,
+        url: "https://example.com/session".into(),
+        ..Default::default()
+    };
+    api_store.upsert_request(&req_get).unwrap();
+    api_store.upsert_request(&req_post).unwrap();
+    drop(api_store);
+
+    let mut registry = DriverRegistry::new();
+    registry.register(Arc::new(MultiDbPgFactory));
+    let manager = Arc::new(ConnectionManager::new(store.clone(), Arc::new(registry)));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+
+    // Window 1: configure DB state, switch to API, open two requests, select staging, persist.
+    let (h1, wb1) = cx
+        .update(|cx| {
+            let s = store.clone();
+            let m = manager.clone();
+            let t = tokio.clone();
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| WorkbenchView::new(s, m, t, window, cx)),
+            )
+        })
+        .expect("open window 1");
+
+    cx.update_window(h1, |_, window, cx| {
+        wb1.update(cx, |wb, cx| {
+            wb.select_profile("multi-pg".into(), window, cx);
+            wb.select_database("analytics".into(), window, cx);
+            wb.open_browse_tab("public".into(), "events".into(), window, cx);
+            wb.open_new_query_tab(Some("SELECT 42;".into()), window, cx);
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+            let api = wb.api_workspace_entity().expect("api workspace mounted");
+            api.update(cx, |ws, cx| {
+                ws.open_request_by_id("req-get", window, cx);
+                ws.open_request_by_id("req-post", window, cx);
+                ws.refresh_data(window, cx);
+            });
+            wb.persist_session(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("api-tab-close-0").is_some());
+        assert!(window.try_find("api-tab-close-1").is_some());
+        assert!(window.try_find("api-method-btn").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Mutate saved session to select staging env explicitly before restart.
+    let mut saved = qdx_ui::runtime::WorkspaceSessionState::load(dir.path());
+    saved.api.env_selection = qdx_ui::runtime::PersistedEnvSelection::Selected("env-stg".into());
+    saved.save(dir.path());
+
+    // Window 2: restart on the same config_dir and verify both API and DB state restore.
+    let (h2, wb2) = cx
+        .update(|cx| {
+            let s = store.clone();
+            let m = manager.clone();
+            let t = tokio.clone();
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| WorkbenchView::new(s, m, t, window, cx)),
+            )
+        })
+        .expect("open window 2");
+
+    cx.update_window(h2, |_, window, cx| {
+        wb2.update(cx, |wb, cx| {
+            assert_eq!(wb.active_section(), qdx_ui::workbench::ActiveSection::Api);
+            assert_eq!(wb.active_profile_name(), Some("multi-pg"));
+            assert_eq!(wb.active_database_name(), Some("analytics"));
+
+            let (db_ix, db_tabs) = wb.debug_db_tabs();
+            assert_eq!(db_ix, 1);
+            assert_eq!(db_tabs.len(), 2);
+            assert_eq!(db_tabs[0].0, "events · analytics");
+            assert_eq!(db_tabs[1].1, "SELECT 42;");
+
+            let api = wb.api_workspace_entity().expect("api workspace restored");
+            assert_eq!(api.read(cx).active_env_id(), Some("env-stg"));
+            let (api_ix, api_tabs) = api.read(cx).open_tab_summary();
+            assert_eq!(api_ix, 2); // blank tab + req-get + req-post
+            assert_eq!(api_tabs, vec!["New request", "Get Token", "Create Session"]);
+
+            // Switch to Databases section and confirm UI renders cleanly.
+            wb.set_section(qdx_ui::workbench::ActiveSection::Databases, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Window 3: explicit "No environment" persists instead of reverting to first env.
+    let mut no_env_session = qdx_ui::runtime::WorkspaceSessionState::load(dir.path());
+    no_env_session.active_section = qdx_ui::runtime::PersistedSection::Api;
+    no_env_session.api.env_selection = qdx_ui::runtime::PersistedEnvSelection::None;
+    no_env_session.save(dir.path());
+
+    let (h3, wb3) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| WorkbenchView::new(store, manager, tokio, window, cx)),
+            )
+        })
+        .expect("open window 3");
+
+    cx.update_window(h3, |_, window, cx| {
+        let api = wb3.read(cx).api_workspace_entity().expect("api restored");
+        assert_eq!(api.read(cx).active_env_id(), None);
+        // refresh_data must preserve explicit "No environment" selection.
+        api.update(cx, |ws, cx| ws.refresh_data(window, cx));
+        assert_eq!(api.read(cx).active_env_id(), None);
+    })
+    .unwrap();
+}

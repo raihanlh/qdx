@@ -134,11 +134,14 @@ pub enum ApiCmd {
 pub enum ApiImportCmd {
     Postman {
         path: Option<PathBuf>,
+        /// Scan local Postman backups and exports without importing.
+        #[arg(long)]
+        discover: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long, value_enum, default_value_t = ConflictArg::KeepBoth)]
         conflict: ConflictArg,
-        /// Env var holding a Postman API key (`POSTMAN_API_KEY` or `QDX_POSTMAN_*`).
+        /// Env var holding a Postman API key (`POSTMAN_API_KEY` or `QDX_POSTMAN_*`; generate at https://web.postman.co/settings/me/api-keys).
         #[arg(long)]
         api_key_env: Option<String>,
         #[arg(long)]
@@ -162,6 +165,17 @@ pub enum ApiImportCmd {
     },
     Dir {
         path: PathBuf,
+        #[arg(long, value_enum, default_value_t = ConflictArg::KeepBoth)]
+        conflict: ConflictArg,
+    },
+    /// Import a `.env` (dotenv) file into a qdx environment (secrets stored in Vault).
+    #[command(visible_alias = "env")]
+    Dotenv {
+        path: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, value_enum, default_value_t = ConflictArg::KeepBoth)]
         conflict: ConflictArg,
     },
@@ -410,6 +424,11 @@ fn persist_bundle(
                     continue;
                 }
                 ConflictStrategy::Replace => {
+                    let was_pinned = api
+                        .get_collection(eid)
+                        .map(|c| c.pinned)
+                        .unwrap_or(false);
+                    tree.collection.pinned |= was_pinned;
                     api.delete_collection(eid).map_err(map_api_err)?;
                 }
                 ConflictStrategy::KeepBoth => {
@@ -504,27 +523,19 @@ fn build_vars(
             .get_environment_by_name(name)
             .map_err(map_api_err)?
             .ok_or_else(|| QdxError::Config(format!("environment '{name}' not found")))?;
-        let (hydrated, map) = api
-            .get_environment_with_secrets(&env.id)
+        let (hydrated, map, keys) = api
+            .resolve_environment_vars(&env.id)
             .map_err(map_api_err)?;
-        for v in &hydrated.variables {
-            if v.secret {
-                secret_keys.insert(v.key.clone());
-            }
-        }
+        secret_keys.extend(keys);
         environment = map;
         env_obj = Some(hydrated);
     }
     let mut globals = BTreeMap::new();
     if let Some(g) = api.get_globals().map_err(map_api_err)? {
-        let (hg, map) = api
-            .get_environment_with_secrets(&g.id)
+        let (_, map, keys) = api
+            .resolve_environment_vars(&g.id)
             .map_err(map_api_err)?;
-        for v in &hg.variables {
-            if v.secret {
-                secret_keys.insert(v.key.clone());
-            }
-        }
+        secret_keys.extend(keys);
         globals = map;
     }
     let mut collection = BTreeMap::new();
@@ -657,11 +668,33 @@ pub async fn run_api_cli_with_store<W: Write>(
         ApiCmd::Import { source } => match source {
             ApiImportCmd::Postman {
                 path,
+                discover,
                 dry_run,
                 conflict,
                 api_key_env,
                 workspace,
             } => {
+                if discover {
+                    let result = qdx_api::import::discover_postman_sources(path.as_deref());
+                    if result.sources.is_empty() {
+                        writeln!(stdout, "No local Postman data sources detected.")?;
+                    } else {
+                        for src in &result.sources {
+                            writeln!(
+                                stdout,
+                                "[{}] {} ({} B)  {}",
+                                src.kind.label(),
+                                sanitize_terminal_text(&src.label),
+                                src.size_bytes,
+                                sanitize_terminal_text(&src.path.display().to_string())
+                            )?;
+                        }
+                    }
+                    for note in &result.notes {
+                        writeln!(stdout, "Note: {}", sanitize_terminal_text(note))?;
+                    }
+                    return Ok(());
+                }
                 let mut bundle = if let Some(env_name) = api_key_env {
                     if !is_allowed_postman_env(&env_name) {
                         return Err(QdxError::Config(format!(
@@ -679,7 +712,7 @@ pub async fn run_api_cli_with_store<W: Write>(
                     parse_postman_path(&p).map_err(map_api_err)?
                 } else {
                     return Err(QdxError::Config(
-                        "specify a Postman JSON/.zip/folder path or --api-key-env".into(),
+                        "specify a Postman JSON/.zip/folder/LevelDB path, --discover, or --api-key-env".into(),
                     ));
                 };
                 let existing_cols: Vec<String> = api
@@ -804,6 +837,47 @@ pub async fn run_api_cli_with_store<W: Write>(
                     report.imported_requests,
                     report.imported_environments.len(),
                     path.display()
+                )?;
+                Ok(())
+            }
+            ApiImportCmd::Dotenv {
+                path,
+                name,
+                dry_run,
+                conflict,
+            } => {
+                let mut bundle = qdx_api::import::parse_dotenv_path(&path, name.as_deref())
+                    .map_err(map_api_err)?;
+                let existing_envs: Vec<String> = api
+                    .list_environments()
+                    .map_err(map_api_err)?
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect();
+                bundle.preview = build_preview(
+                    &path.display().to_string(),
+                    &bundle,
+                    &[],
+                    &existing_envs,
+                );
+                if dry_run {
+                    let var_count = bundle
+                        .environments
+                        .first()
+                        .map_or(0, |e| e.variables.len());
+                    writeln!(
+                        stdout,
+                        "Dry run: 1 environment ({var_count} vars, {} secrets -> Vault)",
+                        bundle.preview.secret_count
+                    )?;
+                    return Ok(());
+                }
+                let report = persist_bundle(api, bundle, conflict.into())?;
+                writeln!(
+                    stdout,
+                    "Imported {} environment(s), {} secret(s) -> Vault.",
+                    report.imported_environments.len(),
+                    report.secrets_stored
                 )?;
                 Ok(())
             }
@@ -1410,6 +1484,7 @@ mod tests {
                 action: ApiCmd::Import {
                     source: ApiImportCmd::Postman {
                         path: Some(col_path),
+                        discover: false,
                         dry_run: false,
                         conflict: ConflictArg::KeepBoth,
                         api_key_env: None,
@@ -1495,5 +1570,143 @@ mod tests {
         assert_eq!(report.secrets_stored, 0);
         assert!(secrets.get_secret("api:col:c-skip:token").unwrap().is_none());
         assert!(secrets.get_secret("api:env:e-skip:key").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn discover_flag_reports_backup_and_exports() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("backup-2026-12-28T01-00-00.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("demo.postman_collection.json"), "{}").unwrap();
+
+        let api = ApiStore::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+        let mut out = Vec::new();
+        run_api_cli_with_store(
+            ApiArgs {
+                action: ApiCmd::Import {
+                    source: ApiImportCmd::Postman {
+                        path: Some(dir.path().to_path_buf()),
+                        discover: true,
+                        dry_run: false,
+                        conflict: ConflictArg::KeepBoth,
+                        api_key_env: None,
+                        workspace: None,
+                    },
+                },
+            },
+            &api,
+            None,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("[Backup] backup-2026-12-28T01-00-00.json"), "{text}");
+        assert!(text.contains("[Export JSON] demo.postman_collection.json"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn import_dotenv_stores_secrets_in_vault_only() {
+        use qdx_core::SecretStore as _;
+        let dir = TempDir::new().unwrap();
+        let env_path = dir.path().join(".env.staging");
+        std::fs::write(&env_path, "BASE_URL=https://stg.example.com\nAPI_KEY=dotenv-secret-xyz\n")
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::new());
+        let api = ApiStore::open_in_memory(secrets.clone()).unwrap();
+        let mut out = Vec::new();
+        run_api_cli_with_store(
+            ApiArgs {
+                action: ApiCmd::Import {
+                    source: ApiImportCmd::Dotenv {
+                        path: env_path,
+                        name: None,
+                        dry_run: false,
+                        conflict: ConflictArg::KeepBoth,
+                    },
+                },
+            },
+            &api,
+            None,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Imported 1 environment(s), 1 secret(s) -> Vault."), "{text}");
+        assert!(!text.contains("dotenv-secret-xyz"));
+        let envs = api.list_environments().unwrap();
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].name, "Staging");
+        let serialized = serde_json::to_string(&envs[0]).unwrap();
+        assert!(!serialized.contains("dotenv-secret-xyz"));
+        let vref = envs[0]
+            .variables
+            .iter()
+            .find(|v| v.key == "API_KEY")
+            .and_then(|v| v.vault_ref.as_deref())
+            .unwrap();
+        assert!(secrets.get_secret(vref).unwrap().is_some());
+    }
+
+    #[test]
+    fn build_variable_context_resolves_plain_and_secret_env_and_globals() {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let api = ApiStore::open_in_memory(secrets).unwrap();
+
+        let dev = Environment {
+            id: "dev".into(),
+            name: "development".into(),
+            variables: vec![
+                qdx_api::model::EnvVariable::plain("webfront_auth_url", "auth.example.com"),
+                qdx_api::model::EnvVariable {
+                    key: "sso_token".into(),
+                    value: "env-secret-1".into(),
+                    enabled: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ],
+            ..Environment::default()
+        };
+        let globals = Environment {
+            id: "globals".into(),
+            name: "Globals".into(),
+            is_globals: true,
+            variables: vec![
+                qdx_api::model::EnvVariable::plain("global_host", "global.example.com"),
+                qdx_api::model::EnvVariable {
+                    key: "global_token".into(),
+                    value: "global-secret-2".into(),
+                    enabled: true,
+                    secret: true,
+                    ..Default::default()
+                },
+            ],
+            ..Environment::default()
+        };
+        api.upsert_environment(&dev).unwrap();
+        api.upsert_environment(&globals).unwrap();
+
+        let (_, vars) = build_vars(&api, Some("development"), None, &[]).unwrap();
+        assert_eq!(
+            vars.environment.get("webfront_auth_url").map(String::as_str),
+            Some("auth.example.com")
+        );
+        assert_eq!(
+            vars.environment.get("sso_token").map(String::as_str),
+            Some("env-secret-1")
+        );
+        assert_eq!(
+            vars.globals.get("global_host").map(String::as_str),
+            Some("global.example.com")
+        );
+        assert_eq!(
+            vars.globals.get("global_token").map(String::as_str),
+            Some("global-secret-2")
+        );
+        assert!(vars.secret_keys.contains("sso_token"));
+        assert!(vars.secret_keys.contains("global_token"));
+        assert!(!vars.secret_keys.contains("webfront_auth_url"));
     }
 }

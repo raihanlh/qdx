@@ -84,9 +84,27 @@ impl From<serde_yaml_ng::Error> for ApiError {
     }
 }
 
+pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    let mut depth = 0usize;
+    while let Some(cause) = source {
+        if depth >= 8 {
+            break;
+        }
+        let msg = cause.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        source = cause.source();
+        depth += 1;
+    }
+    parts.join(": ")
+}
+
 impl From<reqwest::Error> for ApiError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Http(err.to_string())
+        Self::Http(format_error_chain(&err))
     }
 }
 

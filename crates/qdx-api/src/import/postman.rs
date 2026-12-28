@@ -29,10 +29,19 @@ use crate::model::{
 pub const POSTMAN_API_BASE_URL: &str = "https://api.getpostman.com";
 
 /// Total HTTP timeout for Postman API requests.
-const POSTMAN_API_TIMEOUT_SECS: u64 = 30;
+const POSTMAN_API_TIMEOUT_SECS: u64 = 60;
 
 /// Connect timeout for Postman API requests.
-const POSTMAN_API_CONNECT_TIMEOUT_SECS: u64 = 10;
+const POSTMAN_API_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Maximum response bytes accepted per Postman API document (32 MiB).
+const POSTMAN_API_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum attempts per Postman API request on transient transport / 429 / 5xx errors.
+const POSTMAN_API_MAX_ATTEMPTS: usize = 3;
+
+/// Maximum concurrent detail fetches against the Postman API.
+const POSTMAN_API_CONCURRENCY: usize = 4;
 
 /// Node.js core modules that qdx's script sandbox cannot provide; `require(...)` calls
 /// referencing these emit import compatibility warnings.
@@ -180,10 +189,14 @@ pub fn parse_postman_zip(path: &Path) -> Result<ImportBundle> {
 }
 
 /// Parses a Postman import source at `path`: a `.zip` bulk export, a single `.json`
-/// file (collection, environment, or globals), or a directory containing Postman JSON
-/// files.
+/// file (collection, environment, globals, or `backup-*.json` dump), a LevelDB
+/// `*.indexeddb.leveldb` cache directory (best-effort, read-only), or a directory
+/// containing Postman JSON files.
 pub fn parse_postman_path(path: &Path) -> Result<ImportBundle> {
     if path.is_dir() {
+        if super::postman_local::is_leveldb_dir(path) {
+            return super::postman_local::parse_postman_leveldb_dir(path);
+        }
         let mut parts = BundleParts::default();
         parse_postman_directory(path, 0, &mut parts)?;
         if parts.collections.is_empty()
@@ -251,23 +264,44 @@ pub async fn fetch_postman_workspace_via_api(
     api_key: &SecretString,
     workspace_id: Option<&str>,
 ) -> Result<ImportBundle> {
+    if !POSTMAN_API_BASE_URL.starts_with("https://") {
+        return Err(ApiError::Import(
+            "Postman API access requires an https:// URL".into(),
+        ));
+    }
+    fetch_postman_workspace_from_base(POSTMAN_API_BASE_URL, api_key, workspace_id).await
+}
+
+fn is_valid_postman_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+async fn fetch_postman_workspace_from_base(
+    base_url: &str,
+    api_key: &SecretString,
+    workspace_id: Option<&str>,
+) -> Result<ImportBundle> {
+    use futures::StreamExt as _;
+
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
         .timeout(std::time::Duration::from_secs(POSTMAN_API_TIMEOUT_SECS))
         .connect_timeout(std::time::Duration::from_secs(
             POSTMAN_API_CONNECT_TIMEOUT_SECS,
         ))
+        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .tcp_keepalive(std::time::Duration::from_secs(15))
         .user_agent(concat!("qdx-import/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
     let workspace_suffix = match workspace_id {
         Some(id) => {
             // Workspace ids are opaque alphanumerics; reject anything that could alter the query.
-            if id.is_empty()
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
+            if !is_valid_postman_uid(id) {
                 return Err(ApiError::Import(
                     "workspace id contains characters outside [A-Za-z0-9_-]".into(),
                 ));
@@ -278,12 +312,16 @@ pub async fn fetch_postman_workspace_via_api(
     };
 
     let mut parts = BundleParts::default();
+    let mut first_item_err: Option<ApiError> = None;
 
-    // Collections list, then each collection document.
+    // Collections list, then fetch each collection document with bounded concurrency & retries.
     let list = fetch_postman_json(
         &client,
         api_key,
-        &format!("{POSTMAN_API_BASE_URL}/collections{}", workspace_suffix.as_deref().unwrap_or("")),
+        &format!(
+            "{base_url}/collections{}",
+            workspace_suffix.as_deref().unwrap_or("")
+        ),
     )
     .await?;
     let collection_refs = list
@@ -297,40 +335,80 @@ pub async fn fetch_postman_workspace_via_api(
             collection_refs.len()
         )));
     }
-    for reference in &collection_refs {
+
+    let mut col_tasks: Vec<(usize, String, String)> = Vec::new();
+    for (idx, reference) in collection_refs.iter().enumerate() {
+        let name = reference
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed collection")
+            .to_string();
         let Some(uid) = reference.get("uid").and_then(Value::as_str) else {
             parts.warnings.push(ImportCompatibilityWarning {
-                item_name: reference
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unnamed collection")
-                    .to_string(),
+                item_name: name,
                 message: "collection without a uid; skipped".into(),
             });
             continue;
         };
-        let detail = fetch_postman_json(
-            &client,
-            api_key,
-            &format!("{POSTMAN_API_BASE_URL}/collections/{uid}"),
-        )
-        .await?;
-        let Some(collection_doc) = detail.get("collection") else {
+        if !is_valid_postman_uid(uid) {
             parts.warnings.push(ImportCompatibilityWarning {
-                item_name: uid.to_string(),
-                message: "Postman API response did not contain a 'collection' document; skipped"
-                    .into(),
+                item_name: name,
+                message: "collection uid contains invalid characters; skipped".into(),
             });
             continue;
-        };
-        ingest_collection_doc(collection_doc, &mut parts);
+        }
+        col_tasks.push((idx, name, uid.to_string()));
     }
 
-    // Environments list, then each environment document.
+    let mut fetched_cols: Vec<(usize, String, String, Result<Value>)> =
+        futures::stream::iter(col_tasks.into_iter().map(|(idx, name, uid)| {
+            let client = client.clone();
+            let key = api_key.clone();
+            let url = format!("{base_url}/collections/{uid}");
+            async move {
+                let res = fetch_postman_json(&client, &key, &url).await;
+                (idx, name, uid, res)
+            }
+        }))
+        .buffer_unordered(POSTMAN_API_CONCURRENCY)
+        .collect()
+        .await;
+    fetched_cols.sort_by_key(|(idx, _, _, _)| *idx);
+
+    for (_, name, uid, result) in fetched_cols {
+        match result {
+            Ok(detail) => {
+                let Some(collection_doc) = detail.get("collection") else {
+                    parts.warnings.push(ImportCompatibilityWarning {
+                        item_name: name,
+                        message:
+                            "Postman API response did not contain a 'collection' document; skipped"
+                                .into(),
+                    });
+                    continue;
+                };
+                ingest_collection_doc(collection_doc, &mut parts);
+            }
+            Err(err) => {
+                parts.warnings.push(ImportCompatibilityWarning {
+                    item_name: format!("{name} ({uid})"),
+                    message: format!("skipped: {err}"),
+                });
+                if first_item_err.is_none() {
+                    first_item_err = Some(err);
+                }
+            }
+        }
+    }
+
+    // Environments list, then fetch each environment document with bounded concurrency & retries.
     let list = fetch_postman_json(
         &client,
         api_key,
-        &format!("{POSTMAN_API_BASE_URL}/environments{}", workspace_suffix.as_deref().unwrap_or("")),
+        &format!(
+            "{base_url}/environments{}",
+            workspace_suffix.as_deref().unwrap_or("")
+        ),
     )
     .await?;
     let environment_refs = list
@@ -344,33 +422,74 @@ pub async fn fetch_postman_workspace_via_api(
             environment_refs.len()
         )));
     }
-    for reference in &environment_refs {
+
+    let mut env_tasks: Vec<(usize, String, String)> = Vec::new();
+    for (idx, reference) in environment_refs.iter().enumerate() {
         let Some(uid) = reference.get("uid").and_then(Value::as_str) else {
             continue;
         };
-        let detail = fetch_postman_json(
-            &client,
-            api_key,
-            &format!("{POSTMAN_API_BASE_URL}/environments/{uid}"),
-        )
-        .await?;
-        // GET /environments/{uid} returns {"environment": {...}}; be lenient about the wrapper.
-        let environment_doc = detail.get("environment").unwrap_or(&detail);
-        if environment_doc.get("values").is_none() {
-            parts.warnings.push(ImportCompatibilityWarning {
-                item_name: reference
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(uid)
-                    .to_string(),
-                message: "Postman API environment response did not contain values; skipped".into(),
-            });
+        if !is_valid_postman_uid(uid) {
             continue;
         }
-        let (environment, secrets) =
-            parse_environment_document(environment_doc, "Imported environment", false);
-        parts.secrets.extend(secrets);
-        parts.environments.push(environment);
+        let name = reference
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(uid)
+            .to_string();
+        env_tasks.push((idx, name, uid.to_string()));
+    }
+
+    let mut fetched_envs: Vec<(usize, String, String, Result<Value>)> =
+        futures::stream::iter(env_tasks.into_iter().map(|(idx, name, uid)| {
+            let client = client.clone();
+            let key = api_key.clone();
+            let url = format!("{base_url}/environments/{uid}");
+            async move {
+                let res = fetch_postman_json(&client, &key, &url).await;
+                (idx, name, uid, res)
+            }
+        }))
+        .buffer_unordered(POSTMAN_API_CONCURRENCY)
+        .collect()
+        .await;
+    fetched_envs.sort_by_key(|(idx, _, _, _)| *idx);
+
+    for (_, name, uid, result) in fetched_envs {
+        match result {
+            Ok(detail) => {
+                // GET /environments/{uid} returns {"environment": {...}}; be lenient about the wrapper.
+                let environment_doc = detail.get("environment").unwrap_or(&detail);
+                if environment_doc.get("values").is_none() {
+                    parts.warnings.push(ImportCompatibilityWarning {
+                        item_name: name,
+                        message:
+                            "Postman API environment response did not contain values; skipped"
+                                .into(),
+                    });
+                    continue;
+                }
+                let (environment, secrets) =
+                    parse_environment_document(environment_doc, "Imported environment", false);
+                parts.secrets.extend(secrets);
+                parts.environments.push(environment);
+            }
+            Err(err) => {
+                parts.warnings.push(ImportCompatibilityWarning {
+                    item_name: format!("{name} ({uid})"),
+                    message: format!("skipped: {err}"),
+                });
+                if first_item_err.is_none() {
+                    first_item_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if parts.collections.is_empty()
+        && parts.environments.is_empty()
+        && let Some(err) = first_item_err
+    {
+        return Err(err);
     }
 
     // The Postman API has no globals endpoint; globals come only from archive exports.
@@ -381,14 +500,14 @@ pub async fn fetch_postman_workspace_via_api(
 // Bundle assembly
 // ---------------------------------------------------------------------------
 
-/// Accumulated import results shared by the zip, directory, and API flows.
+/// Accumulated import results shared by the zip, directory, backup, LevelDB, and API flows.
 #[derive(Default)]
-struct BundleParts {
-    collections: Vec<CollectionTree>,
-    environments: Vec<Environment>,
-    globals: Option<Environment>,
-    secrets: Vec<(String, SecretString)>,
-    warnings: Vec<ImportCompatibilityWarning>,
+pub(super) struct BundleParts {
+    pub(super) collections: Vec<CollectionTree>,
+    pub(super) environments: Vec<Environment>,
+    pub(super) globals: Option<Environment>,
+    pub(super) secrets: Vec<(String, SecretString)>,
+    pub(super) warnings: Vec<ImportCompatibilityWarning>,
     files_seen: usize,
 }
 
@@ -404,7 +523,7 @@ impl BundleParts {
     }
 
     /// Assembles the final [`ImportBundle`], folding accumulated warnings into the preview.
-    fn into_bundle(self, source_label: &str) -> ImportBundle {
+    pub(super) fn into_bundle(self, source_label: &str) -> ImportBundle {
         let mut bundle = ImportBundle {
             collections: self.collections,
             environments: self.environments,
@@ -500,16 +619,22 @@ fn ingest_json_file(file_name: &str, bytes: &[u8], parts: &mut BundleParts) {
         }
     };
 
-    match classify_postman_json(&doc, file_name) {
-        PostmanKind::Collection => ingest_collection_doc(&doc, parts),
+    ingest_json_value(file_name, &doc, parts);
+}
+
+/// Classifies and ingests an already-parsed JSON document into `parts`.
+pub(super) fn ingest_json_value(file_name: &str, doc: &Value, parts: &mut BundleParts) {
+    match classify_postman_json(doc, file_name) {
+        PostmanKind::Collection => ingest_collection_doc(doc, parts),
+        PostmanKind::BackupDump => ingest_backup_dump_doc(doc, parts),
         PostmanKind::Environment => {
             let (environment, secrets) =
-                parse_environment_document(&doc, file_stem(file_name), false);
+                parse_environment_document(doc, file_stem(file_name), false);
             parts.secrets.extend(secrets);
             parts.environments.push(environment);
         }
         PostmanKind::Globals => {
-            let (environment, secrets) = parse_environment_document(&doc, "Globals", true);
+            let (environment, secrets) = parse_environment_document(doc, "Globals", true);
             parts.secrets.extend(secrets);
             if parts.globals.replace(environment).is_some() {
                 push_warning(
@@ -527,6 +652,411 @@ fn ingest_json_file(file_name: &str, bytes: &[u8], parts: &mut BundleParts) {
             );
         }
     }
+}
+
+/// Ingests a Postman `backup-*.json` desktop dump containing `collections`,
+/// optional `environments`, and optional `globals`.
+fn ingest_backup_dump_doc(doc: &Value, parts: &mut BundleParts) {
+    if let Some(collections) = doc.get("collections").and_then(Value::as_array) {
+        for collection in collections {
+            if collection.get("info").is_some() && collection.get("item").is_some() {
+                ingest_collection_doc(collection, parts);
+            } else {
+                ingest_v1_collection_doc(collection, parts);
+            }
+        }
+    }
+
+    if let Some(environments) = doc.get("environments").and_then(Value::as_array) {
+        for env_doc in environments {
+            if env_doc.get("values").and_then(Value::as_array).is_some() {
+                let fallback = env_doc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Imported environment");
+                let (env, secrets) = parse_environment_document(env_doc, fallback, false);
+                parts.secrets.extend(secrets);
+                parts.environments.push(env);
+            }
+        }
+    }
+
+    if let Some(globals_val) = doc.get("globals") {
+        let wrapped = if globals_val.is_array() {
+            Some(serde_json::json!({ "name": "Globals", "values": globals_val }))
+        } else if globals_val.get("values").and_then(Value::as_array).is_some() {
+            Some(globals_val.clone())
+        } else {
+            None
+        };
+        if let Some(g_doc) = wrapped {
+            let (globals, secrets) = parse_environment_document(&g_doc, "Globals", true);
+            parts.secrets.extend(secrets);
+            if parts.globals.replace(globals).is_some() {
+                push_warning(
+                    &mut parts.warnings,
+                    "globals",
+                    "multiple globals blocks found; only the first was kept",
+                );
+            }
+        }
+    }
+}
+
+/// Parses a Postman v1 / desktop-backup collection object (`id`, `name`, `folders`,
+/// `requests`, `order`, `folders_order`, `variables`, `auth`, `events`).
+pub(super) fn ingest_v1_collection_doc(doc: &Value, parts: &mut BundleParts) {
+    if parts.collections.len() >= MAX_ZIP_ENTRIES {
+        let name = doc
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed collection");
+        push_warning(
+            &mut parts.warnings,
+            name,
+            format!("collection skipped: the {MAX_ZIP_ENTRIES} collection limit was reached"),
+        );
+        return;
+    }
+
+    let collection_id = Uuid::new_v4().to_string();
+    let name = doc
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Imported collection")
+        .to_string();
+    let description = doc
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let now = chrono::Utc::now();
+    let variables = parse_postman_variables(
+        doc.get("variables").or_else(|| doc.get("variable")),
+        &collection_id,
+        vault_key_collection_var,
+        &mut parts.secrets,
+    );
+    let auth = doc.get("auth").map_or(AuthConfig::NoAuth, |auth_val| {
+        parse_postman_auth(
+            auth_val,
+            "collection",
+            &collection_id,
+            &mut parts.secrets,
+            &mut parts.warnings,
+            &name,
+        )
+    });
+    let scripts = parse_postman_events(doc.get("events").or_else(|| doc.get("event")));
+    scan_script_compatibility(&name, &scripts, &mut parts.warnings);
+
+    // Map legacy folder & request IDs to fresh qdx IDs so parent references stay consistent.
+    let mut folder_id_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut request_folder_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut folder_parent_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let raw_folders = doc
+        .get("folders")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for rf in raw_folders {
+        if let Some(old_id) = rf.get("id").and_then(Value::as_str) {
+            folder_id_map.insert(old_id.to_string(), Uuid::new_v4().to_string());
+        }
+    }
+    for rf in raw_folders {
+        let Some(old_id) = rf.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(order) = rf.get("folders_order").and_then(Value::as_array) {
+            for child in order {
+                if let Some(cid) = child.as_str() {
+                    folder_parent_map.insert(cid.to_string(), old_id.to_string());
+                }
+            }
+        }
+        if let Some(parent_id) = rf
+            .get("folder")
+            .or_else(|| rf.get("parent"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            folder_parent_map
+                .entry(old_id.to_string())
+                .or_insert_with(|| parent_id.to_string());
+        }
+        if let Some(order) = rf.get("order").and_then(Value::as_array) {
+            for req_id in order {
+                if let Some(rid) = req_id.as_str() {
+                    request_folder_map.insert(rid.to_string(), old_id.to_string());
+                }
+            }
+        }
+    }
+
+    let mut folders = Vec::with_capacity(raw_folders.len());
+    for (idx, rf) in raw_folders.iter().enumerate() {
+        let old_id = rf.get("id").and_then(Value::as_str).unwrap_or("");
+        let fid = folder_id_map
+            .get(old_id)
+            .cloned()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let parent_folder_id = folder_parent_map
+            .get(old_id)
+            .and_then(|old_parent| folder_id_map.get(old_parent))
+            .cloned();
+        let fname = rf
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Folder")
+            .to_string();
+        let fdesc = rf
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let fauth = rf.get("auth").map_or(AuthConfig::Inherit, |a| {
+            parse_postman_auth(
+                a,
+                "folder",
+                &fid,
+                &mut parts.secrets,
+                &mut parts.warnings,
+                &fname,
+            )
+        });
+        let fscripts = parse_postman_events(rf.get("events").or_else(|| rf.get("event")));
+        scan_script_compatibility(&fname, &fscripts, &mut parts.warnings);
+        folders.push(Folder {
+            id: fid,
+            collection_id: collection_id.clone(),
+            parent_folder_id,
+            name: fname,
+            description: (!fdesc.is_empty()).then_some(fdesc),
+            auth: fauth,
+            scripts: fscripts,
+            sort_order: idx as i64,
+            updated_at: now,
+        });
+    }
+
+    let raw_requests = doc
+        .get("requests")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut requests = Vec::with_capacity(raw_requests.len());
+    for (idx, rr) in raw_requests.iter().enumerate() {
+        let old_rid = rr.get("id").and_then(Value::as_str).unwrap_or("");
+        let old_folder = rr
+            .get("folder")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| request_folder_map.get(old_rid).map(String::as_str));
+        let folder_id = old_folder.and_then(|of| folder_id_map.get(of)).cloned();
+
+        let rid = Uuid::new_v4().to_string();
+        let rname = rr
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Request")
+            .to_string();
+        let rdesc = rr
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let method = rr
+            .get("method")
+            .and_then(Value::as_str)
+            .map(HttpMethod::parse_lossy)
+            .unwrap_or(HttpMethod::Get);
+        let url = rr
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let headers = if let Some(arr) = rr.get("headerData").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .filter_map(|o| {
+                    let key = o.get("key").and_then(Value::as_str)?.to_string();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let value = o
+                        .get("value")
+                        .map(value_to_string)
+                        .unwrap_or_default();
+                    let enabled = o.get("enabled").and_then(Value::as_bool) != Some(false);
+                    Some(KeyValueRow {
+                        key,
+                        value,
+                        enabled,
+                        ..KeyValueRow::default()
+                    })
+                })
+                .collect()
+        } else if let Some(raw_headers) = rr.get("headers").and_then(Value::as_str) {
+            raw_headers
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("//") {
+                        return None;
+                    }
+                    let (k, v) = trimmed.split_once(':')?;
+                    Some(KeyValueRow::new(k.trim(), v.trim()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let params: Vec<KeyValueRow> = rr
+            .get("queryParams")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_object)
+                    .filter_map(|o| {
+                        let key = o.get("key").and_then(Value::as_str)?.to_string();
+                        if key.is_empty() {
+                            return None;
+                        }
+                        let value = o
+                            .get("value")
+                            .map(value_to_string)
+                            .unwrap_or_default();
+                        let enabled = o.get("enabled").and_then(Value::as_bool) != Some(false);
+                        Some(KeyValueRow {
+                            key,
+                            value,
+                            enabled,
+                            ..KeyValueRow::default()
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let data_mode = rr.get("dataMode").and_then(Value::as_str).unwrap_or("");
+        let body = match data_mode {
+            "raw" => {
+                let content = rr
+                    .get("rawModeData")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let language = if content.trim_start().starts_with('{')
+                    || content.trim_start().starts_with('[')
+                {
+                    RawBodyLanguage::Json
+                } else {
+                    RawBodyLanguage::Text
+                };
+                if content.is_empty() {
+                    BodySpec::None
+                } else {
+                    BodySpec::Raw { content, language }
+                }
+            }
+            "urlencoded" | "params" => {
+                let items: Vec<KeyValueRow> = rr
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_object)
+                            .filter_map(|o| {
+                                let key = o.get("key").and_then(Value::as_str)?.to_string();
+                                let value = o
+                                    .get("value")
+                                    .map(value_to_string)
+                                    .unwrap_or_default();
+                                let enabled =
+                                    o.get("enabled").and_then(Value::as_bool) != Some(false);
+                                Some(KeyValueRow {
+                                    key,
+                                    value,
+                                    enabled,
+                                    ..KeyValueRow::default()
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if data_mode == "params" {
+                    BodySpec::MultipartFormData { items }
+                } else {
+                    BodySpec::FormUrlEncoded { items }
+                }
+            }
+            _ => BodySpec::None,
+        };
+
+        let rauth = rr.get("auth").map_or(AuthConfig::Inherit, |a| {
+            parse_postman_auth(
+                a,
+                "request",
+                &rid,
+                &mut parts.secrets,
+                &mut parts.warnings,
+                &rname,
+            )
+        });
+
+        let mut rscripts = parse_postman_events(rr.get("events").or_else(|| rr.get("event")));
+        if let Some(pre) = rr.get("preRequestScript").and_then(Value::as_str) {
+            append_script(&mut rscripts.pre_request, pre);
+        }
+        if let Some(tests) = rr.get("tests").and_then(Value::as_str) {
+            append_script(&mut rscripts.post_response, tests);
+        }
+        scan_script_compatibility(&rname, &rscripts, &mut parts.warnings);
+
+        requests.push(ApiRequestSpec {
+            id: rid,
+            collection_id: collection_id.clone(),
+            folder_id,
+            name: rname,
+            description: (!rdesc.is_empty()).then_some(rdesc),
+            protocol: ProtocolKind::Http,
+            method,
+            url,
+            params,
+            headers,
+            auth: rauth,
+            body,
+            scripts: rscripts,
+            settings: RequestSettings::default(),
+            sort_order: idx as i64,
+            ..ApiRequestSpec::default()
+        });
+    }
+
+    parts.collections.push(CollectionTree {
+        collection: Collection {
+            id: collection_id,
+            name,
+            description: (!description.is_empty()).then_some(description),
+            auth,
+            variables,
+            scripts,
+            sort_order: 0,
+            pinned: false,
+            updated_at: now,
+        },
+        folders,
+        requests,
+    });
 }
 
 /// Parses and stores one collection document inside a bundle flow.
@@ -561,17 +1091,22 @@ fn file_stem(file_name: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostmanKind {
     Collection,
+    BackupDump,
     Environment,
     Globals,
     Unknown,
 }
 
-/// Classifies a parsed JSON document as a Postman collection, environment, or globals.
+/// Classifies a parsed JSON document as a Postman collection, desktop backup dump,
+/// environment, or globals.
 fn classify_postman_json(doc: &Value, file_name: &str) -> PostmanKind {
     let has_item = doc.get("item").is_some();
     let has_info = doc.get("info").is_some();
     if has_info && has_item {
         return PostmanKind::Collection;
+    }
+    if doc.get("collections").is_some_and(Value::is_array) {
+        return PostmanKind::BackupDump;
     }
     let is_values = doc
         .get("values")
@@ -1885,7 +2420,7 @@ fn sanitized_id(raw: Option<&str>) -> String {
     }
 }
 
-fn push_warning(
+pub(super) fn push_warning(
     warnings: &mut Vec<ImportCompatibilityWarning>,
     item_name: &str,
     message: impl Into<String>,
@@ -1904,31 +2439,93 @@ fn push_warning(
 // ---------------------------------------------------------------------------
 
 /// GETs one JSON document from the Postman API with bounded response size.
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.min(5))
+}
+
 async fn fetch_postman_json(
     client: &reqwest::Client,
     api_key: &SecretString,
     url: &str,
 ) -> Result<Value> {
-    if !url.starts_with("https://") {
+    let allowed = url.starts_with("https://")
+        || (cfg!(test) && url.starts_with("http://127.0.0.1:"));
+    if !allowed {
         return Err(ApiError::Import(
             "Postman API access requires an https:// URL".into(),
         ));
     }
-    let response = client
-        .get(url)
-        .header("X-Api-Key", api_key.expose())
-        .send()
-        .await?;
-    let status = response.status();
-    if !status.is_success() {
-        // Never include the API key (or auth headers) in error text.
-        return Err(ApiError::Import(format!(
-            "Postman API returned {status} for {url}"
-        )));
+
+    let mut last_err: Option<ApiError> = None;
+    for attempt in 0..POSTMAN_API_MAX_ATTEMPTS {
+        let send_res = client
+            .get(url)
+            .header("X-Api-Key", api_key.expose())
+            .send()
+            .await;
+        let response = match send_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_err = Some(ApiError::from(err));
+                if attempt + 1 < POSTMAN_API_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        300 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            let wait_secs = parse_retry_after_secs(response.headers());
+            last_err = Some(ApiError::Import(format!(
+                "Postman API returned {status} for {url}"
+            )));
+            if attempt + 1 < POSTMAN_API_MAX_ATTEMPTS {
+                let delay = wait_secs
+                    .map(std::time::Duration::from_secs)
+                    .unwrap_or_else(|| {
+                        std::time::Duration::from_millis(300 * (attempt as u64 + 1))
+                    });
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break;
+        }
+        if !status.is_success() {
+            // Never include the API key (or auth headers) in error text.
+            return Err(ApiError::Import(format!(
+                "Postman API returned {status} for {url}"
+            )));
+        }
+
+        let bytes = match read_response_bounded(response, POSTMAN_API_MAX_RESPONSE_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                // Retry transient body-stream drops, not size-limit violations.
+                if matches!(err, ApiError::Http(_)) && attempt + 1 < POSTMAN_API_MAX_ATTEMPTS {
+                    last_err = Some(err);
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        300 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        return serde_json::from_slice(&bytes)
+            .map_err(|err| ApiError::Import(format!("Postman API returned invalid JSON: {err}")));
     }
-    let bytes = read_response_bounded(response, MAX_ZIP_ENTRY_BYTES).await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|err| ApiError::Import(format!("Postman API returned invalid JSON: {err}")))
+
+    Err(last_err.unwrap_or_else(|| ApiError::Http(format!("failed fetching {url}"))))
 }
 
 /// Streams a response body with a hard size cap.
@@ -2625,6 +3222,167 @@ mod tests {
         assert_eq!(
             crate::model::vault_key_env_var("e1", "token"),
             "api:env:e1:token"
+        );
+    }
+
+    #[test]
+    fn parses_backup_dump_v1_collection_folders_env_globals_and_extracts_secrets() {
+        let dump = serde_json::json!({
+            "version": 1,
+            "collections": [{
+                "id": "col-old-1",
+                "name": "Legacy Dump API",
+                "description": "from backup-*.json",
+                "folders": [{
+                    "id": "fol-old-1",
+                    "name": "Auth Folder",
+                    "order": ["req-old-1"]
+                }],
+                "requests": [{
+                    "id": "req-old-1",
+                    "name": "Create Token",
+                    "method": "POST",
+                    "url": "https://api.example.com/v1/token",
+                    "headers": "Content-Type: application/json\nX-Trace: 1",
+                    "dataMode": "raw",
+                    "rawModeData": "{\"grant\":\"client_credentials\"}",
+                    "preRequestScript": "console.log('pre');",
+                    "tests": "pm.test('ok', () => true);",
+                    "auth": {
+                        "type": "bearer",
+                        "bearer": [{ "key": "token", "value": "dump-bearer-secret" }]
+                    }
+                }],
+                "variables": [{ "key": "api_secret", "value": "col-secret-1", "type": "secret" }]
+            }],
+            "environments": [{
+                "name": "Staging",
+                "values": [
+                    { "key": "base_url", "value": "https://staging.example.com", "enabled": true },
+                    { "key": "token", "value": "env-secret-1", "type": "secret", "enabled": true }
+                ]
+            }],
+            "globals": [
+                { "key": "region", "value": "ap-southeast-1", "enabled": true }
+            ]
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("backup-2026-12-28T08-00-00.json");
+        std::fs::write(&path, serde_json::to_string(&dump).unwrap()).unwrap();
+
+        let bundle = parse_postman_path(&path).unwrap();
+        assert_eq!(bundle.collections.len(), 1);
+        let tree = &bundle.collections[0];
+        assert_eq!(tree.collection.name, "Legacy Dump API");
+        assert_eq!(tree.folders.len(), 1);
+        assert_eq!(tree.requests.len(), 1);
+        assert_eq!(tree.requests[0].folder_id.as_deref(), Some(tree.folders[0].id.as_str()));
+        assert_eq!(tree.requests[0].method, HttpMethod::Post);
+        assert_eq!(tree.requests[0].headers.len(), 2);
+        assert!(tree.requests[0].scripts.pre_request.contains("console.log('pre')"));
+        assert!(tree.requests[0].scripts.post_response.contains("pm.test('ok'"));
+        assert_eq!(bundle.environments.len(), 1);
+        assert!(bundle.globals.is_some());
+        assert_eq!(bundle.extracted_secrets.len(), 3);
+        let json_repr = serde_json::to_string(&tree.requests[0]).unwrap();
+        assert!(!json_repr.contains("dump-bearer-secret"));
+    }
+
+    #[tokio::test]
+    async fn postman_api_fetch_retries_429_and_survives_single_403_collection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_srv = retry_hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/collections",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "collections": [
+                            { "uid": "col-retry", "name": "Retry API" },
+                            { "uid": "col-forbidden", "name": "Forbidden API" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/collections/col-retry",
+                axum::routing::get(move || {
+                    let hits = retry_hits_srv.clone();
+                    async move {
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let mut headers = axum::http::HeaderMap::new();
+                            headers.insert("retry-after", "0".parse().unwrap());
+                            (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                headers,
+                                String::new(),
+                            )
+                        } else {
+                            let body = serde_json::json!({
+                                "collection": {
+                                    "info": { "name": "Retry API", "_postman_id": "r1" },
+                                    "variable": [{ "key": "api_secret", "value": "sec-api", "type": "secret" }],
+                                    "item": [{ "name": "Ping", "request": { "method": "GET", "url": "https://api.example.com/ping" } }]
+                                }
+                            })
+                            .to_string();
+                            (axum::http::StatusCode::OK, axum::http::HeaderMap::new(), body)
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/collections/col-forbidden",
+                axum::routing::get(|| async { (axum::http::StatusCode::FORBIDDEN, "nope") }),
+            )
+            .route(
+                "/environments",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "environments": [{ "uid": "env-1", "name": "Staging" }]
+                    }))
+                }),
+            )
+            .route(
+                "/environments/env-1",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "environment": {
+                            "name": "Staging",
+                            "values": [{ "key": "token", "value": "env-tok", "type": "secret", "enabled": true }]
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let key = SecretString::new("PMAK-test");
+        let bundle =
+            fetch_postman_workspace_from_base(&format!("http://{addr}"), &key, None)
+                .await
+                .unwrap();
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(bundle.collections.len(), 1);
+        assert_eq!(bundle.collections[0].collection.name, "Retry API");
+        assert_eq!(bundle.environments.len(), 1);
+        assert_eq!(bundle.extracted_secrets.len(), 2);
+        assert!(
+            bundle
+                .preview
+                .compatibility_warnings
+                .iter()
+                .any(|w| w.item_name.contains("col-forbidden") && w.message.contains("403")),
+            "expected warning for 403 collection: {:?}",
+            bundle.preview.compatibility_warnings
         );
     }
 

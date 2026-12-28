@@ -43,6 +43,14 @@ const FORM_URLENCODED_SET: &AsciiSet = &NON_ALPHANUMERIC
 /// Upper cap for a single connect phase regardless of `timeout_ms`.
 const MAX_CONNECT_TIMEOUT_MS: u64 = 15_000;
 
+/// Shorter than common ALB/Nginx/VPN idle timeouts (60 s) so pooled sockets
+/// are retired proactively before the peer silently drops them.
+const POOL_IDLE_TIMEOUT_SECS: u64 = 15;
+const TCP_KEEPALIVE_SECS: u64 = 15;
+const HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 15;
+const HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_USER_AGENT: &str = concat!("qdx/", env!("CARGO_PKG_VERSION"));
+
 /// Header names stripped on cross-origin redirects (matched case-insensitively).
 const CROSS_ORIGIN_STRIPPED_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 
@@ -272,13 +280,33 @@ impl ClientKey {
 /// [`ApiError::Validation`] when cert/key settings are incomplete,
 /// [`ApiError::Http`] when `reqwest` rejects the configuration.
 pub fn build_client_for_settings(settings: &RequestSettings) -> Result<reqwest::Client> {
+    build_client_for_settings_inner(settings, false)
+}
+
+fn build_client_for_settings_inner(
+    settings: &RequestSettings,
+    http1_only: bool,
+) -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_millis(settings.timeout_ms.max(1)))
         .connect_timeout(Duration::from_millis(
             settings.timeout_ms.clamp(1, MAX_CONNECT_TIMEOUT_MS),
         ))
         // Redirects are followed manually for credential stripping.
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
+        .tcp_keepalive(Duration::from_secs(TCP_KEEPALIVE_SECS));
+
+    if http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder
+            .http2_keep_alive_interval(Some(Duration::from_secs(HTTP2_KEEPALIVE_INTERVAL_SECS)))
+            .http2_keep_alive_timeout(Duration::from_secs(HTTP2_KEEPALIVE_TIMEOUT_SECS))
+            .http2_keep_alive_while_idle(true);
+    }
 
     // TLS verification is ON unless explicitly disabled by the user setting.
     if !settings.verify_tls {
@@ -575,6 +603,13 @@ impl HttpExecutor {
         Ok(client)
     }
 
+    fn evict_client(&self, settings: &RequestSettings) {
+        let key = ClientKey::from_settings(settings);
+        if let Ok(mut guard) = self.clients.lock() {
+            guard.remove(&key);
+        }
+    }
+
     /// Executes an interpolated, auth-signed request with phase timing,
     /// redirect-safe credential stripping, cookie handling, and a streamed
     /// response capped at `min(settings.max_response_bytes, MAX_RESPONSE_BYTES)`.
@@ -592,8 +627,55 @@ impl HttpExecutor {
         secrets: &dyn SecretStore,
     ) -> Result<ApiResponse> {
         let client = self.client_for(&req.settings)?;
-        execute_with_client(&client, req, effective_auth, vars, cookies, secrets).await
+        execute_with_client(&client, Some(self), req, effective_auth, vars, cookies, secrets).await
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportRetry {
+    None,
+    FreshClient { http1_only: bool },
+}
+
+fn classify_transport_retry(err: &reqwest::Error, method: &HttpMethod) -> TransportRetry {
+    if err.is_builder() || err.is_timeout() || err.is_redirect() || err.is_decode() {
+        return TransportRetry::None;
+    }
+    let chain = crate::error::format_error_chain(err).to_ascii_lowercase();
+    const NON_RETRYABLE_SUBSTRINGS: &[&str] = &[
+        "certificate",
+        "unknown issuer",
+        "invalid peer",
+        "self-signed",
+        "handshake",
+        "dns error",
+        "failed to lookup address",
+        "nodename nor servname",
+        "name or service not known",
+        "no such host",
+    ];
+    if NON_RETRYABLE_SUBSTRINGS.iter().any(|pat| chain.contains(pat)) {
+        return TransportRetry::None;
+    }
+
+    let is_h2 = chain.contains("http2")
+        || chain.contains("h2")
+        || chain.contains("goaway")
+        || chain.contains("refused_stream")
+        || chain.contains("protocol error");
+    let pre_write = err.is_connect() || chain.contains("refused_stream");
+    let is_safe_method = matches!(
+        method,
+        HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
+    );
+
+    if pre_write {
+        return TransportRetry::FreshClient { http1_only: is_h2 };
+    }
+    if is_safe_method && err.is_request() {
+        return TransportRetry::FreshClient { http1_only: true };
+    }
+    TransportRetry::None
 }
 
 /// Redacts every secret value found in `message` before it can reach a log,
@@ -612,6 +694,7 @@ fn display_url(url: &Url) -> String {
 
 async fn execute_with_client(
     client: &reqwest::Client,
+    executor: Option<&HttpExecutor>,
     req: &ApiRequestSpec,
     effective_auth: &AuthConfig,
     vars: &VariableContext,
@@ -668,6 +751,12 @@ async fn execute_with_client(
     }
     let mut working_headers = spec_headers;
     working_headers.extend(injection.headers);
+    if !working_headers
+        .iter()
+        .any(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+    {
+        working_headers.push(("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string()));
+    }
     // Multipart boundaries are generated per request; a manual content-type
     // header would break them.
     if matches!(body, PreparedBody::Multipart(_)) {
@@ -709,11 +798,13 @@ async fn execute_with_client(
 
     let response;
     let mut ttfb_ms: u64 = 0;
+    let mut active_client = client.clone();
+    let mut transport_retried = false;
     loop {
         let method_str = method.as_str().to_string();
         let parsed_method = reqwest::Method::from_str(&method_str)
             .map_err(|_| ApiError::Validation(format!("invalid HTTP method '{method_str}'")))?;
-        let mut request = client.request(parsed_method, current_url.clone());
+        let mut request = active_client.request(parsed_method, current_url.clone());
 
         let mut send_headers = working_headers.clone();
         if cross_origin_strip {
@@ -757,9 +848,29 @@ async fn execute_with_client(
             }
         }
 
-        let sent = request.send().await.map_err(|err| {
-            ApiError::Http(redact_message(&err.to_string(), vars))
-        })?;
+        let sent = match request.send().await {
+            Ok(sent) => sent,
+            Err(err) => {
+                if !transport_retried
+                    && started.elapsed() < Duration::from_millis(settings.timeout_ms.max(1))
+                    && let TransportRetry::FreshClient { http1_only } =
+                        classify_transport_retry(&err, &method)
+                {
+                    if let Some(exec) = executor {
+                        exec.evict_client(settings);
+                    }
+                    if let Ok(fresh) = build_client_for_settings_inner(settings, http1_only) {
+                        active_client = fresh;
+                        transport_retried = true;
+                        continue;
+                    }
+                }
+                return Err(ApiError::Http(redact_message(
+                    &crate::error::format_error_chain(&err),
+                    vars,
+                )));
+            }
+        };
         if ttfb_ms == 0 {
             ttfb_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
@@ -886,7 +997,12 @@ async fn execute_with_client(
     let mut truncated = false;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| ApiError::Http(redact_message(&err.to_string(), vars)))?;
+        let chunk = chunk.map_err(|err| {
+            ApiError::Http(redact_message(
+                &crate::error::format_error_chain(&err),
+                vars,
+            ))
+        })?;
         if body_bytes.len() + chunk.len() > effective_max_bytes {
             let remaining = effective_max_bytes - body_bytes.len();
             body_bytes.extend_from_slice(&chunk[..remaining]);
@@ -1876,6 +1992,203 @@ mod tests {
         assert!(
             parse_set_cookie("sid=evil; Domain=localhost", &ip_origin).is_none(),
             "IP origin must reject mismatched domain"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_retries_once_on_stale_keepalive_connection_and_succeeds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                if n == 0 {
+                    // First connection responds cleanly with keep-alive, then
+                    // drops abruptly when the client tries to reuse it.
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut buf).await;
+                    drop(socket);
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered",
+                        )
+                        .await;
+                    let _ = socket.flush().await;
+                    break;
+                }
+            }
+        });
+
+        let executor = HttpExecutor::new();
+        let vars = var_ctx();
+        let store = qdx_core::MemorySecretStore::new();
+        let req = spec(format!("http://{addr}/ping"));
+
+        let r1 = executor
+            .execute(&req, &AuthConfig::NoAuth, &vars, &[], &store)
+            .await
+            .unwrap();
+        assert_eq!(r1.body_text, "ok");
+
+        let r2 = executor
+            .execute(&req, &AuthConfig::NoAuth, &vars, &[], &store)
+            .await
+            .unwrap();
+        assert_eq!(r2.body_text, "recovered");
+        assert!(accepts.load(Ordering::SeqCst) >= 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_does_not_retry_after_server_drops_mid_response() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                drop(socket);
+            }
+        });
+
+        let executor = HttpExecutor::new();
+        let vars = var_ctx();
+        let store = qdx_core::MemorySecretStore::new();
+        let mut req = spec(format!("http://{addr}/submit"));
+        req.method = HttpMethod::Post;
+        req.body = BodySpec::Raw {
+            content: r#"{"hello":"world"}"#.into(),
+            language: RawBodyLanguage::Json,
+        };
+
+        let err = executor
+            .execute(&req, &AuthConfig::NoAuth, &vars, &[], &store)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "POST must not be retried after request bytes were sent"
+        );
+        assert!(
+            msg.len() > "http error: error sending request for url ()".len(),
+            "expected error source chain in: {msg}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn default_user_agent_is_sent_and_respects_explicit_override() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let ua = req_text
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("user-agent")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ua}",
+                    ua.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let executor = HttpExecutor::new();
+        let vars = var_ctx();
+        let store = qdx_core::MemorySecretStore::new();
+
+        let r1 = executor
+            .execute(&spec(format!("http://{addr}/ua")), &AuthConfig::NoAuth, &vars, &[], &store)
+            .await
+            .unwrap();
+        assert!(r1.body_text.starts_with("qdx/"), "got {:?}", r1.body_text);
+
+        let mut custom = spec(format!("http://{addr}/ua"));
+        custom
+            .headers
+            .push(KeyValueRow::new("User-Agent", "CustomAgent/1.0"));
+        let r2 = executor
+            .execute(&custom, &AuthConfig::NoAuth, &vars, &[], &store)
+            .await
+            .unwrap();
+        assert_eq!(r2.body_text, "CustomAgent/1.0");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn http_error_chain_includes_cause_and_redacts_secrets() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let executor = HttpExecutor::new();
+        let mut vars = var_ctx();
+        vars.environment
+            .insert("secret_tok".into(), "super-secret-xyz".into());
+        vars.secret_keys.insert("secret_tok".into());
+        let req = spec(format!("http://{addr}/fail?token={{{{secret_tok}}}}"));
+
+        let err = executor
+            .execute(&req, &AuthConfig::NoAuth, &vars, &[], &qdx_core::MemorySecretStore::new())
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("super-secret-xyz"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            lower.contains("connect") || lower.contains("refused") || lower.contains("reset"),
+            "expected underlying cause in error chain: {rendered}"
         );
     }
 }

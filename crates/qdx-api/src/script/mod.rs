@@ -776,7 +776,12 @@ fn run_subrequest(
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
             .build()
-            .map_err(|err| format!("pm.sendRequest failed to build http client: {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "pm.sendRequest failed to build http client: {}",
+                    crate::error::format_error_chain(&err)
+                )
+            })?;
 
         let mut request = client.request(method, url);
         let mut forwarded = 0usize;
@@ -802,7 +807,12 @@ fn run_subrequest(
         let response = request
             .send()
             .await
-            .map_err(|err| format!("pm.sendRequest failed: {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "pm.sendRequest failed: {}",
+                    crate::error::format_error_chain(&err)
+                )
+            })?;
 
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or("").to_string();
@@ -828,7 +838,12 @@ fn run_subrequest(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|err| format!("pm.sendRequest body read failed: {err}"))?
+            .map_err(|err| {
+                format!(
+                    "pm.sendRequest body read failed: {}",
+                    crate::error::format_error_chain(&err)
+                )
+            })?
         {
             if body_bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(format!(

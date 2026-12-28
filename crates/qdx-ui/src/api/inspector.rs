@@ -6,20 +6,37 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
     tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Window, div, prelude::FluentBuilder as _,
+    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _,
 };
 use qdx_api::codegen::generate_snippet;
-use qdx_api::model::{ApiRequestSpec, ApiResponse, AuthConfig, CodegenLanguage};
+use qdx_api::model::{
+    ApiRequestSpec, ApiResponse, AuthConfig, BodySpec, CodegenLanguage, VariableScope,
+};
 use qdx_api::vars::{SECRET_MASK, VariableContext};
 
+use crate::api::request_pane::VariableWriteScope;
 use crate::api::tabular_nums;
 use crate::results_grid::render_empty_state;
+use crate::syntax::qdx_highlighter_factory;
+
+#[derive(Debug, Clone)]
+pub enum ApiInspectorEvent {
+    UpdateVariable {
+        key: String,
+        value: String,
+        scope: VariableWriteScope,
+        secret: bool,
+    },
+    UiPrefsChanged,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum InspectorTab {
@@ -38,13 +55,39 @@ pub struct ApiInspectorView {
     vars: VariableContext,
     response: Option<ApiResponse>,
     code_lang: CodegenLanguage,
+    code_editor: Entity<EditorState>,
+    code_soft_wrap: bool,
+    cached_snippet: String,
     mask_secrets: bool,
     revealed_keys: BTreeSet<String>,
     copied_recently: bool,
+    has_active_env: bool,
+    has_collection: bool,
+    editing_var: Option<(String, VariableWriteScope, bool)>,
+    edit_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
 }
 
+impl EventEmitter<ApiInspectorEvent> for ApiInspectorView {}
+
 impl ApiInspectorView {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hl_factory = qdx_highlighter_factory();
+        let code_editor = cx.new(|cx| {
+            let mut s = EditorState::new(window, cx)
+                .line_number(false)
+                .soft_wrap(true);
+            s.set_highlighter_factory(hl_factory, cx);
+            s.set_highlighter("shell", cx);
+            s
+        });
+        let edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter value…"));
+        let edit_sub = cx.subscribe_in(&edit_input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_var_edit(cx);
+            }
+        });
         Self {
             active_tab: InspectorTab::Variables,
             request: None,
@@ -52,10 +95,119 @@ impl ApiInspectorView {
             vars: VariableContext::default(),
             response: None,
             code_lang: CodegenLanguage::Curl,
+            code_editor,
+            code_soft_wrap: true,
+            cached_snippet: String::new(),
             mask_secrets: true,
             revealed_keys: BTreeSet::new(),
             copied_recently: false,
+            has_active_env: false,
+            has_collection: false,
+            editing_var: None,
+            edit_input,
+            _subscriptions: vec![edit_sub],
         }
+    }
+
+    pub fn set_scope_availability(&mut self, has_active_env: bool, has_collection: bool) {
+        self.has_active_env = has_active_env;
+        self.has_collection = has_collection;
+    }
+
+    pub fn show_variables_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = InspectorTab::Variables;
+        cx.emit(ApiInspectorEvent::UiPrefsChanged);
+        cx.notify();
+    }
+
+    pub fn restore_ui_prefs(
+        &mut self,
+        inspector_tab: &str,
+        code_lang: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = match inspector_tab {
+            "code" => InspectorTab::Code,
+            "timing" => InspectorTab::Timing,
+            _ => InspectorTab::Variables,
+        };
+        self.code_lang = match code_lang {
+            "httpie" => CodegenLanguage::Httpie,
+            "fetch" => CodegenLanguage::JsFetch,
+            "reqwest" => CodegenLanguage::RustReqwest,
+            "go" => CodegenLanguage::GoNetHttp,
+            "python" => CodegenLanguage::PythonRequests,
+            _ => CodegenLanguage::Curl,
+        };
+        self.sync_code_editor(window, cx);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn ui_prefs(&self) -> (&'static str, &'static str) {
+        let tab = match self.active_tab {
+            InspectorTab::Variables => "variables",
+            InspectorTab::Code => "code",
+            InspectorTab::Timing => "timing",
+        };
+        let lang = match self.code_lang {
+            CodegenLanguage::Curl => "curl",
+            CodegenLanguage::Httpie => "httpie",
+            CodegenLanguage::JsFetch => "fetch",
+            CodegenLanguage::RustReqwest => "reqwest",
+            CodegenLanguage::GoNetHttp => "go",
+            CodegenLanguage::PythonRequests => "python",
+        };
+        (tab, lang)
+    }
+
+    fn default_write_scope(&self, scope: VariableScope) -> VariableWriteScope {
+        match scope {
+            VariableScope::Environment => VariableWriteScope::Environment,
+            VariableScope::Collection => VariableWriteScope::Collection,
+            VariableScope::Globals => VariableWriteScope::Global,
+            _ => {
+                if self.has_active_env {
+                    VariableWriteScope::Environment
+                } else if self.has_collection {
+                    VariableWriteScope::Collection
+                } else {
+                    VariableWriteScope::Global
+                }
+            }
+        }
+    }
+
+    fn start_var_edit(
+        &mut self,
+        key: String,
+        scope: VariableWriteScope,
+        is_secret: bool,
+        current_value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_input.update(cx, |input, cx| {
+            input.set_masked(is_secret, window, cx);
+            input.set_value(current_value, window, cx);
+        });
+        self.editing_var = Some((key, scope, is_secret));
+        cx.notify();
+    }
+
+    fn commit_var_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((key, scope, secret)) = self.editing_var.take() else {
+            return;
+        };
+        let value = self.edit_input.read(cx).value().to_string();
+        cx.emit(ApiInspectorEvent::UpdateVariable {
+            key,
+            value,
+            scope,
+            secret,
+        });
+        cx.notify();
     }
 
     pub fn update_context(
@@ -64,6 +216,7 @@ impl ApiInspectorView {
         effective_auth: AuthConfig,
         vars: VariableContext,
         response: Option<ApiResponse>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.request = request;
@@ -71,7 +224,42 @@ impl ApiInspectorView {
         self.vars = vars;
         self.response = response;
         self.copied_recently = false;
+        self.sync_code_editor(window, cx);
         cx.notify();
+    }
+
+    fn sync_code_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(req) = &self.request else {
+            if !self.cached_snippet.is_empty() {
+                self.cached_snippet.clear();
+                self.code_editor
+                    .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            }
+            return;
+        };
+        let snippet = generate_snippet(
+            req,
+            &self.effective_auth,
+            &self.vars,
+            self.code_lang,
+            self.mask_secrets,
+        );
+        let hl_lang = match self.code_lang {
+            CodegenLanguage::Curl | CodegenLanguage::Httpie => "shell",
+            CodegenLanguage::JsFetch => "javascript",
+            CodegenLanguage::RustReqwest => "rust",
+            CodegenLanguage::GoNetHttp => "go",
+            CodegenLanguage::PythonRequests => "python",
+        };
+        let changed = self.cached_snippet != snippet;
+        self.cached_snippet = snippet.clone();
+        self.code_editor.update(cx, |s, cx| {
+            s.set_highlighter(hl_lang, cx);
+            s.set_soft_wrap(self.code_soft_wrap, window, cx);
+            if changed {
+                s.set_value(snippet, window, cx);
+            }
+        });
     }
 
     fn render_variables(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -86,8 +274,24 @@ impl ApiInspectorView {
         };
 
         let mut spans = self.vars.inspect_template(&req.url);
+        for p in req.params.iter().filter(|p| p.enabled) {
+            spans.extend(self.vars.inspect_template(&p.key));
+            spans.extend(self.vars.inspect_template(&p.value));
+        }
         for h in req.headers.iter().filter(|h| h.enabled) {
+            spans.extend(self.vars.inspect_template(&h.key));
             spans.extend(self.vars.inspect_template(&h.value));
+        }
+        let body_text = match &req.body {
+            BodySpec::Raw { content, .. } => Some(content.as_str()),
+            BodySpec::Graphql { query, .. } => Some(query.as_str()),
+            BodySpec::Grpc { payload_json, .. } => Some(payload_json.as_str()),
+            _ => None,
+        };
+        if let Some(body) = body_text
+            && body.len() <= 128 * 1024
+        {
+            spans.extend(self.vars.inspect_template(body));
         }
         let mut seen = BTreeSet::new();
         spans.retain(|s| seen.insert(s.key.clone()));
@@ -104,6 +308,7 @@ impl ApiInspectorView {
 
         v_flex()
             .w_full()
+            .min_w_0()
             .children(spans.into_iter().map(|span| {
                 let is_secret = span.is_secret;
                 let revealed = self.revealed_keys.contains(&span.key);
@@ -118,6 +323,29 @@ impl ApiInspectorView {
                     span.resolved_preview.clone()
                 };
                 let key_for_toggle = span.key.clone();
+                let key_for_edit = span.key.clone();
+                let edit_scope = self.default_write_scope(span.scope);
+                let is_dynamic = span.scope == VariableScope::Dynamic;
+                let is_editing = self
+                    .editing_var
+                    .as_ref()
+                    .is_some_and(|(k, _, _)| k == &span.key);
+                let raw_edit_val = if span.scope == VariableScope::Unresolved {
+                    String::new()
+                } else if is_secret {
+                    self.vars
+                        .lookup(&span.key)
+                        .map(|(v, _)| v)
+                        .unwrap_or_default()
+                } else {
+                    span.resolved_preview.clone()
+                };
+                let resolved = span.scope != VariableScope::Unresolved;
+                let badge_color = if resolved {
+                    cx.theme().info
+                } else {
+                    cx.theme().danger
+                };
                 h_flex()
                     .w_full()
                     .min_w_0()
@@ -141,29 +369,104 @@ impl ApiInspectorView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(format!("{{{{{}}}}}", span.key)),
+                                            .flex()
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .min_w_0()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(cx.theme().radius)
+                                                    .bg(badge_color.opacity(0.15))
+                                                    .text_color(badge_color)
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
+                                                    .child(format!("{{{{{}}}}}", span.key)),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .text_color(badge_color)
                                             .child(span.scope.label()),
                                     ),
                             )
-                            .child(
+                            .child(if is_editing {
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pt_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.edit_input)
+                                                .id("api-insp-var-edit-input")
+                                                .xsmall()
+                                                .when(is_secret, |i| i.mask_toggle()),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("api-insp-var-edit-save")
+                                            .primary()
+                                            .xsmall()
+                                            .flex_shrink_0()
+                                            .icon(Icon::new(LucideIcon::Check).xsmall())
+                                            .tooltip("Save value (↵)")
+                                            .accessibility_label("Save variable value")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.commit_var_edit(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("api-insp-var-edit-cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .flex_shrink_0()
+                                            .icon(Icon::new(LucideIcon::X).xsmall())
+                                            .tooltip("Cancel")
+                                            .accessibility_label("Cancel editing variable")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing_var = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 div()
+                                    .min_w_0()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(SharedString::from(display_value)),
-                            ),
+                                    .child(SharedString::from(display_value))
+                                    .into_any_element()
+                            }),
                     )
+                    .when(!is_dynamic && !is_editing, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("api-insp-edit-{}", span.key)))
+                                .ghost()
+                                .xsmall()
+                                .flex_shrink_0()
+                                .icon(Icon::new(LucideIcon::Pencil).xsmall())
+                                .tooltip("Edit variable value")
+                                .accessibility_label("Edit variable value")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_var_edit(
+                                        key_for_edit.clone(),
+                                        edit_scope,
+                                        is_secret,
+                                        raw_edit_val.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .when(is_secret, |row| {
                         row.child(
                             Button::new(SharedString::from(format!(
@@ -204,7 +507,7 @@ impl ApiInspectorView {
     }
 
     fn render_code(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(req) = &self.request else {
+        if self.request.is_none() {
             return div()
                 .p_4()
                 .child(render_empty_state(
@@ -212,91 +515,117 @@ impl ApiInspectorView {
                     Some("Open a request to generate client code snippets."),
                 ))
                 .into_any_element();
-        };
+        }
 
-        let langs = [
-            CodegenLanguage::Curl,
-            CodegenLanguage::Httpie,
-            CodegenLanguage::JsFetch,
-            CodegenLanguage::RustReqwest,
-            CodegenLanguage::GoNetHttp,
-            CodegenLanguage::PythonRequests,
-        ];
-        let snippet = generate_snippet(
-            req,
-            &self.effective_auth,
-            &self.vars,
-            self.code_lang,
-            self.mask_secrets,
-        );
-        let snippet_for_copy = snippet.clone();
+        let lang_ix = match self.code_lang {
+            CodegenLanguage::Curl => 0,
+            CodegenLanguage::Httpie => 1,
+            CodegenLanguage::JsFetch => 2,
+            CodegenLanguage::RustReqwest => 3,
+            CodegenLanguage::GoNetHttp => 4,
+            CodegenLanguage::PythonRequests => 5,
+        };
+        let snippet_for_copy = self.cached_snippet.clone();
+        let wrap_active = self.code_soft_wrap;
 
         v_flex()
-            .w_full()
-            .h_full()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .gap_2()
-            .p_3()
+            .p_2p5()
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(langs.into_iter().map(|lang| {
-                        let selected = self.code_lang == lang;
-                        Button::new(SharedString::from(format!("codegen-lang-{}", lang.label())))
-                            .xsmall()
-                            .when(selected, |b| b.secondary())
-                            .when(!selected, |b| b.ghost())
-                            .label(match lang {
-                                CodegenLanguage::JsFetch => "fetch",
-                                CodegenLanguage::RustReqwest => "reqwest",
-                                CodegenLanguage::GoNetHttp => "Go",
-                                CodegenLanguage::PythonRequests => "Python",
-                                other => other.label(),
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.code_lang = lang;
-                                this.copied_recently = false;
-                                cx.notify();
-                            }))
+                TabBar::new("api-codegen-lang")
+                    .segmented()
+                    .xsmall()
+                    .menu(true)
+                    .w_full()
+                    .min_w_0()
+                    .selected_index(lang_ix)
+                    .child(Tab::new().label("cURL"))
+                    .child(Tab::new().label("HTTPie"))
+                    .child(Tab::new().label("fetch"))
+                    .child(Tab::new().label("reqwest"))
+                    .child(Tab::new().label("Go"))
+                    .child(Tab::new().label("Python"))
+                    .on_click(cx.listener(|this, ix, window, cx| {
+                        this.code_lang = match *ix {
+                            1 => CodegenLanguage::Httpie,
+                            2 => CodegenLanguage::JsFetch,
+                            3 => CodegenLanguage::RustReqwest,
+                            4 => CodegenLanguage::GoNetHttp,
+                            5 => CodegenLanguage::PythonRequests,
+                            _ => CodegenLanguage::Curl,
+                        };
+                        this.copied_recently = false;
+                        this.sync_code_editor(window, cx);
+                        cx.emit(ApiInspectorEvent::UiPrefsChanged);
+                        cx.notify();
                     })),
             )
             .child(
                 h_flex()
+                    .w_full()
                     .min_w_0()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1p5()
                     .justify_between()
                     .items_center()
                     .child(
-                        Checkbox::new("codegen-mask-secrets")
-                            .checked(self.mask_secrets)
-                            .label("Keep secret placeholders")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.mask_secrets = *checked;
-                                this.copied_recently = false;
-                                cx.notify();
-                            })),
+                        div().min_w_0().child(
+                            Checkbox::new("codegen-mask-secrets")
+                                .checked(self.mask_secrets)
+                                .label("Mask secrets")
+                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                    this.mask_secrets = *checked;
+                                    this.copied_recently = false;
+                                    this.sync_code_editor(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(
-                        Button::new("codegen-copy-btn")
-                            .outline()
-                            .xsmall()
+                        h_flex()
+                            .gap_1()
+                            .items_center()
                             .flex_shrink_0()
-                            .icon(
-                                Icon::new(if self.copied_recently {
-                                    LucideIcon::Check
-                                } else {
-                                    LucideIcon::Copy
-                                })
-                                .xsmall(),
+                            .child(
+                                Button::new("codegen-wrap-btn")
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .when(wrap_active, |b| b.secondary())
+                                    .when(!wrap_active, |b| b.ghost())
+                                    .tooltip("Toggle word wrap")
+                                    .label("Wrap")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.code_soft_wrap = !this.code_soft_wrap;
+                                        this.sync_code_editor(window, cx);
+                                        cx.notify();
+                                    })),
                             )
-                            .label(if self.copied_recently { "Copied" } else { "Copy" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    snippet_for_copy.clone(),
-                                ));
-                                this.copied_recently = true;
-                                cx.notify();
-                            })),
+                            .child(
+                                Button::new("codegen-copy-btn")
+                                    .outline()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .icon(
+                                        Icon::new(if self.copied_recently {
+                                            LucideIcon::Check
+                                        } else {
+                                            LucideIcon::Copy
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .label(if self.copied_recently { "Copied" } else { "Copy" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            snippet_for_copy.clone(),
+                                        ));
+                                        this.copied_recently = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -305,15 +634,17 @@ impl ApiInspectorView {
                     .min_h_0()
                     .min_w_0()
                     .w_full()
-                    .p_2p5()
                     .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(cx.theme().sidebar_border)
                     .bg(cx.theme().group_box)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .overflow_scrollbar()
-                    .child(SharedString::from(snippet)),
+                    .overflow_hidden()
+                    .child(
+                        Editor::new(&self.code_editor)
+                            .readonly(true)
+                            .bordered(false)
+                            .h_full(),
+                    ),
             )
             .into_any_element()
     }
@@ -336,6 +667,7 @@ impl ApiInspectorView {
 
         v_flex()
             .w_full()
+            .min_w_0()
             .p_3()
             .gap_3()
             .child(timing_row("Status", format!("{} {}", resp.status_code, resp.status_text), cx))
@@ -359,6 +691,7 @@ impl ApiInspectorView {
 
 fn timing_row(label: &str, value: String, cx: &Context<ApiInspectorView>) -> impl IntoElement {
     h_flex()
+        .w_full()
         .justify_between()
         .items_center()
         .gap_2()
@@ -389,6 +722,8 @@ fn phase_bar(
     cx: &Context<ApiInspectorView>,
 ) -> impl IntoElement {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_1()
         .child(
             h_flex()
@@ -439,6 +774,7 @@ impl Render for ApiInspectorView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .px_2()
                     .py_1p5()
                     .border_b_1()
@@ -448,7 +784,9 @@ impl Render for ApiInspectorView {
                         TabBar::new("api-inspector-tabs")
                             .segmented()
                             .xsmall()
+                            .menu(true)
                             .w_full()
+                            .min_w_0()
                             .selected_index(tab_ix)
                             .child(Tab::new().label("Variables"))
                             .child(Tab::new().label("Code"))
@@ -459,21 +797,32 @@ impl Render for ApiInspectorView {
                                     2 => InspectorTab::Timing,
                                     _ => InspectorTab::Variables,
                                 };
+                                cx.emit(ApiInspectorEvent::UiPrefsChanged);
                                 cx.notify();
                             })),
                     ),
             )
-            .child(
+            .child(if self.active_tab == InspectorTab::Code {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(self.render_code(cx).into_any_element())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .w_full()
                     .overflow_y_scrollbar()
                     .child(match self.active_tab {
                         InspectorTab::Variables => self.render_variables(cx).into_any_element(),
-                        InspectorTab::Code => self.render_code(cx).into_any_element(),
                         InspectorTab::Timing => self.render_timing(cx).into_any_element(),
-                    }),
-            )
+                        InspectorTab::Code => unreachable!(),
+                    })
+                    .into_any_element()
+            })
     }
 }

@@ -141,14 +141,9 @@ impl CollectionRunnerView {
         };
 
         let (env_vars, mut secrets_vec) = match self.env_id.as_deref() {
-            Some(id) => match self.api_store.get_environment_with_secrets(id) {
-                Ok((env, map)) => {
-                    let s: Vec<String> = env
-                        .variables
-                        .iter()
-                        .filter(|v| v.secret)
-                        .filter_map(|v| map.get(&v.key).cloned())
-                        .collect();
+            Some(id) => match self.api_store.resolve_environment_vars(id) {
+                Ok((_, map, keys)) => {
+                    let s: Vec<String> = keys.iter().filter_map(|k| map.get(k).cloned()).collect();
                     (map, s)
                 }
                 Err(_) => (BTreeMap::new(), Vec::new()),
@@ -158,7 +153,7 @@ impl CollectionRunnerView {
 
         let mut col_vars = BTreeMap::new();
         for v in &tree.collection.variables {
-            if !v.enabled {
+            if !v.enabled || v.key.is_empty() {
                 continue;
             }
             if let Some(vr) = &v.vault_ref {
@@ -166,16 +161,26 @@ impl CollectionRunnerView {
                     let s = sec.expose().to_string();
                     secrets_vec.push(s.clone());
                     col_vars.insert(v.key.clone(), s);
+                } else if !v.value.is_empty() {
+                    col_vars.insert(v.key.clone(), v.value.clone());
                 }
             } else {
-                col_vars.insert(v.key.clone(), v.value.clone());
+                let val = if !v.value.is_empty() {
+                    v.value.clone()
+                } else if !v.secret {
+                    v.initial_value.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                col_vars.insert(v.key.clone(), val);
             }
         }
 
         let mut global_vars = BTreeMap::new();
         if let Ok(Some(g)) = self.api_store.get_globals()
-            && let Ok((_, map)) = self.api_store.get_environment_with_secrets(&g.id)
+            && let Ok((_, map, keys)) = self.api_store.resolve_environment_vars(&g.id)
         {
+            secrets_vec.extend(keys.iter().filter_map(|k| map.get(k).cloned()));
             global_vars = map;
         }
 
@@ -269,9 +274,11 @@ impl Render for CollectionRunnerView {
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .flex_wrap()
                     .px_4()
                     .py_2p5()
-                    .gap_3()
+                    .gap_x_3()
+                    .gap_y_1p5()
                     .justify_between()
                     .items_center()
                     .border_b_1()
@@ -299,6 +306,7 @@ impl Render for CollectionRunnerView {
                     )
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_2()
                             .items_center()
                             .flex_shrink_0()
@@ -481,12 +489,15 @@ impl Render for CollectionRunnerView {
                                                             )
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(if has_fail {
-                                                                cx.theme().danger
-                                                            } else {
-                                                                cx.theme().muted_foreground
-                                                            })
-                                                            .child(step.method.short_label().to_string()),
+                                                            .text_color(crate::api::method_color(
+                                                                &step.method,
+                                                                qdx_api::model::ProtocolKind::Http,
+                                                                cx,
+                                                            ))
+                                                            .child(crate::api::method_short_label(
+                                                                &step.method,
+                                                                qdx_api::model::ProtocolKind::Http,
+                                                            )),
                                                     )
                                                     .child(
                                                         div()

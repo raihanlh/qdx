@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -40,19 +41,23 @@ use crate::actions::{
     RefreshSchema, RunQuery, RunSelection, SaveQuery, SendApiRequest, StartLoadTest,
     SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
 };
-use crate::api::ApiWorkspaceView;
+use crate::api::{ApiWorkspaceEvent, ApiWorkspaceView};
 use crate::command_palette::{PaletteCommand, open_command_palette};
 use crate::connection_sheet::{ConnectionFormEvent, ConnectionFormView};
 use crate::dbeaver_import::{DbeaverImportEvent, DbeaverImportView};
 use crate::export_sheet::{ExportSheetEvent, ExportSheetView};
 use crate::inspector::{InspectorEvent, InspectorView};
 use crate::model::{
-    AsyncState, ConnectionStatus, QueryHistoryEntry, ResultSubTab, TabKind, WorkspaceTab,
+    AsyncState, ConnectionStatus, QueryHistoryEntry, ResultSubTab, TabKind, ViewMode, WorkspaceTab,
     build_mcp_config_snippet, is_connection_level_error, quote_pg_ident, remote_tls_start_refusal,
     usable_tls_sans,
 };
 use crate::query_pane::{QueryPaneEvent, QueryPaneView, TabsSnapshot};
-use crate::runtime::{TokioBridge, WorkspaceLayoutPrefs};
+use crate::runtime::{
+    DbSessionState, MAX_PERSISTED_FILTER_BYTES, MAX_PERSISTED_QUERY_BYTES, MAX_PERSISTED_TABS,
+    PersistedDbTab, PersistedSection, PersistedViewMode, TokioBridge, WorkspaceLayoutPrefs,
+    WorkspaceSessionState, truncate_utf8,
+};
 use crate::settings_view::{SettingsController, SettingsControllerEvent, SettingsDialogView};
 use crate::sidebar::{
     SidebarEvent, SidebarView, render_connection_status_dot, render_env_badge,
@@ -193,6 +198,8 @@ pub struct WorkbenchView {
     manager: Arc<ConnectionManager>,
     tokio: TokioBridge,
     layout_prefs: WorkspaceLayoutPrefs,
+    session: WorkspaceSessionState,
+    session_save_seq: u64,
     settings: AppSettings,
     draft_store: Arc<DraftStore>,
     saved_query_store: Arc<SavedQueryStore>,
@@ -248,6 +255,7 @@ impl WorkbenchView {
     ) -> Self {
         let layout_prefs = WorkspaceLayoutPrefs::load();
         let config_dir = store.config_dir().to_path_buf();
+        let session = WorkspaceSessionState::load(&config_dir);
         let settings_store = Arc::new(SettingsStore::with_dir(&config_dir));
         let settings = settings_store.load().unwrap_or_default();
         let initial_theme = if settings.appearance.dark_mode {
@@ -262,22 +270,120 @@ impl WorkbenchView {
         let mut profiles = store.list_profiles().unwrap_or_default();
         profiles.extend(manager.cached_remote_profiles());
         let remote_store = manager.remote_store().cloned();
-        let active_profile = profiles
-            .iter()
-            .find(|p| p.env == EnvironmentTag::Local)
+
+        let saved_profile_name = session
+            .db
+            .active_profile
+            .as_deref()
+            .filter(|name| profiles.iter().any(|p| p.name == *name));
+        let active_profile = saved_profile_name
+            .map(ToOwned::to_owned)
             .or_else(|| {
                 profiles
                     .iter()
-                    .find(|p| p.env == EnvironmentTag::Development)
-            })
-            .or_else(|| profiles.first())
-            .map(|p| p.name.clone());
+                    .find(|p| p.env == EnvironmentTag::Local)
+                    .or_else(|| {
+                        profiles
+                            .iter()
+                            .find(|p| p.env == EnvironmentTag::Development)
+                    })
+                    .or_else(|| profiles.first())
+                    .map(|p| p.name.clone())
+            });
         let active_database = active_profile.as_deref().and_then(|name| {
-            profiles
-                .iter()
-                .find(|p| p.name == name)
-                .and_then(|p| p.database.clone())
+            let prof = profiles.iter().find(|p| p.name == name)?;
+            if saved_profile_name == Some(name)
+                && let Some(db) = session.db.active_database.as_deref()
+                && (prof.show_all_databases || prof.database.as_deref() == Some(db))
+            {
+                return Some(db.to_string());
+            }
+            prof.database.clone()
         });
+        let initial_section = match session.active_section {
+            PersistedSection::Api => ActiveSection::Api,
+            PersistedSection::Databases => ActiveSection::Databases,
+        };
+
+        let pending_drafts = draft_store.list(true).unwrap_or_default();
+        let mut restored_tabs = Vec::new();
+        for spec in session.db.open_tabs.iter().take(MAX_PERSISTED_TABS) {
+            match spec {
+                PersistedDbTab::Browse {
+                    profile_name,
+                    database,
+                    namespace,
+                    container,
+                    title,
+                    filter_text,
+                    view_mode,
+                    scratchpad_open,
+                    query_text,
+                } => {
+                    let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
+                        continue;
+                    };
+                    let mut tab = WorkspaceTab::new_browse(
+                        prof.name.clone(),
+                        database.clone(),
+                        prof.driver,
+                        namespace.clone(),
+                        container.clone(),
+                        title.clone(),
+                    );
+                    tab.is_loading = false;
+                    tab.filter_text = filter_text.clone();
+                    tab.view_mode = match view_mode {
+                        PersistedViewMode::Json => ViewMode::Json,
+                        PersistedViewMode::Table => ViewMode::Table,
+                    };
+                    tab.scratchpad_open = *scratchpad_open;
+                    tab.query_text = query_text.clone();
+                    restored_tabs.push(tab);
+                }
+                PersistedDbTab::Query {
+                    profile_name,
+                    database,
+                    title,
+                    query_text,
+                    view_mode,
+                } => {
+                    let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
+                        continue;
+                    };
+                    let mut tab = WorkspaceTab::new_query(
+                        prof.name.clone(),
+                        database.clone(),
+                        prof.driver,
+                        title.clone(),
+                        query_text.clone(),
+                    );
+                    tab.view_mode = match view_mode {
+                        PersistedViewMode::Json => ViewMode::Json,
+                        PersistedViewMode::Table => ViewMode::Table,
+                    };
+                    restored_tabs.push(tab);
+                }
+                PersistedDbTab::Draft { draft_id } => {
+                    let Some(draft) = pending_drafts.iter().find(|d| d.id == *draft_id) else {
+                        continue;
+                    };
+                    let Some(prof) = profiles.iter().find(|p| p.name == draft.connection) else {
+                        continue;
+                    };
+                    restored_tabs.push(WorkspaceTab::new_draft(
+                        prof.driver,
+                        prof.database.clone(),
+                        draft,
+                    ));
+                }
+            }
+        }
+        let restored_tab_ix = if restored_tabs.is_empty() {
+            0
+        } else {
+            session.db.active_tab_ix.min(restored_tabs.len() - 1)
+        };
 
         let focus_handle = cx.focus_handle();
         let main_split = cx.new(|_| ResizableState::default());
@@ -404,6 +510,7 @@ impl WorkbenchView {
             window,
             |this, _, event, window, cx| match event {
                 QueryPaneEvent::SelectTab(ix) => {
+                    this.sync_query_texts_from_pane(cx);
                     let tab_changed = *ix != this.active_tab_ix;
                     this.active_tab_ix = *ix;
                     // The selected row belongs to the tab it was picked in. Drop it on a tab
@@ -415,6 +522,15 @@ impl WorkbenchView {
                         });
                     }
                     this.push_tabs_to_pane(window, cx);
+                    if this.tabs.get(this.active_tab_ix).is_some_and(|t| {
+                        matches!(t.kind, TabKind::Browse { .. })
+                            && t.results.is_empty()
+                            && !t.is_loading
+                            && t.last_error.is_none()
+                    }) {
+                        this.refresh_active_browse_tab(window, cx);
+                    }
+                    this.persist_session(cx);
                 }
                 QueryPaneEvent::CloseTab(ix) => {
                     this.close_tab(*ix, window, cx);
@@ -449,18 +565,21 @@ impl WorkbenchView {
                         tab.page = 0;
                     }
                     this.refresh_active_browse_tab(window, cx);
+                    this.persist_session(cx);
                 }
                 QueryPaneEvent::ToggleViewMode(mode) => {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
                         tab.view_mode = *mode;
                     }
                     this.push_tabs_to_pane(window, cx);
+                    this.persist_session(cx);
                 }
                 QueryPaneEvent::ToggleScratchpad => {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab_ix) {
                         tab.scratchpad_open = !tab.scratchpad_open;
                     }
                     this.push_tabs_to_pane(window, cx);
+                    this.persist_session(cx);
                 }
                 QueryPaneEvent::SelectedRow { row } => {
                     this.on_row_selected(row.clone(), cx);
@@ -480,6 +599,9 @@ impl WorkbenchView {
                 QueryPaneEvent::ScratchpadHeightChanged(h) => {
                     this.layout_prefs.scratchpad_height = *h;
                     this.layout_prefs.save();
+                }
+                QueryPaneEvent::QueryTextEdited => {
+                    this.schedule_debounced_session_save(window, cx);
                 }
             },
         ));
@@ -519,13 +641,15 @@ impl WorkbenchView {
         ));
 
         let mut view = Self {
-            active_section: ActiveSection::Databases,
+            active_section: initial_section,
             api_workspace: None,
             focus_handle,
             store,
             manager,
             tokio,
             layout_prefs,
+            session,
+            session_save_seq: 0,
             settings,
             draft_store,
             saved_query_store,
@@ -541,8 +665,8 @@ impl WorkbenchView {
             available_databases: Vec::new(),
             active_schema: AsyncState::Idle,
             active_schema_arc: None,
-            tabs: Vec::new(),
-            active_tab_ix: 0,
+            tabs: restored_tabs,
+            active_tab_ix: restored_tab_ix,
             staged_edits: StagedEditBatch::new(),
             main_split,
             command_state,
@@ -556,6 +680,14 @@ impl WorkbenchView {
             modal_subscription: None,
             _subscriptions: subs,
         };
+
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.persist_session(cx);
+            });
+            true
+        });
 
         view.sidebar.update(cx, |sb, cx| {
             sb.set_list_prefs(
@@ -580,10 +712,133 @@ impl WorkbenchView {
         {
             view.sync_remotes_async(cx);
         }
-        if let Some(first) = view.active_profile.clone() {
-            view.select_profile(first, window, cx);
+        if view.active_profile.is_some() {
+            view.refresh_active_schema(window, cx);
+        }
+        if !view.tabs.is_empty() {
+            view.push_tabs_to_pane(window, cx);
+            if view.active_section == ActiveSection::Databases
+                && view
+                    .tabs
+                    .get(view.active_tab_ix)
+                    .is_some_and(|t| matches!(t.kind, TabKind::Browse { .. }))
+            {
+                view.refresh_active_browse_tab(window, cx);
+            }
+        }
+        if view.active_section == ActiveSection::Api {
+            let sb = view.layout_prefs.sidebar_visible;
+            let insp = view.layout_prefs.inspector_visible;
+            let ws = view.ensure_api_workspace(window, cx);
+            ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
         }
         view
+    }
+
+    fn sync_query_texts_from_pane(&mut self, cx: &gpui_kit::App) {
+        let texts = self.query_pane.read(cx).export_query_texts();
+        for tab in &mut self.tabs {
+            if let Some(q) = texts.get(&tab.id) {
+                tab.query_text = q.clone();
+            }
+        }
+    }
+
+    pub fn persist_session(&mut self, cx: &gpui_kit::App) {
+        self.sync_query_texts_from_pane(cx);
+        self.session.active_section = match self.active_section {
+            ActiveSection::Databases => PersistedSection::Databases,
+            ActiveSection::Api => PersistedSection::Api,
+        };
+        let open_tabs = self
+            .tabs
+            .iter()
+            .take(MAX_PERSISTED_TABS)
+            .map(|tab| match &tab.kind {
+                TabKind::Browse {
+                    namespace,
+                    container,
+                } => PersistedDbTab::Browse {
+                    profile_name: tab.profile_name.clone(),
+                    database: tab.database.clone(),
+                    namespace: namespace.clone(),
+                    container: container.clone(),
+                    title: truncate_utf8(&tab.title, 128),
+                    filter_text: truncate_utf8(&tab.filter_text, MAX_PERSISTED_FILTER_BYTES),
+                    view_mode: match tab.view_mode {
+                        ViewMode::Json => PersistedViewMode::Json,
+                        ViewMode::Table => PersistedViewMode::Table,
+                    },
+                    scratchpad_open: tab.scratchpad_open,
+                    query_text: truncate_utf8(&tab.query_text, MAX_PERSISTED_QUERY_BYTES),
+                },
+                TabKind::Query => PersistedDbTab::Query {
+                    profile_name: tab.profile_name.clone(),
+                    database: tab.database.clone(),
+                    title: truncate_utf8(&tab.title, 128),
+                    query_text: truncate_utf8(&tab.query_text, MAX_PERSISTED_QUERY_BYTES),
+                    view_mode: match tab.view_mode {
+                        ViewMode::Json => PersistedViewMode::Json,
+                        ViewMode::Table => PersistedViewMode::Table,
+                    },
+                },
+                TabKind::Draft { draft_id, .. } => PersistedDbTab::Draft {
+                    draft_id: draft_id.clone(),
+                },
+            })
+            .collect();
+        self.session.db = DbSessionState {
+            active_profile: self.active_profile.clone(),
+            active_database: self.active_database.clone(),
+            open_tabs,
+            active_tab_ix: self.active_tab_ix,
+        };
+        if let Some(ws) = &self.api_workspace {
+            self.session.api = ws.read(cx).snapshot_session(cx);
+        }
+        self.session.save(self.store.config_dir());
+    }
+
+    fn schedule_debounced_session_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_save_seq = self.session_save_seq.wrapping_add(1);
+        let seq = self.session_save_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.session_save_seq == seq {
+                    view.persist_session(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[must_use]
+    pub fn active_profile_name(&self) -> Option<&str> {
+        self.active_profile.as_deref()
+    }
+
+    #[must_use]
+    pub fn active_database_name(&self) -> Option<&str> {
+        self.active_database.as_deref()
+    }
+
+    #[must_use]
+    pub fn api_workspace_entity(&self) -> Option<Entity<ApiWorkspaceView>> {
+        self.api_workspace.clone()
+    }
+
+    #[must_use]
+    pub fn debug_db_tabs(&self) -> (usize, Vec<(String, String)>) {
+        (
+            self.active_tab_ix,
+            self.tabs
+                .iter()
+                .map(|t| (t.title.clone(), t.query_text.clone()))
+                .collect(),
+        )
     }
 
     fn find_profile(&self, name: &str) -> Option<ConnectionProfile> {
@@ -699,6 +954,7 @@ impl WorkbenchView {
         self.sync_sidebar(cx);
         self.refresh_active_schema(window, cx);
         self.push_tabs_to_pane(window, cx);
+        self.persist_session(cx);
     }
 
     pub fn select_database(&mut self, db: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,6 +965,7 @@ impl WorkbenchView {
         self.active_database = Some(trimmed.to_string());
         self.refresh_active_schema(window, cx);
         self.push_tabs_to_pane(window, cx);
+        self.persist_session(cx);
     }
 
     pub fn refresh_active_schema(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -843,6 +1100,7 @@ impl WorkbenchView {
         self.active_tab_ix = self.tabs.len() - 1;
         self.push_tabs_to_pane(window, cx);
         self.refresh_active_browse_tab(window, cx);
+        self.persist_session(cx);
     }
 
     fn refresh_active_browse_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -987,6 +1245,7 @@ impl WorkbenchView {
         self.tabs.push(tab);
         self.active_tab_ix = self.tabs.len() - 1;
         self.push_tabs_to_pane(window, cx);
+        self.persist_session(cx);
     }
 
     fn open_query_for_container(
@@ -1012,6 +1271,7 @@ impl WorkbenchView {
             self.active_tab_ix = self.tabs.len() - 1;
         }
         self.push_tabs_to_pane(window, cx);
+        self.persist_session(cx);
     }
 
     pub fn run_active_query(
@@ -1362,6 +1622,7 @@ impl WorkbenchView {
         self.tabs.push(tab);
         self.active_tab_ix = self.tabs.len() - 1;
         self.push_tabs_to_pane(window, cx);
+        self.persist_session(cx);
     }
 
     fn dismiss_draft(&mut self, draft_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2493,7 +2754,16 @@ impl WorkbenchView {
         let store = self.store.clone();
         let manager = Some(self.manager.clone());
         let tokio = self.tokio.clone();
-        let ws = cx.new(|cx| ApiWorkspaceView::new(store, manager, tokio, window, cx));
+        let initial_api = self.session.api.clone();
+        let ws = cx.new(|cx| {
+            ApiWorkspaceView::new(store, manager, tokio, initial_api, window, cx)
+        });
+        let sub = cx.subscribe(&ws, |this, _, event: &ApiWorkspaceEvent, cx| {
+            match event {
+                ApiWorkspaceEvent::SessionChanged => this.persist_session(cx),
+            }
+        });
+        self._subscriptions.push(sub);
         self.api_workspace = Some(ws.clone());
         ws
     }
@@ -2510,7 +2780,15 @@ impl WorkbenchView {
             let insp = self.layout_prefs.inspector_visible;
             let ws = self.ensure_api_workspace(window, cx);
             ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
+        } else if self.tabs.get(self.active_tab_ix).is_some_and(|t| {
+            matches!(t.kind, TabKind::Browse { .. })
+                && t.results.is_empty()
+                && !t.is_loading
+                && t.last_error.is_none()
+        }) {
+            self.refresh_active_browse_tab(window, cx);
         }
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -2785,13 +3063,16 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &RefreshSchema, window, cx| {
                 this.refresh_active_schema(window, cx);
             }))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| {
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.persist_session(cx);
                 cx.quit();
             }))
             .child(
                 TitleBar::new().child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .gap_2()
                         .justify_between()
                         .items_center()
                         .px_2()
@@ -2836,7 +3117,8 @@ impl Render for WorkbenchView {
                                 .xsmall()
                                 .flex_shrink_0()
                                 .icon(Icon::new(LucideIcon::Search).xsmall())
-                                .label("Command palette… ⌘K")
+                                .tooltip("Command palette (⌘K)")
+                                .label("Search… ⌘K")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_palette(window, cx);
                                 })),
@@ -3104,6 +3386,7 @@ impl Render for WorkbenchView {
                     StatusBar::new()
                     .left(
                         h_flex()
+                            .min_w_0()
                             .gap_2()
                             .items_center()
                             .when_some(active_profile.as_ref(), |row, prof| {
@@ -3121,7 +3404,7 @@ impl Render for WorkbenchView {
                                     });
                                 row.child(render_connection_status_dot(&active_status, cx))
                                     .child(
-                                        div().text_xs().child(
+                                        div().min_w_0().text_xs().truncate().child(
                                             match self
                                                 .tabs
                                                 .get(self.active_tab_ix)
@@ -3136,6 +3419,7 @@ impl Render for WorkbenchView {
                                     .child(render_env_badge(prof.env, cx))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(if prof.readonly {
                                                 cx.theme().warning
@@ -3160,6 +3444,7 @@ impl Render for WorkbenchView {
                     )
                     .right(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_3()
                             .items_center()
                             .when(is_browse, |row| {

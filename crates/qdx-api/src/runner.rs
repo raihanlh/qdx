@@ -832,6 +832,11 @@ impl ReqwestExecutor {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_millis(settings.timeout_ms.max(1)))
+            .pool_idle_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(15))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .danger_accept_invalid_certs(!settings.verify_tls);
         builder = if settings.follow_redirects {
             builder.redirect(reqwest::redirect::Policy::limited(
@@ -843,7 +848,12 @@ impl ReqwestExecutor {
         let client = builder
             .cookie_store(settings.use_cookie_jar)
             .build()
-            .map_err(|err| ApiError::Http(format!("failed to build HTTP client: {err}")))?;
+            .map_err(|err| {
+                ApiError::Http(format!(
+                    "failed to build HTTP client: {}",
+                    crate::error::format_error_chain(&err)
+                ))
+            })?;
         lock_clients(&self.clients).insert(key, client.clone());
         Ok(client)
     }
@@ -1029,7 +1039,10 @@ async fn dispatch_request(
                     }
                 }
                 Err(err) => {
-                    return Err(ApiError::Http(format!("failed reading response body: {err}")));
+                    return Err(ApiError::Http(format!(
+                        "failed reading response body: {}",
+                        crate::error::format_error_chain(&err)
+                    )));
                 }
             }
         }

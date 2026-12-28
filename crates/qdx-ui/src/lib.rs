@@ -13,6 +13,7 @@ pub mod runtime;
 pub mod settings_view;
 pub mod sidebar;
 pub mod staged_bar;
+pub mod syntax;
 pub mod theme;
 pub mod workbench;
 

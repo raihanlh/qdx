@@ -621,7 +621,12 @@ async fn post_token_request(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(timeout_ms.max(1)))
         .build()
-        .map_err(|err| ApiError::Auth(format!("failed building OAuth2 HTTP client: {err}")))?;
+        .map_err(|err| {
+            ApiError::Auth(format!(
+                "failed building OAuth2 HTTP client: {}",
+                crate::error::format_error_chain(&err)
+            ))
+        })?;
 
     let mut request = client.post(url).form(&form);
     if let Some((id, secret)) = basic_auth {
@@ -635,7 +640,12 @@ async fn post_token_request(
     )
     .await
     .map_err(|_| ApiError::Auth(format!("OAuth2 token request timed out after {timeout_ms} ms")))?
-    .map_err(|err| ApiError::Auth(format!("OAuth2 token request failed: {err}")))?;
+    .map_err(|err| {
+        ApiError::Auth(format!(
+            "OAuth2 token request failed: {}",
+            crate::error::format_error_chain(&err)
+        ))
+    })?;
 
     let status = response.status();
     if status.is_redirection() {
@@ -649,7 +659,12 @@ async fn post_token_request(
     let mut stream = response.bytes_stream();
     use futures::StreamExt as _;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| ApiError::Auth(format!("OAuth2 read error: {err}")))?;
+        let chunk = chunk.map_err(|err| {
+            ApiError::Auth(format!(
+                "OAuth2 read error: {}",
+                crate::error::format_error_chain(&err)
+            ))
+        })?;
         if body_bytes.len().saturating_add(chunk.len()) > MAX_TOKEN_RESPONSE_BYTES {
             return Err(ApiError::Auth("OAuth2 token response exceeded 1 MiB limit".into()));
         }

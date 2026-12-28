@@ -516,6 +516,8 @@ pub struct Collection {
     pub variables: Vec<EnvVariable>,
     pub scripts: ScriptBlock,
     pub sort_order: i64,
+    #[serde(default)]
+    pub pinned: bool,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -529,6 +531,7 @@ impl Default for Collection {
             variables: Vec::new(),
             scripts: ScriptBlock::default(),
             sort_order: 0,
+            pinned: false,
             updated_at: Utc::now(),
         }
     }

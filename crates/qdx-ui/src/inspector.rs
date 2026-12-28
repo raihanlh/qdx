@@ -11,7 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement as _,
-    Render, Styled as _, Window, div, prelude::FluentBuilder as _,
+    Render, Styled as _, Window, div, prelude::FluentBuilder as _, relative,
 };
 use qdx_core::{ColumnMeta, DataValue, ObjectSchema, StagedEdit};
 use uuid::Uuid;
@@ -321,9 +321,12 @@ impl InspectorView {
 
         div()
             .size_full()
+            .min_w_0()
             .overflow_y_scrollbar()
             .child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_2()
                     .p_3()
                     .when(edit_blocked, |col| {
@@ -342,6 +345,8 @@ impl InspectorView {
                         let val_for_click = val.clone();
 
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_1()
                             .p_2()
                             .rounded(cx.theme().radius)
@@ -350,32 +355,48 @@ impl InspectorView {
                             .bg(cx.theme().group_box)
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(cx.theme().foreground)
+                                            .truncate()
                                             .child(col_name.clone()),
                                     )
                                     .child(
                                         div()
+                                            .max_w(relative(0.45))
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
+                                            .truncate()
                                             .child(col_type),
                                     ),
                             )
                             .child(if is_editing {
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
                                     .gap_1()
                                     .child(
-                                        div().flex_1().child(Input::new(&self.edit_input).small()),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.edit_input).small()),
                                     )
                                     .child(
                                         Button::new("stage-cell-confirm")
                                             .primary()
                                             .xsmall()
+                                            .flex_shrink_0()
                                             .label("Stage")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.commit_stage(cx);
@@ -384,12 +405,16 @@ impl InspectorView {
                                     .into_any_element()
                             } else {
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_hidden()
                                             .text_xs()
                                             .font_family(cx.theme().mono_font_family.clone())
                                             .text_color(if val.is_null() {
@@ -441,13 +466,18 @@ impl InspectorView {
 
         div()
             .size_full()
+            .min_w_0()
             .overflow_y_scrollbar()
             .child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_3()
                     .p_3()
                     .child(
                         v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
@@ -458,6 +488,9 @@ impl InspectorView {
                             )
                             .children(schema.fields.iter().map(|f| {
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .px_2()
@@ -467,16 +500,22 @@ impl InspectorView {
                                     .border_color(cx.theme().border)
                                     .child(
                                         h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
                                             .gap_1()
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
+                                                    .truncate()
                                                     .child(f.name.clone()),
                                             )
                                             .when(f.is_primary_key, |el| {
                                                 el.child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_xs()
                                                         .text_color(cx.theme().primary)
                                                         .child("PK"),
@@ -485,8 +524,11 @@ impl InspectorView {
                                     )
                                     .child(
                                         div()
+                                            .max_w(relative(0.45))
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
+                                            .truncate()
                                             .child(if f.nullable {
                                                 format!("{}?", f.data_type)
                                             } else {
@@ -498,6 +540,8 @@ impl InspectorView {
                     .when(!schema.foreign_keys.is_empty(), |col| {
                         col.child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap_1()
                                 .child(
                                     div()
@@ -508,6 +552,9 @@ impl InspectorView {
                                 )
                                 .children(schema.foreign_keys.iter().map(|fk| {
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .px_2()
                                         .py_1()
                                         .rounded(cx.theme().radius)
@@ -527,6 +574,8 @@ impl InspectorView {
                     .when(!schema.indexes.is_empty(), |col| {
                         col.child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap_1()
                                 .child(
                                     div()
@@ -537,6 +586,9 @@ impl InspectorView {
                                 )
                                 .children(schema.indexes.iter().map(|idx| {
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .px_2()
                                         .py_1()
                                         .rounded(cx.theme().radius)
@@ -566,11 +618,15 @@ impl Render for InspectorView {
 
         v_flex()
             .size_full()
+            .min_w_0()
             .bg(cx.theme().sidebar)
             .border_l_1()
             .border_color(cx.theme().sidebar_border)
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
                     .justify_between()
                     .items_center()
                     .px_3()
@@ -580,15 +636,18 @@ impl Render for InspectorView {
                     .bg(cx.theme().tab_bar)
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(cx.theme().muted_foreground)
+                            .truncate()
                             .child("Inspector"),
                     )
                     .child(
                         TabBar::new("inspector-tabs")
                             .segmented()
-                            .small()
+                            .xsmall()
+                            .flex_shrink_0()
                             .selected_index(selected_ix)
                             .child(Tab::new().label("Row"))
                             .child(Tab::new().label("Schema"))

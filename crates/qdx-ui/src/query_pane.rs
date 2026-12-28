@@ -78,6 +78,7 @@ pub enum QueryPaneEvent {
     ExportActiveResult,
     EditorHeightChanged(f32),
     ScratchpadHeightChanged(f32),
+    QueryTextEdited,
 }
 
 /// Center workbench holding unified Browse & Query tabs, smart SQL/MQL editor,
@@ -86,6 +87,7 @@ pub struct QueryPaneView {
     tabs: Vec<WorkspaceTab>,
     active_tab_ix: usize,
     active_driver: Option<DriverKind>,
+    active_editor_lang: &'static str,
     active_env: EnvironmentTag,
     active_readonly: bool,
     schema_tree: Option<Arc<SchemaTree>>,
@@ -124,15 +126,22 @@ impl QueryPaneView {
         });
         let result_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded rows…"));
+        let hl_factory = crate::syntax::qdx_highlighter_factory();
         let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut s = EditorState::new(window, cx)
                 .line_number(true)
-                .placeholder("Write SQL, a MongoDB JSON command, or Redis commands… (⌘↵ to run)")
+                .placeholder("Write SQL, a MongoDB JSON command, or Redis commands… (⌘↵ to run)");
+            s.set_highlighter_factory(hl_factory.clone(), cx);
+            s.set_highlighter("sql", cx);
+            s
         });
         let scratchpad_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut s = EditorState::new(window, cx)
                 .line_number(true)
-                .placeholder("Scratchpad query…")
+                .placeholder("Scratchpad query…");
+            s.set_highlighter_factory(hl_factory, cx);
+            s.set_highlighter("sql", cx);
+            s
         });
 
         let table_state = cx.new(|cx| {
@@ -178,6 +187,7 @@ impl QueryPaneView {
                         tab.query_text = text.clone();
                     }
                     this.sync_param_inputs(&text, window, cx);
+                    cx.emit(QueryPaneEvent::QueryTextEdited);
                     cx.notify();
                 }
             }),
@@ -197,6 +207,7 @@ impl QueryPaneView {
                         tab.query_text = text.clone();
                     }
                     this.sync_param_inputs(&text, window, cx);
+                    cx.emit(QueryPaneEvent::QueryTextEdited);
                     cx.notify();
                 }
             },
@@ -234,6 +245,7 @@ impl QueryPaneView {
             tabs: Vec::new(),
             active_tab_ix: 0,
             active_driver: None,
+            active_editor_lang: "sql",
             active_env: EnvironmentTag::Local,
             active_readonly: true,
             schema_tree: None,
@@ -272,6 +284,14 @@ impl QueryPaneView {
 
         self.suppress_editor_sync = true;
         if let Some(tab) = self.tabs.get(self.active_tab_ix).cloned() {
+            let next_lang = driver_syntax_lang(tab.driver);
+            if next_lang != self.active_editor_lang {
+                self.active_editor_lang = next_lang;
+                self.editor_state
+                    .update(cx, |s, cx| s.set_highlighter(next_lang, cx));
+                self.scratchpad_state
+                    .update(cx, |s, cx| s.set_highlighter(next_lang, cx));
+            }
             let filter_placeholder = match tab.driver {
                 DriverKind::Postgres
                 | DriverKind::Sqlite
@@ -487,6 +507,13 @@ impl QueryPaneView {
     }
 
     #[must_use]
+    pub fn export_query_texts(&self) -> HashMap<uuid::Uuid, String> {
+        self.tabs
+            .iter()
+            .map(|t| (t.id, t.query_text.clone()))
+            .collect()
+    }
+
     pub fn current_editor_text(&self, cx: &gpui_kit::App) -> String {
         match self.tabs.get(self.active_tab_ix).map(|t| &t.kind) {
             Some(TabKind::Query | TabKind::Draft { .. }) => {
@@ -1148,9 +1175,12 @@ impl Render for QueryPaneView {
                                 .child(
                                     h_flex()
                                         .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
                                         .justify_between()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_x_2()
+                                        .gap_y_1()
                                         .child(
                                             h_flex()
                                                 .flex_1()
@@ -1405,8 +1435,13 @@ impl Render for QueryPaneView {
                         .child(
                             // Query Action Toolbar
                             h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
                                 .justify_between()
                                 .items_center()
+                                .gap_x_2()
+                                .gap_y_1p5()
                                 .px_3()
                                 .py_1p5()
                                 .border_b_1()
@@ -1414,7 +1449,9 @@ impl Render for QueryPaneView {
                                 .bg(cx.theme().group_box)
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap_1p5()
                                         .items_center()
                                         .child({
                                             let target_label = match tab.database.as_deref() {
@@ -1422,12 +1459,15 @@ impl Render for QueryPaneView {
                                                 None => tab.profile_name.clone(),
                                             };
                                             div()
+                                                .max_w_48()
+                                                .min_w_0()
                                                 .text_xs()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded(cx.theme().radius)
                                                 .bg(cx.theme().muted)
                                                 .text_color(cx.theme().muted_foreground)
+                                                .truncate()
                                                 .child(format!(
                                                     "{target_label} · {}",
                                                     if self.active_readonly {
@@ -1497,7 +1537,9 @@ impl Render for QueryPaneView {
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .flex_wrap()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
                                         .child(
                                             Button::new("query-explain-btn")
                                                 .outline()
@@ -1563,6 +1605,19 @@ impl Render for QueryPaneView {
 
 #[allow(dead_code)]
 fn _fk_check(_: &ForeignKeyInfo) {}
+
+fn driver_syntax_lang(driver: DriverKind) -> &'static str {
+    match driver {
+        DriverKind::Mongo => "json",
+        DriverKind::Redis => "text",
+        DriverKind::Postgres
+        | DriverKind::Sqlite
+        | DriverKind::ClickHouse
+        | DriverKind::Mysql
+        | DriverKind::MariaDb
+        | DriverKind::DuckDb => "sql",
+    }
+}
 
 #[cfg(test)]
 mod tests {

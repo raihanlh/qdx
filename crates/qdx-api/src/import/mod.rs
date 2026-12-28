@@ -11,15 +11,23 @@
 //! [`CollectionTree`] or [`Environment`] models.
 
 pub mod curl;
+pub mod dotenv;
 pub mod openapi;
 pub mod postman;
+pub mod postman_local;
 
 pub use curl::{is_curl_command, parse_curl};
+pub use dotenv::{is_dotenv_path, parse_dotenv_path, parse_dotenv_str};
 pub use openapi::parse_openapi_str;
 pub use postman::{
     fetch_postman_workspace_via_api, parse_postman_collection_json,
     parse_postman_environment_json, parse_postman_globals_json, parse_postman_path,
     parse_postman_zip, POSTMAN_API_BASE_URL,
+};
+pub use postman_local::{
+    default_postman_app_dirs, default_postman_export_dirs, discover_postman_sources,
+    is_leveldb_dir, parse_postman_leveldb_dir, DiscoveredPostmanSource, PostmanDiscoveryResult,
+    PostmanSourceKind,
 };
 
 use std::collections::HashSet;

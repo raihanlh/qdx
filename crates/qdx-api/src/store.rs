@@ -797,12 +797,13 @@ impl ApiStore {
         let payload = compress_blob(&stored)?;
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT INTO collections (id, name, description, sort_order, updated_at, payload_zstd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO collections (id, name, description, sort_order, pinned, updated_at, payload_zstd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 description = excluded.description,
                 sort_order = excluded.sort_order,
+                pinned = excluded.pinned,
                 updated_at = excluded.updated_at,
                 payload_zstd = excluded.payload_zstd",
             params![
@@ -810,11 +811,41 @@ impl ApiStore {
                 stored.name,
                 stored.description,
                 stored.sort_order,
+                i64::from(stored.pinned),
                 dt_string(&stored.updated_at),
                 payload
             ],
         )?;
         Ok(())
+    }
+
+    /// Sets a collection's `pinned` flag in both the indexed column and its
+    /// compressed payload blob, returning the updated collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when the collection does not exist.
+    pub fn set_collection_pinned(&self, id: &str, pinned: bool) -> Result<Collection> {
+        let conn = self.lock_conn();
+        let mut collection: Collection = Self::require_payload(
+            &conn,
+            "SELECT payload_zstd FROM collections WHERE id = ?1",
+            id,
+            &format!("collection {id}"),
+        )?;
+        collection.pinned = pinned;
+        collection.updated_at = Utc::now();
+        let payload = compress_blob(&collection)?;
+        conn.execute(
+            "UPDATE collections SET pinned = ?1, updated_at = ?2, payload_zstd = ?3 WHERE id = ?4",
+            params![
+                i64::from(pinned),
+                dt_string(&collection.updated_at),
+                payload,
+                id
+            ],
+        )?;
+        Ok(collection)
     }
 
     /// Fetches a collection by id.
@@ -841,7 +872,7 @@ impl ApiStore {
         let conn = self.lock_conn();
         Self::decode_all_payloads(
             &conn,
-            "SELECT payload_zstd FROM collections ORDER BY sort_order, name COLLATE NOCASE",
+            "SELECT payload_zstd FROM collections ORDER BY pinned DESC, sort_order, name COLLATE NOCASE",
             [],
         )
     }
@@ -889,7 +920,7 @@ impl ApiStore {
         let conn = self.lock_conn();
         let collections: Vec<Collection> = Self::decode_all_payloads(
             &conn,
-            "SELECT payload_zstd FROM collections ORDER BY sort_order, name COLLATE NOCASE",
+            "SELECT payload_zstd FROM collections ORDER BY pinned DESC, sort_order, name COLLATE NOCASE",
             [],
         )?;
         let mut folders_by_collection: HashMap<String, Vec<Folder>> = HashMap::new();
@@ -1382,6 +1413,75 @@ impl ApiStore {
         Ok(())
     }
 
+    /// Creates or updates a variable inside a collection, moving secret values
+    /// into the OS Keychain Vault automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when the collection does not exist and
+    /// [`ApiError::Validation`] for an empty key.
+    pub fn set_collection_variable(
+        &self,
+        collection_id: &str,
+        key: &str,
+        value: &str,
+        secret: bool,
+    ) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ApiError::Validation("variable key must not be empty".into()));
+        }
+        let mut collection = self.get_collection(collection_id)?;
+        let becomes_plain = !secret && !is_likely_secret_key(key);
+        if let Some(var) = collection.variables.iter_mut().find(|var| var.key == key) {
+            var.value = value.to_string();
+            var.secret = secret;
+            var.enabled = true;
+            var.initial_value = None;
+        } else {
+            collection.variables.push(EnvVariable {
+                key: key.to_string(),
+                value: value.to_string(),
+                initial_value: None,
+                enabled: true,
+                secret,
+                vault_ref: None,
+                description: None,
+            });
+        }
+        self.upsert_collection(&collection)?;
+        if becomes_plain {
+            self.vault_delete_best_effort(&vault_key_collection_var(collection_id, key));
+        }
+        Ok(())
+    }
+
+    /// Creates or updates a global variable (creating the Globals environment
+    /// if it does not exist yet).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Validation`] for an empty key or storage/vault errors.
+    pub fn set_global_variable(&self, key: &str, value: &str, secret: bool) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ApiError::Validation("variable key must not be empty".into()));
+        }
+        let globals = match self.get_globals()? {
+            Some(g) => g,
+            None => {
+                let g = Environment {
+                    name: "Globals".into(),
+                    is_globals: true,
+                    ..Environment::default()
+                };
+                self.upsert_environment(&g)?;
+                g
+            }
+        };
+        self.set_env_variable(&globals.id, key, value, secret)
+    }
+
     /// Fetches an environment together with the resolved values of its secret
     /// variables, keyed by variable name.
     ///
@@ -1415,6 +1515,51 @@ impl ApiStore {
             }
         }
         Ok((env, resolved))
+    }
+
+    /// Resolves all enabled variables of an environment for execution or live
+    /// preview: plain variables from SQLite (falling back to `initial_value`),
+    /// inline template secret references, and Vault-backed secret values.
+    ///
+    /// Returns `(environment, resolved_values, secret_keys)`.
+    ///
+    /// # Security
+    ///
+    /// The returned value map holds plaintext secret material. Use it only at
+    /// execution or preview boundaries; never log, serialize or persist it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when the environment does not exist or
+    /// [`ApiError::Secret`] when the vault fails.
+    pub fn resolve_environment_vars(
+        &self,
+        env_id: &str,
+    ) -> Result<(Environment, BTreeMap<String, String>, HashSet<String>)> {
+        let (env, secrets) = self.get_environment_with_secrets(env_id)?;
+        let mut values = BTreeMap::new();
+        let mut secret_keys = HashSet::new();
+        for var in &env.variables {
+            if !var.enabled || var.key.is_empty() {
+                continue;
+            }
+            if var.secret {
+                secret_keys.insert(var.key.clone());
+                if let Some(secret_val) = secrets.get(&var.key) {
+                    values.insert(var.key.clone(), secret_val.clone());
+                } else if !var.value.is_empty() {
+                    values.insert(var.key.clone(), var.value.clone());
+                }
+            } else {
+                let val = if !var.value.is_empty() {
+                    var.value.clone()
+                } else {
+                    var.initial_value.clone().unwrap_or_default()
+                };
+                values.insert(var.key.clone(), val);
+            }
+        }
+        Ok((env, values, secret_keys))
     }
 
     /// Deletes an environment and removes its variable vault entries
@@ -2130,12 +2275,22 @@ impl ApiStore {
                 true
             }
             ConflictStrategy::Replace => {
+                let mut was_pinned = false;
                 if let Some(other_id) = exists_by_name.filter(|other| *other != collection.id) {
+                    was_pinned |= self
+                        .get_collection(&other_id)
+                        .map(|c| c.pinned)
+                        .unwrap_or(false);
                     self.delete_collection(&other_id)?;
                 }
                 if exists_by_id {
+                    was_pinned |= self
+                        .get_collection(&collection.id)
+                        .map(|c| c.pinned)
+                        .unwrap_or(false);
                     self.delete_collection(&collection.id)?;
                 }
+                collection.pinned |= was_pinned;
                 true
             }
             ConflictStrategy::KeepBoth => {
@@ -2370,6 +2525,11 @@ CREATE TABLE IF NOT EXISTS api_drafts (
 );
 CREATE INDEX IF NOT EXISTS idx_api_drafts_status ON api_drafts (status);
 CREATE INDEX IF NOT EXISTS idx_api_drafts_created ON api_drafts (created_at DESC);
+"#,
+r#"
+ALTER TABLE collections ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_collections_pinned_sort
+    ON collections (pinned DESC, sort_order, name COLLATE NOCASE);
 "#];
 
 /// Applies the mandatory pragmas to a freshly opened connection.
@@ -3805,5 +3965,241 @@ mod tests {
         let matched = store.list_cookies_for_host("example.com", "/", true).unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].name, "fresh");
+    }
+
+    #[test]
+    fn pinning_collections_persists_and_orders_pinned_first() {
+        let (_dir, store, _secrets) = file_store();
+        let alpha = Collection {
+            id: "alpha".into(),
+            name: "Alpha".into(),
+            ..Collection::default()
+        };
+        let beta = Collection {
+            id: "beta".into(),
+            name: "Beta".into(),
+            ..Collection::default()
+        };
+        let zeta = Collection {
+            id: "zeta".into(),
+            name: "Zeta".into(),
+            ..Collection::default()
+        };
+        store.upsert_collection(&alpha).unwrap();
+        store.upsert_collection(&beta).unwrap();
+        store.upsert_collection(&zeta).unwrap();
+
+        let ids = |list: Vec<Collection>| list.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let tree_ids = |list: Vec<CollectionTree>| {
+            list.into_iter().map(|t| t.collection.id).collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids(store.list_collections().unwrap()), vec!["alpha", "beta", "zeta"]);
+
+        let updated = store.set_collection_pinned("zeta", true).unwrap();
+        assert!(updated.pinned);
+        assert_eq!(ids(store.list_collections().unwrap()), vec!["zeta", "alpha", "beta"]);
+        assert_eq!(
+            tree_ids(store.list_collection_trees().unwrap()),
+            vec!["zeta", "alpha", "beta"]
+        );
+
+        store.set_collection_pinned("beta", true).unwrap();
+        assert_eq!(ids(store.list_collections().unwrap()), vec!["beta", "zeta", "alpha"]);
+
+        let unpinned = store.set_collection_pinned("zeta", false).unwrap();
+        assert!(!unpinned.pinned);
+        assert_eq!(ids(store.list_collections().unwrap()), vec!["beta", "alpha", "zeta"]);
+
+        let err = store.set_collection_pinned("missing", true).unwrap_err();
+        assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[test]
+    fn migrates_v1_collections_table_without_pinned_column() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("api.db");
+        let legacy_col = Collection {
+            id: "legacy-1".into(),
+            name: "Legacy".into(),
+            pinned: false,
+            ..Collection::default()
+        };
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![dt_string(&Utc::now())],
+            )
+            .unwrap();
+            let blob = compress_blob(&legacy_col).unwrap();
+            conn.execute(
+                "INSERT INTO collections (id, name, description, sort_order, updated_at, payload_zstd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    legacy_col.id,
+                    legacy_col.name,
+                    legacy_col.description,
+                    legacy_col.sort_order,
+                    dt_string(&legacy_col.updated_at),
+                    blob
+                ],
+            )
+            .unwrap();
+        }
+
+        let secrets: Arc<dyn SecretStore> = Arc::new(qdx_core::MemorySecretStore::new());
+        let store = ApiStore::open(&db_path, secrets.clone()).unwrap();
+        let loaded = store.get_collection("legacy-1").unwrap();
+        assert!(!loaded.pinned);
+
+        store.set_collection_pinned("legacy-1", true).unwrap();
+        drop(store);
+
+        let reopened = ApiStore::open(&db_path, secrets).unwrap();
+        assert!(reopened.get_collection("legacy-1").unwrap().pinned);
+    }
+
+    #[test]
+    fn import_dir_replace_preserves_pinned_flag() {
+        let (_dir, store, _secrets) = file_store();
+        let col = Collection {
+            id: "col-pin".into(),
+            name: "Pinned API".into(),
+            ..Collection::default()
+        };
+        store.upsert_collection(&col).unwrap();
+        let export_dir = tempfile::TempDir::new().unwrap();
+        store.export_to_dir(export_dir.path()).unwrap();
+
+        store.set_collection_pinned("col-pin", true).unwrap();
+        assert!(store.get_collection("col-pin").unwrap().pinned);
+
+        store
+            .import_from_dir(export_dir.path(), ConflictStrategy::Replace)
+            .unwrap();
+        assert!(store.get_collection("col-pin").unwrap().pinned);
+    }
+
+    #[test]
+    fn resolve_environment_vars_returns_plain_and_secret_enabled_vars() {
+        let (_dir, store, _secrets) = file_store();
+        let env = Environment {
+            id: "env-resolve".into(),
+            name: "Dev".into(),
+            variables: vec![
+                EnvVariable::plain("host", "auth.example.com"),
+                EnvVariable {
+                    key: "fallback_var".into(),
+                    value: String::new(),
+                    initial_value: Some("from-initial".into()),
+                    enabled: true,
+                    secret: false,
+                    vault_ref: None,
+                    description: None,
+                },
+                EnvVariable {
+                    key: "disabled_plain".into(),
+                    value: "nope".into(),
+                    enabled: false,
+                    ..EnvVariable::default()
+                },
+                EnvVariable {
+                    key: "sso_token".into(),
+                    value: "tok-secret".into(),
+                    enabled: true,
+                    secret: true,
+                    ..EnvVariable::default()
+                },
+                EnvVariable {
+                    key: "disabled_secret".into(),
+                    value: "hidden-disabled".into(),
+                    enabled: false,
+                    secret: true,
+                    ..EnvVariable::default()
+                },
+                EnvVariable {
+                    key: "template_token".into(),
+                    value: "{{sso_token}}".into(),
+                    enabled: true,
+                    secret: true,
+                    ..EnvVariable::default()
+                },
+            ],
+            ..Environment::default()
+        };
+        store.upsert_environment(&env).unwrap();
+
+        let (_loaded, values, secret_keys) = store.resolve_environment_vars(&env.id).unwrap();
+        assert_eq!(values.get("host").map(String::as_str), Some("auth.example.com"));
+        assert_eq!(values.get("fallback_var").map(String::as_str), Some("from-initial"));
+        assert_eq!(values.get("sso_token").map(String::as_str), Some("tok-secret"));
+        // Secret template references are not stored inline or written to the vault
+        // by sanitize_env_variables_for_storage, so they stay tracked as secret keys only.
+        assert!(!values.contains_key("template_token"));
+        assert!(!values.contains_key("disabled_plain"));
+        assert!(!values.contains_key("disabled_secret"));
+        assert!(secret_keys.contains("sso_token"));
+        assert!(secret_keys.contains("template_token"));
+        assert!(!secret_keys.contains("host"));
+        assert!(!secret_keys.contains("disabled_secret"));
+    }
+
+    #[test]
+    fn set_collection_and_global_variables_persist_plain_and_vault_secrets() {
+        let secrets = Arc::new(MemorySecretStore::new());
+        let store = ApiStore::open_in_memory(secrets).unwrap();
+        let col = Collection {
+            id: "col-vars".into(),
+            name: "Vars".into(),
+            ..Collection::default()
+        };
+        store.upsert_collection(&col).unwrap();
+
+        store
+            .set_collection_variable(&col.id, "base_host", "api.example.com", false)
+            .unwrap();
+        store
+            .set_collection_variable(&col.id, "col_secret", "s3cr3t", true)
+            .unwrap();
+        let reloaded = store.get_collection(&col.id).unwrap();
+        let plain = reloaded
+            .variables
+            .iter()
+            .find(|v| v.key == "base_host")
+            .unwrap();
+        assert_eq!(plain.value, "api.example.com");
+        assert!(!plain.secret);
+        let sec = reloaded
+            .variables
+            .iter()
+            .find(|v| v.key == "col_secret")
+            .unwrap();
+        assert!(sec.secret);
+        assert!(sec.value.is_empty(), "secret must not persist inline");
+        assert_eq!(
+            store
+                .resolve_secret(sec.vault_ref.as_deref().unwrap())
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "s3cr3t"
+        );
+
+        store.set_global_variable("region", "ap-southeast-1", false).unwrap();
+        store.set_global_variable("g_token", "tok-global", true).unwrap();
+        let g = store.get_globals().unwrap().unwrap();
+        let (_, values, secret_keys) = store.resolve_environment_vars(&g.id).unwrap();
+        assert_eq!(values.get("region").map(String::as_str), Some("ap-southeast-1"));
+        assert_eq!(values.get("g_token").map(String::as_str), Some("tok-global"));
+        assert!(secret_keys.contains("g_token"));
     }
 }

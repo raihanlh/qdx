@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -28,8 +28,9 @@ use qdx_core::EnvironmentTag;
 
 use crate::api::tabular_nums;
 use crate::results_grid::render_empty_state;
+use crate::runtime::MAX_PERSISTED_EXPANDED_IDS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ApiSidebarSection {
     #[default]
     Collections,
@@ -37,6 +38,62 @@ pub enum ApiSidebarSection {
     History,
     Cookies,
     Mock,
+}
+
+impl ApiSidebarSection {
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Collections => "collections",
+            Self::Environments => "environments",
+            Self::History => "history",
+            Self::Cookies => "cookies",
+            Self::Mock => "mock",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "environments" => Self::Environments,
+            "history" => Self::History,
+            "cookies" => Self::Cookies,
+            "mock" => Self::Mock,
+            _ => Self::Collections,
+        }
+    }
+
+    pub const fn filter_placeholder(self) -> Option<&'static str> {
+        match self {
+            Self::Collections => Some("Filter requests…"),
+            Self::Environments => Some("Filter variables…"),
+            Self::History => Some("Filter history…"),
+            Self::Cookies => Some("Filter cookies…"),
+            Self::Mock => None,
+        }
+    }
+}
+
+fn env_var_matches(v: &qdx_api::model::EnvVariable, q: &str) -> bool {
+    q.is_empty()
+        || v.key.to_ascii_lowercase().contains(q)
+        || (!v.secret && v.value.to_ascii_lowercase().contains(q))
+}
+
+fn history_entry_matches(entry: &ApiHistoryEntry, q: &str) -> bool {
+    q.is_empty()
+        || entry.url_redacted.to_ascii_lowercase().contains(q)
+        || entry.request_name.to_ascii_lowercase().contains(q)
+        || entry.method.as_str().to_ascii_lowercase().contains(q)
+        || entry
+            .status_code
+            .is_some_and(|c| c.to_string().contains(q))
+}
+
+fn cookie_matches(c: &CookieRecord, q: &str) -> bool {
+    q.is_empty()
+        || c.name.to_ascii_lowercase().contains(q)
+        || c.domain.to_ascii_lowercase().contains(q)
+        || c.path.to_ascii_lowercase().contains(q)
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +119,10 @@ pub enum ApiSidebarEvent {
         folder_id: Option<String>,
     },
     DuplicateRequest(String),
+    TogglePinCollection {
+        collection_id: String,
+        pinned: bool,
+    },
     DeleteCollection(String),
     DeleteRequest(String),
     OpenImportPostman,
@@ -69,6 +130,7 @@ pub enum ApiSidebarEvent {
     OpenHistory(ApiHistoryEntry),
     EnvironmentsChanged,
     CookiesChanged,
+    SessionStateChanged,
     StartMock {
         collection_id: String,
         port: u16,
@@ -90,6 +152,7 @@ pub struct ApiSidebarView {
     mock_logs: Vec<MockRequestLog>,
     mock_collection_id: Option<String>,
     expanded_ids: BTreeSet<String>,
+    has_saved_expanded: bool,
     selected_env_edit_id: Option<String>,
 
     filter_input: Entity<InputState>,
@@ -98,7 +161,7 @@ pub struct ApiSidebarView {
     new_var_val_input: Entity<InputState>,
     new_var_secret: bool,
     mock_port_input: Entity<InputState>,
-    filter_text: String,
+    filters: HashMap<ApiSidebarSection, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,8 +169,13 @@ impl EventEmitter<ApiSidebarEvent> for ApiSidebarView {}
 
 impl ApiSidebarView {
     pub fn new(api_store: Arc<ApiStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter requests…"));
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                ApiSidebarSection::Collections
+                    .filter_placeholder()
+                    .unwrap_or("Filter…"),
+            )
+        });
         let new_env_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New environment name"));
         let new_var_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
@@ -123,7 +191,12 @@ impl ApiSidebarView {
             window,
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.filter_text = state.read(cx).value().to_string();
+                    let value = state.read(cx).value().to_string();
+                    if value.is_empty() {
+                        this.filters.remove(&this.section);
+                    } else {
+                        this.filters.insert(this.section, value);
+                    }
                     cx.notify();
                 }
             },
@@ -141,6 +214,7 @@ impl ApiSidebarView {
             mock_logs: Vec::new(),
             mock_collection_id: None,
             expanded_ids: BTreeSet::new(),
+            has_saved_expanded: false,
             selected_env_edit_id: None,
             filter_input,
             new_env_name_input,
@@ -148,9 +222,78 @@ impl ApiSidebarView {
             new_var_val_input,
             new_var_secret: false,
             mock_port_input,
-            filter_text: String::new(),
+            filters: HashMap::new(),
             _subscriptions: vec![sub],
         }
+    }
+
+    fn current_filter(&self) -> String {
+        self.filters
+            .get(&self.section)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn current_filter_lower(&self) -> String {
+        self.current_filter().trim().to_ascii_lowercase()
+    }
+
+    pub fn restore_session(
+        &mut self,
+        section: ApiSidebarSection,
+        expanded_ids: Vec<String>,
+        has_saved_expanded: bool,
+        selected_env_edit_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.section = section;
+        self.expanded_ids = expanded_ids
+            .into_iter()
+            .take(MAX_PERSISTED_EXPANDED_IDS)
+            .collect();
+        self.has_saved_expanded = has_saved_expanded;
+        self.selected_env_edit_id = selected_env_edit_id;
+        if let Some(ph) = section.filter_placeholder() {
+            let saved = self.current_filter();
+            self.filter_input.update(cx, |input, cx| {
+                input.set_placeholder(ph, window, cx);
+                input.set_value(saved, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn session_state(&self) -> (ApiSidebarSection, Vec<String>, bool, Option<String>) {
+        (
+            self.section,
+            self.expanded_ids
+                .iter()
+                .take(MAX_PERSISTED_EXPANDED_IDS)
+                .cloned()
+                .collect(),
+            self.has_saved_expanded,
+            self.selected_env_edit_id.clone(),
+        )
+    }
+
+    fn set_section(
+        &mut self,
+        sec: ApiSidebarSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.section = sec;
+        if let Some(ph) = sec.filter_placeholder() {
+            let saved = self.current_filter();
+            self.filter_input.update(cx, |input, cx| {
+                input.set_placeholder(ph, window, cx);
+                input.set_value(saved, window, cx);
+            });
+        }
+        cx.emit(ApiSidebarEvent::SessionStateChanged);
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -165,7 +308,7 @@ impl ApiSidebarView {
         mock_logs: Vec<MockRequestLog>,
         cx: &mut Context<Self>,
     ) {
-        if self.expanded_ids.is_empty() && trees.len() <= 5 {
+        if !self.has_saved_expanded && self.expanded_ids.is_empty() && trees.len() <= 5 {
             for t in &trees {
                 self.expanded_ids.insert(t.collection.id.clone());
             }
@@ -189,45 +332,12 @@ impl ApiSidebarView {
     }
 
     fn toggle_expand(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.has_saved_expanded = true;
         if !self.expanded_ids.remove(id) {
             self.expanded_ids.insert(id.to_string());
         }
+        cx.emit(ApiSidebarEvent::SessionStateChanged);
         cx.notify();
-    }
-
-    fn method_color(method: &HttpMethod, protocol: ProtocolKind, cx: &Context<Self>) -> gpui_kit::Hsla {
-        match protocol {
-            ProtocolKind::Graphql => cx.theme().chart_4,
-            ProtocolKind::Websocket => cx.theme().chart_2,
-            ProtocolKind::Sse => cx.theme().info,
-            ProtocolKind::Grpc => cx.theme().primary,
-            ProtocolKind::Http => match method {
-                HttpMethod::Get => cx.theme().success,
-                HttpMethod::Post => cx.theme().warning,
-                HttpMethod::Put | HttpMethod::Patch => cx.theme().info,
-                HttpMethod::Delete => cx.theme().danger,
-                _ => cx.theme().muted_foreground,
-            },
-        }
-    }
-
-    fn method_label(method: &HttpMethod, protocol: ProtocolKind) -> &'static str {
-        match protocol {
-            ProtocolKind::Graphql => "GQL",
-            ProtocolKind::Websocket => "WS",
-            ProtocolKind::Sse => "SSE",
-            ProtocolKind::Grpc => "gRPC",
-            ProtocolKind::Http => match method {
-                HttpMethod::Get => "GET",
-                HttpMethod::Post => "POST",
-                HttpMethod::Put => "PUT",
-                HttpMethod::Patch => "PTCH",
-                HttpMethod::Delete => "DEL",
-                HttpMethod::Head => "HEAD",
-                HttpMethod::Options => "OPT",
-                HttpMethod::Custom(_) => "HTTP",
-            },
-        }
     }
 
     fn env_dot_color(tag: EnvironmentTag, cx: &Context<Self>) -> gpui_kit::Hsla {
@@ -263,11 +373,11 @@ impl ApiSidebarView {
                 .into_any_element();
         }
 
-        let q = self.filter_text.trim().to_ascii_lowercase();
-        let mut rows = Vec::new();
+        let q = self.current_filter_lower();
+        let mut pinned_entries = Vec::new();
+        let mut unpinned_entries = Vec::new();
         for tree in &self.trees {
-            let col_id = tree.collection.id.clone();
-            let col_name = tree.collection.name.clone();
+            let col_name = &tree.collection.name;
             let matching_reqs: Vec<_> = tree
                 .requests
                 .iter()
@@ -281,123 +391,255 @@ impl ApiSidebarView {
             if !q.is_empty() && matching_reqs.is_empty() {
                 continue;
             }
-            let expanded = !q.is_empty() || self.expanded_ids.contains(&col_id);
-            let col_id_toggle = col_id.clone();
-            let col_id_new = col_id.clone();
-            let col_id_folder = col_id.clone();
-            let col_id_run = col_id.clone();
-            let col_id_load = col_id.clone();
-            let col_id_del = col_id.clone();
-            let view = cx.entity();
-
-            let col_row = h_flex()
-                .id(SharedString::from(format!("api-col-{col_id}")))
-                .w_full()
-                .px_2()
-                .py_1()
-                .gap_1p5()
-                .items_center()
-                .rounded(cx.theme().radius)
-                .hover(|s| s.bg(cx.theme().list_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_expand(&col_id_toggle, cx);
-                }))
-                .child(
-                    Icon::new(if expanded {
-                        LucideIcon::ChevronDown
-                    } else {
-                        LucideIcon::ChevronRight
-                    })
-                    .xsmall()
-                    .flex_shrink_0()
-                    .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    Icon::new(LucideIcon::Folder)
-                        .xsmall()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(SharedString::from(col_name)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .font_features(tabular_nums())
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tree.requests.len().to_string()),
-                )
-                .context_menu(move |menu, _, _| {
-                    let v1 = view.clone();
-                    let v2 = view.clone();
-                    let v3 = view.clone();
-                    let v4 = view.clone();
-                    let v5 = view.clone();
-                    let c1 = col_id_new.clone();
-                    let c2 = col_id_folder.clone();
-                    let c3 = col_id_run.clone();
-                    let c4 = col_id_load.clone();
-                    let c5 = col_id_del.clone();
-                    menu.item(PopupMenuItem::new("New request").on_click(move |_, _, cx| {
-                        v1.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::NewRequest {
-                                collection_id: c1.clone(),
-                                folder_id: None,
-                            });
-                        });
-                    }))
-                    .item(PopupMenuItem::new("New folder").on_click(move |_, _, cx| {
-                        v2.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::NewFolder {
-                                collection_id: c2.clone(),
-                                parent_folder_id: None,
-                            });
-                        });
-                    }))
-                    .separator()
-                    .item(PopupMenuItem::new("Run collection").on_click(move |_, _, cx| {
-                        v3.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::RunCollection {
-                                collection_id: c3.clone(),
-                                folder_id: None,
-                            });
-                        });
-                    }))
-                    .item(PopupMenuItem::new("Load test…").on_click(move |_, _, cx| {
-                        v4.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::LoadTestCollection {
-                                collection_id: c4.clone(),
-                                folder_id: None,
-                            });
-                        });
-                    }))
-                    .separator()
-                    .item(PopupMenuItem::new("Delete collection").on_click(move |_, _, cx| {
-                        v5.update(cx, |_, cx| {
-                            cx.emit(ApiSidebarEvent::DeleteCollection(c5.clone()));
-                        });
-                    }))
-                });
-            rows.push(col_row.into_any_element());
-
-            if expanded {
-                self.push_folder_children(tree, None, 1, &q, &mut rows, cx);
-                for req in matching_reqs.into_iter().filter(|r| r.folder_id.is_none()) {
-                    rows.push(self.render_request_row(req, 1, cx));
-                }
+            if tree.collection.pinned {
+                pinned_entries.push((tree, matching_reqs));
+            } else {
+                unpinned_entries.push((tree, matching_reqs));
             }
         }
 
-        v_flex().w_full().px_1p5().py_1().gap_0p5().children(rows).into_any_element()
+        let mut rows = Vec::new();
+        if !pinned_entries.is_empty() {
+            rows.push(
+                div()
+                    .id("api-col-section-pinned")
+                    .px_2()
+                    .pt_1()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Pinned")
+                    .into_any_element(),
+            );
+            for (tree, matching_reqs) in &pinned_entries {
+                self.push_collection_tree(tree, matching_reqs, &q, &mut rows, cx);
+            }
+            if !unpinned_entries.is_empty() {
+                rows.push(
+                    div()
+                        .id("api-col-section-collections")
+                        .w_full()
+                        .mt_1()
+                        .pt_1p5()
+                        .px_2()
+                        .pb_0p5()
+                        .border_t_1()
+                        .border_color(cx.theme().sidebar_border)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Collections")
+                        .into_any_element(),
+                );
+            }
+        }
+        for (tree, matching_reqs) in &unpinned_entries {
+            self.push_collection_tree(tree, matching_reqs, &q, &mut rows, cx);
+        }
+
+        if !q.is_empty() && rows.is_empty() {
+            return div()
+                .p_4()
+                .child(render_empty_state(
+                    "No matching requests",
+                    Some("Try a different search term or clear the filter."),
+                ))
+                .into_any_element();
+        }
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .px_1p5()
+            .py_1()
+            .gap_0p5()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn push_collection_tree(
+        &self,
+        tree: &CollectionTree,
+        matching_reqs: &[&qdx_api::model::ApiRequestSpec],
+        q: &str,
+        rows: &mut Vec<gpui_kit::AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let col_id = tree.collection.id.clone();
+        let col_name = tree.collection.name.clone();
+        let pinned = tree.collection.pinned;
+        let expanded = !q.is_empty() || self.expanded_ids.contains(&col_id);
+        let col_id_toggle = col_id.clone();
+        let col_id_pin = col_id.clone();
+        let col_id_menu_pin = col_id.clone();
+        let col_id_new = col_id.clone();
+        let col_id_folder = col_id.clone();
+        let col_id_run = col_id.clone();
+        let col_id_load = col_id.clone();
+        let col_id_del = col_id.clone();
+        let row_group = SharedString::from(format!("api-col-grp-{col_id}"));
+        let pin_label = if pinned {
+            "Unpin collection"
+        } else {
+            "Pin collection"
+        };
+        let pin_color = if pinned {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
+        let view = cx.entity();
+
+        let col_row = h_flex()
+            .id(SharedString::from(format!("api-col-{col_id}")))
+            .group(row_group.clone())
+            .w_full()
+            .pl_2()
+            .pr_1()
+            .py_0p5()
+            .gap_1()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .hover(|s| s.bg(cx.theme().list_hover))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("api-col-toggle-{col_id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .py_0p5()
+                    .gap_1p5()
+                    .items_center()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_expand(&col_id_toggle, cx);
+                    }))
+                    .child(
+                        Icon::new(if expanded {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .xsmall()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Icon::new(LucideIcon::Folder)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(SharedString::from(col_name)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_features(tabular_nums())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tree.requests.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!pinned, |d| {
+                        d.opacity(0.0)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("api-col-pin-{col_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(LucideIcon::Pin).xsmall().text_color(pin_color))
+                            .tooltip(pin_label)
+                            .accessibility_label(pin_label)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ApiSidebarEvent::TogglePinCollection {
+                                    collection_id: col_id_pin.clone(),
+                                    pinned: !pinned,
+                                });
+                            })),
+                    ),
+            )
+            .context_menu(move |menu, _, _| {
+                let v_pin = view.clone();
+                let v1 = view.clone();
+                let v2 = view.clone();
+                let v3 = view.clone();
+                let v4 = view.clone();
+                let v5 = view.clone();
+                let c_pin = col_id_menu_pin.clone();
+                let c1 = col_id_new.clone();
+                let c2 = col_id_folder.clone();
+                let c3 = col_id_run.clone();
+                let c4 = col_id_load.clone();
+                let c5 = col_id_del.clone();
+                menu.item(PopupMenuItem::new(pin_label).on_click(move |_, _, cx| {
+                    v_pin.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::TogglePinCollection {
+                            collection_id: c_pin.clone(),
+                            pinned: !pinned,
+                        });
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new("New request").on_click(move |_, _, cx| {
+                    v1.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::NewRequest {
+                            collection_id: c1.clone(),
+                            folder_id: None,
+                        });
+                    });
+                }))
+                .item(PopupMenuItem::new("New folder").on_click(move |_, _, cx| {
+                    v2.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::NewFolder {
+                            collection_id: c2.clone(),
+                            parent_folder_id: None,
+                        });
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new("Run collection").on_click(move |_, _, cx| {
+                    v3.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::RunCollection {
+                            collection_id: c3.clone(),
+                            folder_id: None,
+                        });
+                    });
+                }))
+                .item(PopupMenuItem::new("Load test…").on_click(move |_, _, cx| {
+                    v4.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::LoadTestCollection {
+                            collection_id: c4.clone(),
+                            folder_id: None,
+                        });
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new("Delete collection").on_click(move |_, _, cx| {
+                    v5.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::DeleteCollection(c5.clone()));
+                    });
+                }))
+            });
+        rows.push(col_row.into_any_element());
+
+        if expanded {
+            self.push_folder_children(tree, None, 1, q, rows, cx);
+            for req in matching_reqs.iter().filter(|r| r.folder_id.is_none()) {
+                rows.push(self.render_request_row(req, 1, cx));
+            }
+        }
     }
 
     fn push_folder_children(
@@ -430,7 +672,8 @@ impl ApiSidebarView {
             let row = h_flex()
                 .id(SharedString::from(format!("api-fld-{fid}")))
                 .w_full()
-                .pl(gpui_kit::px(8.0 + depth as f32 * 12.0))
+                .min_w_0()
+                .pl(gpui_kit::px(8.0 + depth.min(5) as f32 * 12.0))
                 .pr_2()
                 .py_1()
                 .gap_1p5()
@@ -522,13 +765,14 @@ impl ApiSidebarView {
         let rid_dup = rid.clone();
         let rid_del = rid.clone();
         let view = cx.entity();
-        let m_label = Self::method_label(&req.method, req.protocol);
-        let m_color = Self::method_color(&req.method, req.protocol, cx);
+        let m_label = crate::api::method_short_label(&req.method, req.protocol);
+        let m_color = crate::api::method_color(&req.method, req.protocol, cx);
 
         h_flex()
             .id(SharedString::from(format!("api-req-{rid}")))
             .w_full()
-            .pl(gpui_kit::px(12.0 + depth as f32 * 12.0))
+            .min_w_0()
+            .pl(gpui_kit::px(12.0 + depth.min(5) as f32 * 12.0))
             .pr_2()
             .py_1()
             .gap_1p5()
@@ -584,18 +828,32 @@ impl ApiSidebarView {
     }
 
     fn render_environments(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let q = self.current_filter_lower();
         let selected_env = self
             .selected_env_edit_id
             .as_deref()
             .and_then(|id| self.envs.iter().find(|e| e.id == id))
             .cloned();
+        let visible_envs: Vec<&Environment> = self
+            .envs
+            .iter()
+            .filter(|env| {
+                q.is_empty()
+                    || env.name.to_ascii_lowercase().contains(&q)
+                    || env.variables.iter().any(|v| env_var_matches(v, &q))
+                    || self.selected_env_edit_id.as_deref() == Some(env.id.as_str())
+            })
+            .collect();
 
         v_flex()
             .w_full()
+            .min_w_0()
             .p_2()
             .gap_2()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.new_env_name_input).xsmall()))
                     .child(
@@ -633,7 +891,7 @@ impl ApiSidebarView {
                             })),
                     ),
             )
-            .children(self.envs.iter().map(|env| {
+            .children(visible_envs.into_iter().map(|env| {
                 let id = env.id.clone();
                 let is_sel = self.selected_env_edit_id.as_deref() == Some(&id);
                 let is_active = self.active_env_id.as_deref() == Some(&id);
@@ -652,6 +910,7 @@ impl ApiSidebarView {
                     .hover(|s| s.bg(cx.theme().list_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_env_edit_id = Some(id_sel.clone());
+                        cx.emit(ApiSidebarEvent::SessionStateChanged);
                         cx.notify();
                     }))
                     .child(div().size_2().rounded_full().flex_shrink_0().bg(dot))
@@ -679,6 +938,11 @@ impl ApiSidebarView {
             }))
             .when_some(selected_env, |el, env| {
                 let eid = env.id.clone();
+                let filtered_vars: Vec<_> = env
+                    .variables
+                    .iter()
+                    .filter(|v| env_var_matches(v, &q))
+                    .collect();
                 el.child(
                     v_flex()
                         .pt_2()
@@ -693,13 +957,25 @@ impl ApiSidebarView {
                                 .truncate()
                                 .child(format!("Variables · {}", env.name)),
                         )
-                        .children(env.variables.iter().map(|v| {
+                        .when(!q.is_empty() && filtered_vars.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("No matching variables."),
+                            )
+                        })
+                        .children(filtered_vars.into_iter().map(|v| {
                             h_flex()
                                 .w_full()
+                                .py_1()
                                 .gap_1p5()
                                 .items_center()
+                                .border_b_1()
+                                .border_color(cx.theme().sidebar_border)
                                 .text_xs()
                                 .min_w_0()
+                                .when(!v.enabled, |r| r.opacity(0.5))
                                 .child(
                                     div()
                                         .font_family(cx.theme().mono_font_family.clone())
@@ -724,20 +1000,25 @@ impl ApiSidebarView {
                         }))
                         .child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap_1()
                                 .pt_1()
-                                .child(Input::new(&self.new_var_key_input).xsmall())
-                                .child(Input::new(&self.new_var_val_input).xsmall())
+                                .child(div().w_full().min_w_0().child(Input::new(&self.new_var_key_input).xsmall()))
+                                .child(div().w_full().min_w_0().child(Input::new(&self.new_var_val_input).xsmall()))
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .gap_x_2()
+                                        .gap_y_1p5()
                                         .justify_between()
                                         .items_center()
                                         .min_w_0()
                                         .child(
                                             Checkbox::new("api-env-var-secret")
                                                 .checked(self.new_var_secret)
-                                                .label("Store in Vault")
+                                                .label("Vault secret")
                                                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                                     this.new_var_secret = *checked;
                                                     cx.notify();
@@ -789,14 +1070,30 @@ impl ApiSidebarView {
                 ))
                 .into_any_element();
         }
+        let q = self.current_filter_lower();
+        let filtered: Vec<&ApiHistoryEntry> = self
+            .history
+            .iter()
+            .filter(|entry| history_entry_matches(entry, &q))
+            .collect();
+        if !q.is_empty() && filtered.is_empty() {
+            return div()
+                .p_4()
+                .child(render_empty_state(
+                    "No matching history",
+                    Some("Try a different search term or clear the filter."),
+                ))
+                .into_any_element();
+        }
         v_flex()
             .w_full()
+            .min_w_0()
             .px_1p5()
             .py_1()
             .gap_0p5()
-            .children(self.history.iter().map(|entry| {
+            .children(filtered.into_iter().map(|entry| {
                 let e = entry.clone();
-                let m_color = Self::method_color(&entry.method, entry.protocol, cx);
+                let m_color = crate::api::method_color(&entry.method, entry.protocol, cx);
                 let (status_str, status_color) = match entry.status_code {
                     Some(c) if c < 300 => (c.to_string(), cx.theme().success),
                     Some(c) if c < 400 => (c.to_string(), cx.theme().info),
@@ -825,7 +1122,7 @@ impl ApiSidebarView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(m_color)
-                            .child(Self::method_label(&entry.method, entry.protocol)),
+                            .child(crate::api::method_short_label(&entry.method, entry.protocol)),
                     )
                     .child(
                         v_flex()
@@ -873,26 +1170,44 @@ impl ApiSidebarView {
                 ))
                 .into_any_element();
         }
+        let q = self.current_filter_lower();
+        let filtered: Vec<&CookieRecord> = self
+            .cookies
+            .iter()
+            .filter(|c| cookie_matches(c, &q))
+            .collect();
+        if !q.is_empty() && filtered.is_empty() {
+            return div()
+                .p_4()
+                .child(render_empty_state(
+                    "No matching cookies",
+                    Some("Try a different search term or clear the filter."),
+                ))
+                .into_any_element();
+        }
         v_flex()
             .w_full()
+            .min_w_0()
             .p_2()
             .gap_1p5()
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(
-                        Button::new("api-cookies-clear")
-                            .ghost()
-                            .xsmall()
-                            .flex_shrink_0()
-                            .label("Clear all")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this.api_store.clear_cookies();
-                                cx.emit(ApiSidebarEvent::CookiesChanged);
-                            })),
-                    ),
-            )
-            .children(self.cookies.iter().map(|c| {
+            .when(q.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .justify_end()
+                        .child(
+                            Button::new("api-cookies-clear")
+                                .ghost()
+                                .xsmall()
+                                .flex_shrink_0()
+                                .label("Clear all")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.api_store.clear_cookies();
+                                    cx.emit(ApiSidebarEvent::CookiesChanged);
+                                })),
+                        ),
+                )
+            })
+            .children(filtered.into_iter().map(|c| {
                 let cid = c.id.clone();
                 h_flex()
                     .w_full()
@@ -944,6 +1259,7 @@ impl ApiSidebarView {
         let is_running = self.mock_url.is_some();
         v_flex()
             .w_full()
+            .min_w_0()
             .p_3()
             .gap_2p5()
             .child(
@@ -954,6 +1270,8 @@ impl ApiSidebarView {
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .min_w_0()
@@ -1024,7 +1342,17 @@ impl ApiSidebarView {
                             .text_color(cx.theme().muted_foreground)
                             .child(log.status_code.to_string()),
                     )
-                    .child(div().flex_shrink_0().child(log.method.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(crate::api::method_color(
+                                &HttpMethod::parse_lossy(&log.method),
+                                ProtocolKind::Http,
+                                cx,
+                            ))
+                            .child(log.method.clone()),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1148,6 +1476,8 @@ impl Render for ApiSidebarView {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .text_xs()
                                                             .truncate()
                                                             .child(SharedString::from(env_label)),
@@ -1234,12 +1564,15 @@ impl Render for ApiSidebarView {
                                     }))
                             }),
                     )
-                    .child(
-                        Input::new(&self.filter_input)
-                            .xsmall()
-                            .prefix(Icon::new(LucideIcon::Search).xsmall())
-                            .cleanable(true),
-                    ),
+                    .when(self.section.filter_placeholder().is_some(), |col| {
+                        col.child(
+                            Input::new(&self.filter_input)
+                                .id("api-sidebar-filter")
+                                .xsmall()
+                                .prefix(Icon::new(LucideIcon::Search).xsmall())
+                                .cleanable(true),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1262,12 +1595,14 @@ impl Render for ApiSidebarView {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .px_1p5()
                     .py_1()
                     .gap_0p5()
                     .justify_around()
                     .border_t_1()
                     .border_color(cx.theme().sidebar_border)
+                    .bg(cx.theme().tab_bar)
                     .children([
                         (ApiSidebarSection::Collections, "Collections", LucideIcon::Folder),
                         (ApiSidebarSection::Environments, "Environments", LucideIcon::Layers),
@@ -1285,11 +1620,85 @@ impl Render for ApiSidebarView {
                             .icon(Icon::new(icon).xsmall())
                             .tooltip(label)
                             .accessibility_label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.section = sec;
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_section(sec, window, cx);
                             }))
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qdx_api::model::EnvVariable;
+
+    #[test]
+    fn filter_placeholder_tracks_searchable_sections() {
+        assert_eq!(
+            ApiSidebarSection::Collections.filter_placeholder(),
+            Some("Filter requests…")
+        );
+        assert_eq!(
+            ApiSidebarSection::Environments.filter_placeholder(),
+            Some("Filter variables…")
+        );
+        assert_eq!(
+            ApiSidebarSection::History.filter_placeholder(),
+            Some("Filter history…")
+        );
+        assert_eq!(
+            ApiSidebarSection::Cookies.filter_placeholder(),
+            Some("Filter cookies…")
+        );
+        assert_eq!(ApiSidebarSection::Mock.filter_placeholder(), None);
+    }
+
+    #[test]
+    fn env_var_matches_searches_keys_and_plain_values_only() {
+        let plain = EnvVariable::plain("webfront_url", "auth.example.com");
+        let secret = EnvVariable {
+            key: "sso_token".into(),
+            value: "top-secret-value".into(),
+            secret: true,
+            ..EnvVariable::default()
+        };
+        assert!(env_var_matches(&plain, ""));
+        assert!(env_var_matches(&plain, "webfront"));
+        assert!(env_var_matches(&plain, "example.com"));
+        assert!(!env_var_matches(&plain, "missing"));
+
+        assert!(env_var_matches(&secret, "sso_"));
+        assert!(!env_var_matches(&secret, "top-secret"));
+    }
+
+    #[test]
+    fn history_and_cookie_matchers_filter_expected_fields() {
+        let entry = ApiHistoryEntry {
+            request_name: "RequestJWT".into(),
+            method: HttpMethod::Post,
+            url_redacted: "https://auth.example.com/api/jwt/public".into(),
+            status_code: Some(200),
+            ..ApiHistoryEntry::default()
+        };
+        assert!(history_entry_matches(&entry, ""));
+        assert!(history_entry_matches(&entry, "requestjwt"));
+        assert!(history_entry_matches(&entry, "post"));
+        assert!(history_entry_matches(&entry, "example.com"));
+        assert!(history_entry_matches(&entry, "200"));
+        assert!(!history_entry_matches(&entry, "404"));
+
+        let cookie = CookieRecord {
+            name: "session_id".into(),
+            domain: "auth.example.com".into(),
+            path: "/api".into(),
+            value: "super-secret-cookie".into(),
+            ..CookieRecord::default()
+        };
+        assert!(cookie_matches(&cookie, ""));
+        assert!(cookie_matches(&cookie, "session"));
+        assert!(cookie_matches(&cookie, "example"));
+        assert!(cookie_matches(&cookie, "/api"));
+        assert!(!cookie_matches(&cookie, "super-secret"));
     }
 }

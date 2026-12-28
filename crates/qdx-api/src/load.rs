@@ -924,7 +924,12 @@ fn build_load_client(timeout: Duration) -> Result<reqwest::Client> {
         .pool_max_idle_per_host(512)
         .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .map_err(|err| ApiError::LoadTest(format!("failed to build load-test HTTP client: {err}")))
+        .map_err(|err| {
+            ApiError::LoadTest(format!(
+                "failed to build load-test HTTP client: {}",
+                crate::error::format_error_chain(&err)
+            ))
+        })
 }
 
 fn method_builder(
@@ -1070,7 +1075,11 @@ async fn execute_load_request(
                 Some(latency_us),
                 None,
                 true,
-                Some(&format!("{}: request failed: {err}", target.name)),
+                Some(&format!(
+                    "{}: request failed: {}",
+                    target.name,
+                    crate::error::format_error_chain(&err)
+                )),
                 0,
             );
             return;
@@ -1094,7 +1103,11 @@ async fn execute_load_request(
                     }
                 }
                 Err(err) => {
-                    transport_error = Some(format!("{}: body read failed: {err}", target.name));
+                    transport_error = Some(format!(
+                        "{}: body read failed: {}",
+                        target.name,
+                        crate::error::format_error_chain(&err)
+                    ));
                     break;
                 }
             }
