@@ -12,6 +12,7 @@ use gpui_kit::component::{
         Editor, EditorState, Input, InputEvent, InputState, TextDecorationCollection, Textarea,
         TextareaState,
     },
+    menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{ResizableState, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
     spinner::Spinner,
@@ -1429,17 +1430,11 @@ impl ApiRequestPaneView {
         }
     }
 
-    fn cycle_method(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active_ix) {
-            tab.request.method = match tab.request.method {
-                HttpMethod::Get => HttpMethod::Post,
-                HttpMethod::Post => HttpMethod::Put,
-                HttpMethod::Put => HttpMethod::Patch,
-                HttpMethod::Patch => HttpMethod::Delete,
-                HttpMethod::Delete => HttpMethod::Head,
-                HttpMethod::Head => HttpMethod::Options,
-                _ => HttpMethod::Get,
-            };
+    fn set_method(&mut self, method: HttpMethod, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active_ix)
+            && tab.request.method != method
+        {
+            tab.request.method = method;
             tab.dirty = true;
             cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
             cx.notify();
@@ -2602,27 +2597,77 @@ impl Render for ApiRequestPaneView {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child({
-                        let m_text = if tab.request.protocol == ProtocolKind::Http {
-                            tab.request.method.as_str().to_string()
+                        let is_http = tab.request.protocol == ProtocolKind::Http;
+                        let current_method = tab.request.method.clone();
+                        let m_text = if is_http {
+                            current_method.as_str().to_string()
                         } else {
                             tab.request.protocol.label().to_string()
                         };
                         let m_color =
-                            crate::api::method_color(&tab.request.method, tab.request.protocol, cx);
-                        Button::new("api-method-btn")
+                            crate::api::method_color(&current_method, tab.request.protocol, cx);
+                        let btn = Button::new("api-method-btn")
                             .outline()
                             .small()
                             .flex_shrink_0()
-                            .tooltip("Cycle HTTP method")
+                            .tooltip(if is_http {
+                                "Select HTTP method"
+                            } else {
+                                "Protocol"
+                            })
                             .accessibility_label(format!("HTTP method {m_text}"))
                             .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(m_color)
-                                    .child(m_text),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_method(cx)))
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(m_color)
+                                            .child(m_text),
+                                    )
+                                    .when(is_http, |row| {
+                                        row.child(
+                                            Icon::new(LucideIcon::ChevronDown)
+                                                .xsmall()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                    }),
+                            );
+                        if is_http {
+                            let view = cx.entity();
+                            let methods = [
+                                HttpMethod::Get,
+                                HttpMethod::Post,
+                                HttpMethod::Put,
+                                HttpMethod::Patch,
+                                HttpMethod::Delete,
+                                HttpMethod::Head,
+                                HttpMethod::Options,
+                            ];
+                            btn.dropdown_menu(move |mut menu, _, _| {
+                                for method in &methods {
+                                    let is_selected = *method == current_method;
+                                    let selected_method = method.clone();
+                                    let view = view.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(method.as_str())
+                                            .checked(is_selected)
+                                            .on_click(move |_, _, cx| {
+                                                let m = selected_method.clone();
+                                                view.update(cx, |pane, cx| {
+                                                    pane.set_method(m, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            })
+                            .into_any_element()
+                        } else {
+                            btn.into_any_element()
+                        }
                     })
                     .child(
                         div()
