@@ -1,0 +1,93 @@
+# qdx
+
+> Local-first universal database connector built in Rust and GPUI. Native desktop workbench, scriptable CLI, remote HTTP/HTTPS API, and safe-tools-only MCP server. Zero telemetry; OS Keychain-only secrets.
+
+- Repository: https://github.com/raihanlh/qdx
+- Companion Blood rewrite: https://github.com/raihanlh/qdx-blood
+- License: MIT
+- Toolchain: Rust 1.98.0
+- Current workspace version: 0.1.0 (no tagged prebuilt release binaries yet; build from source or local Dockerfile)
+
+## Build from source
+
+```bash
+git clone https://github.com/raihanlh/qdx.git
+cd qdx
+cargo build --release
+```
+
+Headless server build (no GPUI / desktop libs):
+
+```bash
+cargo build --release -p qdx --no-default-features
+```
+
+## Supported database engines
+
+- PostgreSQL (`postgres`, `postgresql`, `pg`): `qdx-pg`
+- MongoDB (`mongo`, `mongodb`): `qdx-mongo`
+- Redis (`redis`, `valkey`, `dragonfly`): `qdx-redis`
+- SQLite (`sqlite`, `sqlite3`): `qdx-sqlite`
+- ClickHouse (`clickhouse`, `ch`): `qdx-clickhouse`
+- MySQL (`mysql`): `qdx-mysql`
+- MariaDB (`mariadb`, `maria`): `qdx-mysql`
+- DuckDB (`duckdb`, `duck`): `qdx-duckdb`
+
+## Connect over MCP (prefer keyless stdio)
+
+```bash
+# Register with Claude Code (keyless stdio by default)
+qdx mcp install claude-code
+
+# Direct stdio server
+qdx mcp --connections local-pg,local-mongo
+```
+
+Opt-in HTTP mode binds `127.0.0.1:28430` with a Keychain bearer token (`--transport http --tls`). Prefer `stdio` unless an HTTP client is required.
+
+## MCP tools (22 registered in qdx-mcp/src/server.rs)
+
+Inspect (8):
+- `list_connections`
+- `list_workspaces`
+- `test_connection`
+- `list_schemas`
+- `describe_object`
+- `suggest_joins`
+- `get_object_stats`
+- `diagnose_connection`
+
+Query (6, read-only and bounded):
+- `run_query`
+- `explain_query` (never runs ANALYZE)
+- `sample_rows` (cap 50)
+- `count_rows`
+- `format_query`
+- `export_query_result`
+
+Audit (3):
+- `list_saved_queries`
+- `list_query_history`
+- `list_activity_log`
+
+Draft (1):
+- `draft_query` (saves a reviewable draft; never executes writes)
+
+API (4):
+- `list_api_collections`
+- `describe_api_request`
+- `list_api_environments`
+- `draft_api_request`
+
+Resources (3):
+- `qdx://connections`
+- `qdx://schema/{connection}/{object}`
+- `qdx://drafts`
+
+## Key security boundaries
+
+- Secrets stay strictly in OS Keychain (`com.qdx.credentials`), wrapped in `SecretString` with zeroize on drop.
+- SQL queries are re-parsed and checked for backslash-quote and dollar-quote tag differentials before execution.
+- Host-escape commands are refused under every policy (readonly and read-write): PostgreSQL `COPY` / FDW DDL / host-file functions, DuckDB `INSTALL`/`LOAD`/`ATTACH`/`COPY`/`read_*`, ClickHouse non-allow-listed engines and `OUTFILE`/`INFILE`, SQLite `ATTACH`/`DETACH`/`VACUUM INTO`, MongoDB cross-DB `$out`/`$merge`/`$lookup`, Redis `KEYS`/`DUMP`.
+- Database confinement enforces single-database access when `show_all_databases = false`.
+- Decoded cells cap at 1 MiB and aggregate batch results cap at 16 MiB.
