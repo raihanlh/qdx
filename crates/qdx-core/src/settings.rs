@@ -150,6 +150,18 @@ impl Default for RemoteApiSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { auto_check: true }
+    }
+}
+
 /// Non-secret user preferences persisted in `settings.toml` (`0o600`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,6 +173,7 @@ pub struct AppSettings {
     pub security: SecuritySettings,
     pub mcp: McpSettings,
     pub remote_api: RemoteApiSettings,
+    pub updates: UpdateSettings,
 }
 
 /// Persistent TOML store for [`AppSettings`] (`<config_dir>/settings.toml`).
@@ -213,13 +226,16 @@ mod tests {
         assert_eq!(settings.mcp.preferred_port, 28430);
         assert!(settings.security.approval_needed_for_unsafe_query);
         assert!(!settings.mcp.allow_remote_tls);
+        assert!(settings.updates.auto_check);
 
         settings.mcp.enabled = true;
         settings.mcp.preferred_port = 28435;
+        settings.updates.auto_check = false;
         store.save(&settings).unwrap();
 
         let reloaded = store.load().unwrap();
         assert!(reloaded.mcp.enabled);
         assert_eq!(reloaded.mcp.preferred_port, 28435);
+        assert!(!reloaded.updates.auto_check);
     }
 }

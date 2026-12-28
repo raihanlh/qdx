@@ -5,6 +5,7 @@ actions!(
     [
         OpenCommandPalette,
         OpenSettings,
+        CheckForUpdates,
         SwitchToDatabases,
         SwitchToApi,
         NewWorkspace,
@@ -69,6 +70,7 @@ pub fn register_keybindings_and_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Command Palette…", OpenCommandPalette),
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("New Connection…", NewConnection),
                 MenuItem::action("New Workspace…", NewWorkspace),

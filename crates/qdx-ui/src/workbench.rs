@@ -30,14 +30,17 @@ use qdx_api::transfer::{
     CollectionTransferReport, EnvironmentTransferReport, TransferConflict, TransferMode,
     transfer_collection, transfer_environment,
 };
+use qdx_api::updater::UpdateClient;
 use qdx_core::{
-    ApiKeyStore, AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue,
-    DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
-    ProfileStore, ProfileTransferReport, QueryClassification, QueryRiskLevel, RemoteHostStore,
-    RestrictedKeySecretStore, SaveQueryRequest, SavedQueryStore, SchemaTree, SecretStore,
-    SettingsStore, StagedEdit, StagedEditBatch, WorkspaceConfig, WorkspaceKind, WorkspaceRegistry,
-    classify_query, redis_glob_escape, redis_quote_arg, substitute_named_params, transfer_profile,
-    DEFAULT_WORKSPACE_ID,
+    ApiKeyStore, AppSettings, BrowseRequest, BuildInfo, ConnectionManager, ConnectionProfile,
+    DEFAULT_UPDATE_CHECK_TTL_SECS, DEFAULT_WORKSPACE_ID, DataValue, DraftStatus, DraftStore,
+    DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, InstallManagement, ProfileStore,
+    ProfileTransferReport, QueryClassification, QueryRiskLevel, RemoteHostStore,
+    RestrictedKeySecretStore, SaveQueryRequest, SavedQueryStore, SchemaTree, SecretStore, SemVer,
+    SettingsStore, StagedEdit, StagedEditBatch, UpdateCacheStore, UpdateCheckCache,
+    UpdateCheckResult, WorkspaceConfig, WorkspaceKind, WorkspaceRegistry, classify_query,
+    detect_install_management, is_auto_update_check_disabled_by_env, redis_glob_escape,
+    redis_quote_arg, substitute_named_params, transfer_profile,
 };
 use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
 use qdx_remote::{
@@ -46,8 +49,8 @@ use qdx_remote::{
 };
 
 use crate::actions::{
-    CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, ImportPostman, KEY_CONTEXT,
-    ManageWorkspaces, NewApiRequest, NewConnection, NewQueryTab, NewScratchWorkspace,
+    CheckForUpdates, CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, ImportPostman,
+    KEY_CONTEXT, ManageWorkspaces, NewApiRequest, NewConnection, NewQueryTab, NewScratchWorkspace,
     NewWorkspace, OpenCommandPalette, OpenSettings, Quit, RefreshSchema, RunQuery, RunSelection,
     SaveQuery, SendApiRequest, StartLoadTest, SwitchToApi, SwitchToDatabases, ToggleInspector,
     ToggleReadOnly, ToggleSidebar, ToggleTheme,
@@ -69,7 +72,9 @@ use crate::runtime::{
     PersistedDbTab, PersistedSection, PersistedViewMode, TokioBridge, WorkspaceLayoutPrefs,
     WorkspaceSessionState, truncate_utf8,
 };
-use crate::settings_view::{SettingsController, SettingsControllerEvent, SettingsDialogView};
+use crate::settings_view::{
+    SettingsController, SettingsControllerEvent, SettingsDialogView, UiUpdateStatus,
+};
 use crate::sidebar::{
     SidebarEvent, SidebarView, render_connection_status_dot, render_env_badge,
     summarize_connection_error,
@@ -487,6 +492,7 @@ pub struct WorkbenchView {
     inspector: Entity<InspectorView>,
     request_revision: u64,
     settings_open_nonce: u64,
+    update_status: UiUpdateStatus,
     modal_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
@@ -622,6 +628,15 @@ impl WorkbenchView {
                 }
                 SettingsControllerEvent::OpenImportDbeaver => {
                     this.open_dbeaver_import_dialog(window, cx);
+                }
+                SettingsControllerEvent::CheckForUpdates => {
+                    this.check_for_updates_async(true, cx);
+                }
+                SettingsControllerEvent::InstallUpdate => {
+                    this.install_update_async(cx);
+                }
+                SettingsControllerEvent::RestartForUpdate => {
+                    this.restart_for_update(cx);
                 }
             },
         ));
@@ -907,6 +922,7 @@ impl WorkbenchView {
             inspector,
             request_revision: 0,
             settings_open_nonce: 0,
+            update_status: UiUpdateStatus::Idle,
             modal_subscription: None,
             _subscriptions: subs,
         };
@@ -962,7 +978,235 @@ impl WorkbenchView {
             let ws = view.ensure_api_workspace(window, cx);
             ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
         }
+        view.maybe_start_background_update_check(cx);
         view
+    }
+
+    fn set_update_status(&mut self, next: UiUpdateStatus, cx: &mut Context<Self>) {
+        self.update_status = next.clone();
+        self.settings_controller.update(cx, |ctrl, cx| {
+            ctrl.update_status = next;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn maybe_start_background_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.tokio.is_deterministic()
+            || !self.settings.updates.auto_check
+            || is_auto_update_check_disabled_by_env()
+        {
+            return;
+        }
+        let build = BuildInfo::current("desktop");
+        if !build.has_release_pubkey() {
+            return;
+        }
+        let cache_store = UpdateCacheStore::with_dir(&self.root_config_dir);
+        if let Ok(Some(cache)) = cache_store.load()
+            && UpdateCacheStore::is_fresh(&cache, chrono::Utc::now(), DEFAULT_UPDATE_CHECK_TTL_SECS)
+        {
+            if cache.artifact_available
+                && let (Ok(current), Ok(latest)) = (
+                    SemVer::parse(build.version),
+                    SemVer::parse(&cache.latest_version),
+                )
+                && latest > current
+            {
+                // Re-verify signed manifest before offering an install button.
+                self.check_for_updates_async(false, cx);
+            }
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let task = self.tokio.spawn(cx, async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        });
+        cx.spawn(async move |_, cx| {
+            task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.check_for_updates_async(false, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_for_updates_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UiUpdateStatus::Checking | UiUpdateStatus::Downloading { .. }
+        ) {
+            return;
+        }
+        let build = BuildInfo::current("desktop");
+        if manual {
+            self.set_update_status(UiUpdateStatus::Checking, cx);
+        }
+        let config_dir = self.root_config_dir.clone();
+        let task = self.tokio.spawn(cx, async move {
+            let client = UpdateClient::for_build(&build)?;
+            let res = client.check_for_update(&build, None).await?;
+            let cache_store = UpdateCacheStore::with_dir(&config_dir);
+            let cache_entry = match &res {
+                UpdateCheckResult::UpToDate {
+                    current_version,
+                    latest_version,
+                } => UpdateCheckCache {
+                    checked_at: chrono::Utc::now(),
+                    current_version: current_version.clone(),
+                    latest_version: latest_version.clone(),
+                    notes_url: String::new(),
+                    artifact_available: false,
+                },
+                UpdateCheckResult::UpdateAvailable(offer) => UpdateCheckCache {
+                    checked_at: chrono::Utc::now(),
+                    current_version: offer.current_version.clone(),
+                    latest_version: offer.latest_version.clone(),
+                    notes_url: offer.notes_url.clone(),
+                    artifact_available: true,
+                },
+                UpdateCheckResult::NoArtifactForPlatform {
+                    current_version,
+                    latest_version,
+                    notes_url,
+                    ..
+                } => UpdateCheckCache {
+                    checked_at: chrono::Utc::now(),
+                    current_version: current_version.clone(),
+                    latest_version: latest_version.clone(),
+                    notes_url: notes_url.clone(),
+                    artifact_available: false,
+                },
+            };
+            let _ = cache_store.save(&cache_entry);
+            Ok::<_, qdx_core::QdxError>(res)
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome = task.await;
+            let _ = weak.update(cx, |this, cx| match outcome {
+                Ok(UpdateCheckResult::UpToDate { .. }) => {
+                    this.set_update_status(
+                        UiUpdateStatus::UpToDate {
+                            checked_at: Some(chrono::Local::now().format("%H:%M").to_string()),
+                        },
+                        cx,
+                    );
+                }
+                Ok(UpdateCheckResult::UpdateAvailable(offer)) => {
+                    this.set_update_status(UiUpdateStatus::Available(offer), cx);
+                }
+                Ok(UpdateCheckResult::NoArtifactForPlatform {
+                    latest_version,
+                    artifact_key,
+                    ..
+                }) => {
+                    if manual {
+                        this.set_update_status(
+                            UiUpdateStatus::Error(format!(
+                                "Version {latest_version} is available, but no prebuilt artifact exists for '{artifact_key}'."
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        this.set_update_status(UiUpdateStatus::Error(err.to_string()), cx);
+                    } else if matches!(this.update_status, UiUpdateStatus::Checking) {
+                        this.set_update_status(UiUpdateStatus::Idle, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_update_async(&mut self, cx: &mut Context<Self>) {
+        let offer = match self.update_status.clone() {
+            UiUpdateStatus::Available(offer) => offer,
+            _ => return,
+        };
+        let target_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_update_status(
+                    UiUpdateStatus::Error(format!("Cannot locate qdx binary: {err}")),
+                    cx,
+                );
+                return;
+            }
+        };
+        if let InstallManagement::ExternallyManaged {
+            manager,
+            upgrade_command,
+        } = detect_install_management(&target_exe)
+        {
+            self.set_update_status(
+                UiUpdateStatus::ExternallyManaged {
+                    version: offer.latest_version,
+                    manager,
+                    command: upgrade_command,
+                },
+                cx,
+            );
+            return;
+        }
+        let version = offer.latest_version.clone();
+        self.set_update_status(
+            UiUpdateStatus::Downloading {
+                version: version.clone(),
+                percent: Some(0),
+            },
+            cx,
+        );
+        let build = BuildInfo::current("desktop");
+        let task = self.tokio.spawn(cx, async move {
+            let client = UpdateClient::for_build(&build)?;
+            client
+                .download_and_install(&build, &offer, &target_exe, |_| {})
+                .await
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let outcome = task.await;
+            let _ = weak.update(cx, |this, cx| match outcome {
+                Ok(installed) => {
+                    this.set_update_status(
+                        UiUpdateStatus::ReadyToRestart {
+                            version: installed.new_version,
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.set_update_status(UiUpdateStatus::Error(err.to_string()), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn restart_for_update(&mut self, cx: &mut Context<Self>) {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_update_status(
+                    UiUpdateStatus::Error(format!("Cannot locate qdx binary to restart: {err}")),
+                    cx,
+                );
+                return;
+            }
+        };
+        self.persist_session(cx);
+        if let Err(err) = std::process::Command::new(&exe).spawn() {
+            self.set_update_status(
+                UiUpdateStatus::Error(format!("Failed restarting qdx: {err}")),
+                cx,
+            );
+            return;
+        }
+        cx.quit();
     }
 
     fn sync_query_texts_from_pane(&mut self, cx: &gpui_kit::App) {
@@ -4037,6 +4281,10 @@ impl WorkbenchView {
                     }
                     PaletteCommand::ImportDbeaver => this.open_dbeaver_import_dialog(window, cx),
                     PaletteCommand::OpenSettings => this.open_settings_dialog(0, window, cx),
+                    PaletteCommand::CheckForUpdates => {
+                        this.open_settings_dialog(9, window, cx);
+                        this.check_for_updates_async(true, cx);
+                    }
                     PaletteCommand::NewQueryTab => this.open_new_query_tab(None, window, cx),
                     PaletteCommand::CopyMcpConfig => this.copy_mcp_config(window, cx),
                     PaletteCommand::ToggleReadOnly => {
@@ -4381,6 +4629,10 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_dialog(0, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.open_settings_dialog(9, window, cx);
+                this.check_for_updates_async(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_new_connection_sheet(window, cx);
             }))
@@ -4552,6 +4804,63 @@ impl Render for WorkbenchView {
                                 .justify_end()
                                 .gap_1()
                                 .items_center()
+                                .when_some(
+                                    match &self.update_status {
+                                        UiUpdateStatus::Available(offer) => {
+                                            Some((false, offer.latest_version.clone()))
+                                        }
+                                        UiUpdateStatus::ReadyToRestart { version } => {
+                                            Some((true, version.clone()))
+                                        }
+                                        _ => None,
+                                    },
+                                    |el, (ready, version)| {
+                                        if ready {
+                                            el.child(
+                                                Button::new("titlebar-restart-update")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .flex_shrink_0()
+                                                    .tooltip("Update installed — Restart qdx to apply")
+                                                    .label(format!("Restart for v{version}"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.restart_for_update(cx);
+                                                    })),
+                                            )
+                                        } else {
+                                            el.child(
+                                                Button::new("titlebar-update-available")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .flex_shrink_0()
+                                                    .tooltip(format!(
+                                                        "Update qdx to v{version} — Open Settings…"
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .size_2()
+                                                                    .rounded_full()
+                                                                    .flex_shrink_0()
+                                                                    .bg(cx.theme().info),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child(format!("v{version}")),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_settings_dialog(9, window, cx);
+                                                    })),
+                                            )
+                                        }
+                                    },
+                                )
                                 .child({
                                     // A handle can outlive its daemon: only a live one is "on".
                                     let mcp_on = self.mcp_daemon_is_alive();

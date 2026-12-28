@@ -1,9 +1,9 @@
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::Parser;
 use qdx_cli::{
-    Cli, Commands, McpClientArg, McpSubcommand, McpTransportArg, ServeArgs, ServeSubcommand,
+    Commands, McpClientArg, McpSubcommand, McpTransportArg, ServeArgs, ServeSubcommand,
     workspaces::WorkspaceContext,
 };
 use qdx_clickhouse::ClickHouseDriverFactory;
@@ -334,8 +334,18 @@ fn exit_with_error(err: impl std::fmt::Display, code: i32) -> ! {
     std::process::exit(code);
 }
 
+const BUILD_FLAVOR: &str = if cfg!(feature = "desktop") {
+    "desktop"
+} else {
+    "headless"
+};
+
 fn main() {
-    let cli = Cli::parse();
+    if let Ok(exe) = std::env::current_exe() {
+        qdx_core::cleanup_stale_windows_backup(&exe);
+    }
+    let build = qdx_core::BuildInfo::current(BUILD_FLAVOR);
+    let cli = qdx_cli::parse_cli_with_version(&build.long_version());
     let workspace_override = cli.workspace.as_deref();
 
     if let Some(Commands::Serve(args)) = cli.command {
@@ -521,6 +531,7 @@ fn main() {
             }
         }
         Some(other) => {
+            let show_update_notice = !matches!(other, Commands::Update(_));
             // Workspace-aware commands (`qdx api`, `qdx workspaces`) resolve
             // their stores through this context, keeping every command in the
             // same workspace the core above was built for.
@@ -538,14 +549,21 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = rt.block_on(qdx_cli::run_cli_with_workspace(
+            if let Err(err) = rt.block_on(qdx_cli::run_cli_with_build(
                 other,
                 &store,
                 &manager,
                 workspace_context.as_ref(),
+                &build,
             )) {
                 let code = err.exit_code();
                 exit_with_error(err, code);
+            }
+            if show_update_notice
+                && std::io::stderr().is_terminal()
+                && let Some(notice) = qdx_cli::cached_update_notice(store.config_dir(), &build)
+            {
+                eprintln!("{notice}");
             }
         }
     }

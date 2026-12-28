@@ -7,9 +7,9 @@ use gpui_kit::{App, Entity, ParentElement as _, Styled as _, Window};
 use qdx_core::{ConnectionProfile, QueryDraft, SavedQuery, SchemaTree};
 
 use crate::actions::{
-    CopyMcpConfig, ImportDbeaver, ImportPostman, ManageWorkspaces, NewApiRequest, NewConnection,
-    NewQueryTab, NewScratchWorkspace, NewWorkspace, OpenSettings, RefreshSchema, SwitchToApi,
-    SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
+    CheckForUpdates, CopyMcpConfig, ImportDbeaver, ImportPostman, ManageWorkspaces, NewApiRequest,
+    NewConnection, NewQueryTab, NewScratchWorkspace, NewWorkspace, OpenSettings, RefreshSchema,
+    SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
 };
 use crate::results_grid::render_empty_state;
 
@@ -34,6 +34,7 @@ pub enum PaletteCommand {
     NewConnection,
     ImportDbeaver,
     OpenSettings,
+    CheckForUpdates,
     NewQueryTab,
     CopyMcpConfig,
     ToggleReadOnly,
@@ -262,6 +263,12 @@ pub fn open_command_palette(
             LucideIcon::Settings2,
             Box::new(OpenSettings),
             PaletteCommand::OpenSettings,
+        ),
+        (
+            "Check for Updates…",
+            LucideIcon::Download,
+            Box::new(CheckForUpdates),
+            PaletteCommand::CheckForUpdates,
         ),
         (
             "Copy MCP server config",

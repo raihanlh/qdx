@@ -10,15 +10,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use qdx_api::store::ApiStore;
+use qdx_api::updater::UpdateClient;
 use qdx_core::{
-    AddProfileRequest, AddRemoteHostRequest, ApiKeyStore, BrowseRequest, ConnectionManager,
-    ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, DraftStatus,
-    DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore, QdxError,
-    QueryDraft, QueryRiskLevel, RemoteHostStore, Result, SanitizedProfile, SecretString, TlsMode,
-    UpdateApiKeyRequest, WorkspaceRegistry, classify_query, discover_dbeaver_workspace,
-    hash_api_key, import_dbeaver_candidates, substitute_named_params,
+    AddProfileRequest, AddRemoteHostRequest, ApiKeyStore, BrowseRequest, BuildInfo,
+    ConnectionManager, ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT,
+    DEFAULT_REMOTE_API_PORT, DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy,
+    HistoryStore, InstallManagement, ProfileStore, QdxError, QueryDraft, QueryRiskLevel,
+    RemoteHostStore, Result, SanitizedProfile, SecretString, SemVer, TlsMode, UpdateApiKeyRequest,
+    UpdateCacheStore, UpdateCheckCache, UpdateCheckResult, WorkspaceRegistry, classify_query,
+    detect_install_management, discover_dbeaver_workspace, hash_api_key, import_dbeaver_candidates,
+    is_auto_update_check_disabled_by_env, substitute_named_params,
 };
 
 use crate::format::{
@@ -79,6 +82,64 @@ pub enum Commands {
     Api(api::ApiArgs),
     /// Manage workspaces and move/duplicate API collections or environments between them.
     Workspaces(workspaces::WorkspacesArgs),
+    /// Check for and install signed qdx updates from GitHub Releases.
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpdateOutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Check for an available update without downloading or installing it.
+    #[arg(long)]
+    pub check: bool,
+    /// Target a specific release version (e.g. `0.2.0` or `v0.2.0`).
+    #[arg(long = "version")]
+    pub version: Option<String>,
+    /// Skip the interactive confirmation prompt before installing.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Output format (`text` or `json`).
+    #[arg(long, value_enum, default_value_t = UpdateOutputFormat::Text)]
+    pub format: UpdateOutputFormat,
+}
+
+/// Parses CLI arguments using a full compile-time version string (e.g. `BuildInfo::long_version`).
+pub fn parse_cli_with_version(version: &str) -> Cli {
+    // clap's `Str` requires a `'static` borrow when constructed without the `string` feature.
+    let leaked: &'static str = Box::leak(version.to_string().into_boxed_str());
+    let matches = Cli::command()
+        .version(leaked)
+        .long_version(leaked)
+        .get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
+}
+
+/// Reads the local update-check cache (never hits the network) and returns a
+/// single sanitized stderr notice line when a newer version is available.
+#[must_use]
+pub fn cached_update_notice(config_dir: &std::path::Path, build: &BuildInfo) -> Option<String> {
+    if is_auto_update_check_disabled_by_env() {
+        return None;
+    }
+    let cache = UpdateCacheStore::with_dir(config_dir).load().ok()??;
+    if !cache.artifact_available {
+        return None;
+    }
+    let current = SemVer::parse(build.version).ok()?;
+    let latest = SemVer::parse(&cache.latest_version).ok()?;
+    if latest <= current {
+        return None;
+    }
+    Some(format!(
+        "note: qdx v{} is available (current: v{}). Run 'qdx update' to upgrade.",
+        sanitize_terminal_text(&cache.latest_version),
+        sanitize_terminal_text(build.version),
+    ))
 }
 
 #[derive(Debug, Subcommand)]
@@ -532,13 +593,26 @@ pub async fn run_cli_with_workspace(
     manager: &Arc<ConnectionManager>,
     workspace: Option<&workspaces::WorkspaceContext>,
 ) -> Result<()> {
+    let build = BuildInfo::current("desktop");
+    run_cli_with_build(command, store, manager, workspace, &build).await
+}
+
+/// Like [`run_cli_with_workspace`], passing explicit [`BuildInfo`] for `qdx update`.
+pub async fn run_cli_with_build(
+    command: Commands,
+    store: &Arc<ProfileStore>,
+    manager: &Arc<ConnectionManager>,
+    workspace: Option<&workspaces::WorkspaceContext>,
+    build: &BuildInfo,
+) -> Result<()> {
     let mut stdout = io::stdout().lock();
     let interactive = io::stdin().is_terminal();
-    run_cli_with_workspace_io(
+    run_cli_with_build_io(
         command,
         store,
         manager,
         workspace,
+        build,
         &mut io::stdin().lock(),
         &mut stdout,
         interactive,
@@ -572,6 +646,34 @@ pub async fn run_cli_with_workspace_io<R: Read, W: Write>(
     store: &Arc<ProfileStore>,
     manager: &Arc<ConnectionManager>,
     workspace: Option<&workspaces::WorkspaceContext>,
+    stdin: &mut R,
+    stdout: &mut W,
+    interactive: bool,
+) -> Result<()> {
+    let build = BuildInfo::current("desktop");
+    run_cli_with_build_io(
+        command,
+        store,
+        manager,
+        workspace,
+        &build,
+        stdin,
+        stdout,
+        interactive,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI entrypoint accepts injected I/O streams and build metadata for testability"
+)]
+pub async fn run_cli_with_build_io<R: Read, W: Write>(
+    command: Commands,
+    store: &Arc<ProfileStore>,
+    manager: &Arc<ConnectionManager>,
+    workspace: Option<&workspaces::WorkspaceContext>,
+    build: &BuildInfo,
     stdin: &mut R,
     stdout: &mut W,
     interactive: bool,
@@ -1154,6 +1256,196 @@ pub async fn run_cli_with_workspace_io<R: Read, W: Write>(
                     .map_err(api::map_api_err)?,
             };
             api::run_api_cli_with_store(args, &api, Some(manager), stdout).await
+        }
+        Commands::Update(args) => {
+            let client = UpdateClient::for_build(build)?;
+            let result = client
+                .check_for_update(build, args.version.as_deref())
+                .await?;
+
+            // Persist the latest check result best-effort for passive CLI notices and UI.
+            if args.version.is_none() {
+                let cache_store = UpdateCacheStore::with_dir(store.config_dir());
+                let cache_entry = match &result {
+                    UpdateCheckResult::UpToDate {
+                        current_version,
+                        latest_version,
+                    } => UpdateCheckCache {
+                        checked_at: Utc::now(),
+                        current_version: current_version.clone(),
+                        latest_version: latest_version.clone(),
+                        notes_url: String::new(),
+                        artifact_available: false,
+                    },
+                    UpdateCheckResult::UpdateAvailable(offer) => UpdateCheckCache {
+                        checked_at: Utc::now(),
+                        current_version: offer.current_version.clone(),
+                        latest_version: offer.latest_version.clone(),
+                        notes_url: offer.notes_url.clone(),
+                        artifact_available: true,
+                    },
+                    UpdateCheckResult::NoArtifactForPlatform {
+                        current_version,
+                        latest_version,
+                        notes_url,
+                        ..
+                    } => UpdateCheckCache {
+                        checked_at: Utc::now(),
+                        current_version: current_version.clone(),
+                        latest_version: latest_version.clone(),
+                        notes_url: notes_url.clone(),
+                        artifact_available: false,
+                    },
+                };
+                let _ = cache_store.save(&cache_entry);
+            }
+
+            if args.check || matches!(result, UpdateCheckResult::UpToDate { .. }) {
+                match args.format {
+                    UpdateOutputFormat::Json => {
+                        writeln!(
+                            stdout,
+                            "{}",
+                            serde_json::to_string_pretty(&result)
+                                .map_err(|e| QdxError::Config(e.to_string()))?
+                        )?;
+                    }
+                    UpdateOutputFormat::Text => match &result {
+                        UpdateCheckResult::UpToDate {
+                            current_version,
+                            latest_version,
+                        } => {
+                            writeln!(
+                                stdout,
+                                "qdx is up to date (v{}, latest: v{}).",
+                                sanitize_terminal_text(current_version),
+                                sanitize_terminal_text(latest_version),
+                            )?;
+                        }
+                        UpdateCheckResult::UpdateAvailable(offer) => {
+                            writeln!(
+                                stdout,
+                                "Update available: v{} -> v{} ({})",
+                                sanitize_terminal_text(&offer.current_version),
+                                sanitize_terminal_text(&offer.latest_version),
+                                sanitize_terminal_text(&offer.artifact_key),
+                            )?;
+                            writeln!(
+                                stdout,
+                                "Release notes: {}",
+                                sanitize_terminal_text(&offer.notes_url)
+                            )?;
+                        }
+                        UpdateCheckResult::NoArtifactForPlatform {
+                            current_version,
+                            latest_version,
+                            artifact_key,
+                            notes_url,
+                        } => {
+                            writeln!(
+                                stdout,
+                                "qdx v{} is available (current: v{}), but no prebuilt artifact exists for '{}'.",
+                                sanitize_terminal_text(latest_version),
+                                sanitize_terminal_text(current_version),
+                                sanitize_terminal_text(artifact_key),
+                            )?;
+                            writeln!(
+                                stdout,
+                                "Release notes: {}",
+                                sanitize_terminal_text(notes_url)
+                            )?;
+                        }
+                    },
+                }
+                return Ok(());
+            }
+
+            let offer = match result {
+                UpdateCheckResult::UpdateAvailable(o) => o,
+                UpdateCheckResult::NoArtifactForPlatform {
+                    latest_version,
+                    artifact_key,
+                    notes_url,
+                    ..
+                } => {
+                    return Err(QdxError::Config(format!(
+                        "no prebuilt artifact for '{artifact_key}' in v{latest_version}; see {notes_url}"
+                    )));
+                }
+                UpdateCheckResult::UpToDate { .. } => unreachable!("handled above"),
+            };
+
+            let target_exe = std::env::current_exe()?;
+            if let InstallManagement::ExternallyManaged {
+                manager: pkg_manager,
+                upgrade_command,
+            } = detect_install_management(&target_exe)
+            {
+                writeln!(
+                    stdout,
+                    "qdx v{} is available, but '{}' is managed by {pkg_manager}. Run `{upgrade_command}` instead.",
+                    sanitize_terminal_text(&offer.latest_version),
+                    target_exe.display()
+                )?;
+                return Ok(());
+            }
+
+            if !args.yes {
+                if !interactive {
+                    return Err(QdxError::Config(
+                        "refusing to install update without confirmation on a non-interactive terminal; pass --yes to install or --check to inspect".into(),
+                    ));
+                }
+                write!(
+                    stdout,
+                    "Update qdx v{} -> v{} at '{}'? [y/N] ",
+                    sanitize_terminal_text(&offer.current_version),
+                    sanitize_terminal_text(&offer.latest_version),
+                    target_exe.display()
+                )?;
+                stdout.flush()?;
+                let answer = read_line_from_reader(stdin)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    writeln!(stdout, "Update cancelled.")?;
+                    return Ok(());
+                }
+            }
+
+            writeln!(
+                stdout,
+                "Downloading qdx v{} ({})...",
+                sanitize_terminal_text(&offer.latest_version),
+                sanitize_terminal_text(&offer.artifact.filename),
+            )?;
+            let outcome = client
+                .download_and_install(build, &offer, &target_exe, |_| {})
+                .await?;
+            match args.format {
+                UpdateOutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "status": "updated",
+                        "previous_version": outcome.previous_version,
+                        "new_version": outcome.new_version,
+                        "installed_path": outcome.installed_path,
+                    });
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .map_err(|e| QdxError::Config(e.to_string()))?
+                    )?;
+                }
+                UpdateOutputFormat::Text => {
+                    writeln!(
+                        stdout,
+                        "Updated qdx v{} -> v{} at '{}'.",
+                        sanitize_terminal_text(&outcome.previous_version),
+                        sanitize_terminal_text(&outcome.new_version),
+                        outcome.installed_path.display()
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -2147,5 +2439,72 @@ mod tests {
             text.contains("send each remote's API key to its URL"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn update_cli_parses_flags() {
+        let cli = Cli::try_parse_from([
+            "qdx",
+            "update",
+            "--check",
+            "--version",
+            "0.2.0",
+            "--yes",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Update(args)) => {
+                assert!(args.check);
+                assert_eq!(args.version.as_deref(), Some("0.2.0"));
+                assert!(args.yes);
+                assert_eq!(args.format, UpdateOutputFormat::Json);
+            }
+            other => panic!("expected Update command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_update_notice_filters_versions() {
+        let dir = TempDir::new().unwrap();
+        let store = UpdateCacheStore::with_dir(dir.path());
+        let build = BuildInfo {
+            version: "0.1.0",
+            target: "aarch64-apple-darwin",
+            git_sha: "abc12345",
+            build_date: "",
+            flavor: "desktop",
+            release_repo: "raihanlh/qdx",
+            release_pubkey_hex: "",
+        };
+
+        assert!(cached_update_notice(dir.path(), &build).is_none());
+
+        store
+            .save(&UpdateCheckCache {
+                checked_at: Utc::now(),
+                current_version: "0.1.0".into(),
+                latest_version: "0.1.0".into(),
+                notes_url: "https://github.com/raihanlh/qdx/releases/tag/v0.1.0".into(),
+                artifact_available: true,
+            })
+            .unwrap();
+        assert!(cached_update_notice(dir.path(), &build).is_none());
+
+        store
+            .save(&UpdateCheckCache {
+                checked_at: Utc::now(),
+                current_version: "0.1.0".into(),
+                latest_version: "0.2.0".into(),
+                notes_url: "https://github.com/raihanlh/qdx/releases/tag/v0.2.0".into(),
+                artifact_available: true,
+            })
+            .unwrap();
+        if !is_auto_update_check_disabled_by_env() {
+            let notice = cached_update_notice(dir.path(), &build).unwrap();
+            assert!(notice.contains("v0.2.0"), "{notice}");
+            assert!(notice.contains("qdx update"), "{notice}");
+        }
     }
 }

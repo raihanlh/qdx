@@ -11,6 +11,7 @@ pub mod runner;
 pub mod script;
 pub mod store;
 pub mod transfer;
+pub mod updater;
 pub mod vars;
 
 pub use error::{ApiError, Result};

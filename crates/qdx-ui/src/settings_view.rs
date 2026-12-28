@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -22,10 +22,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use qdx_core::{
-    ActivityLogStore, AddRemoteHostRequest, ApiKeyRecord, ApiKeyStore, AppSettings,
+    ActivityLogStore, AddRemoteHostRequest, ApiKeyRecord, ApiKeyStore, AppSettings, BuildInfo,
     ConnectionProfile, CreateApiKeyRequest, CreatedApiKey, DEFAULT_MCP_PORT,
     DEFAULT_REMOTE_API_PORT, McpActivityEntry, ProfileStore, RemoteHostConfig, RemoteHostStore,
-    RemoteSyncResult, SecretString, SettingsStore, UpdateApiKeyRequest,
+    RemoteSyncResult, SecretString, SettingsStore, UpdateApiKeyRequest, UpdateOffer,
 };
 use qdx_mcp::current_mcp_bearer_token;
 use qdx_mcp::installer::{
@@ -38,6 +38,30 @@ use qdx_remote::{export_current_server_yaml, export_remote_public_cert};
 use crate::model::{format_tls_sans, parse_tls_sans, remote_tls_start_refusal};
 use crate::workbench::WorkbenchView;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UiUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at: Option<String>,
+    },
+    Available(UpdateOffer),
+    Downloading {
+        version: String,
+        percent: Option<u8>,
+    },
+    ReadyToRestart {
+        version: String,
+    },
+    ExternallyManaged {
+        version: String,
+        manager: &'static str,
+        command: &'static str,
+    },
+    Error(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum SettingsControllerEvent {
     SettingsChanged(AppSettings),
@@ -46,6 +70,9 @@ pub enum SettingsControllerEvent {
     SyncRemotes,
     RemotesChanged,
     OpenImportDbeaver,
+    CheckForUpdates,
+    InstallUpdate,
+    RestartForUpdate,
 }
 
 /// Shared state entity driving `gpui_kit::component::setting::Settings` pages.
@@ -95,6 +122,7 @@ pub struct SettingsController {
     /// Last failed settings write; shown at the top of the dialog so a switch never implies a
     /// protection that was not persisted.
     pub settings_save_error: Option<String>,
+    pub update_status: UiUpdateStatus,
 }
 
 impl EventEmitter<SettingsControllerEvent> for SettingsController {}
@@ -150,6 +178,7 @@ impl SettingsController {
             recent_activity,
             default_page_ix: 0,
             settings_save_error: None,
+            update_status: UiUpdateStatus::Idle,
         }
     }
 
@@ -3187,23 +3216,183 @@ impl SettingsDialogView {
             );
 
         // 10. About
+        let build = BuildInfo::current("desktop");
+        let update_status = state.update_status.clone();
+        let ctrl_updates = ctrl.clone();
+        let auto_check_ctrl = ctrl.clone();
         let about = SettingPage::new("About")
             .icon(Icon::new(LucideIcon::Info))
             .default_open(state.default_page_ix == 9)
             .group(
                 SettingGroup::new()
                     .title("qdx — Universal Database Workbench")
-                    .item(SettingItem::render(|_, _, cx| {
+                    .item(SettingItem::render(move |_, _, cx| {
                         v_flex()
                             .gap_1()
                             .text_xs()
-                            .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .child(format!("Version {}", build.long_version()))
                             .child("Offline-first · Zero telemetry · OS Keychain credential storage")
                             .child(
                                 div()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Drivers: PostgreSQL, MongoDB, SQLite, MySQL, MariaDB, Redis, ClickHouse, DuckDB"),
                             )
+                    })),
+            )
+            .group(
+                SettingGroup::new()
+                    .title("Software Updates")
+                    .item(
+                        SettingItem::new(
+                            "Automatically check for updates",
+                            SettingField::switch(
+                                {
+                                    let c = auto_check_ctrl.clone();
+                                    move |cx| c.read(cx).settings.updates.auto_check
+                                },
+                                {
+                                    let c = auto_check_ctrl;
+                                    move |val, cx| {
+                                        c.update(cx, |s, cx| {
+                                            s.persist_setting(cx, |settings| {
+                                                settings.updates.auto_check = val;
+                                            });
+                                        });
+                                    }
+                                },
+                            )
+                            .default_value(true),
+                        )
+                        .description("Check GitHub Releases once per day for signed updates."),
+                    )
+                    .item(SettingItem::render(move |_, _, cx| {
+                        let status = update_status.clone();
+                        let ctrl_btn = ctrl_updates.clone();
+                        let (status_text, status_color) = match &status {
+                            UiUpdateStatus::Idle => (
+                                "Ready to check for signed updates from GitHub Releases.".to_string(),
+                                cx.theme().muted_foreground,
+                            ),
+                            UiUpdateStatus::Checking => (
+                                "Checking for updates…".to_string(),
+                                cx.theme().muted_foreground,
+                            ),
+                            UiUpdateStatus::UpToDate { checked_at } => match checked_at {
+                                Some(ts) => (
+                                    format!("You're up to date (last checked {ts})."),
+                                    cx.theme().success,
+                                ),
+                                None => ("You're up to date.".to_string(), cx.theme().success),
+                            },
+                            UiUpdateStatus::Available(offer) => (
+                                format!(
+                                    "Version {} is available (current: {}).",
+                                    offer.latest_version, offer.current_version
+                                ),
+                                cx.theme().info,
+                            ),
+                            UiUpdateStatus::Downloading { version, percent } => match percent {
+                                Some(p) => (
+                                    format!("Downloading v{version} ({p}%)…"),
+                                    cx.theme().info,
+                                ),
+                                None => (format!("Downloading v{version}…"), cx.theme().info),
+                            },
+                            UiUpdateStatus::ReadyToRestart { version } => (
+                                format!("Version {version} is installed. Restart qdx to apply."),
+                                cx.theme().success,
+                            ),
+                            UiUpdateStatus::ExternallyManaged {
+                                version,
+                                manager,
+                                command,
+                            } => (
+                                format!(
+                                    "Version {version} is available. Managed by {manager}: run `{command}`."
+                                ),
+                                cx.theme().info,
+                            ),
+                            UiUpdateStatus::Error(err) => (err.clone(), cx.theme().danger),
+                        };
+                        let check_disabled = matches!(
+                            status,
+                            UiUpdateStatus::Checking | UiUpdateStatus::Downloading { .. }
+                        );
+                        let mut buttons = h_flex().gap_2().items_center().child(
+                            Button::new("settings-check-updates")
+                                .outline()
+                                .xsmall()
+                                .disabled(check_disabled)
+                                .label(if matches!(status, UiUpdateStatus::Checking) {
+                                    "Checking…"
+                                } else {
+                                    "Check for Updates"
+                                })
+                                .on_click({
+                                    let c = ctrl_btn.clone();
+                                    move |_, _, cx| {
+                                        c.update(cx, |_, cx| {
+                                            cx.emit(SettingsControllerEvent::CheckForUpdates);
+                                        });
+                                    }
+                                }),
+                        );
+                        match status {
+                            UiUpdateStatus::Available(offer) => {
+                                buttons = buttons.child(
+                                    Button::new("settings-install-update")
+                                        .primary()
+                                        .xsmall()
+                                        .label(format!("Download & Install v{}", offer.latest_version))
+                                        .on_click({
+                                            let c = ctrl_btn;
+                                            move |_, _, cx| {
+                                                c.update(cx, |_, cx| {
+                                                    cx.emit(SettingsControllerEvent::InstallUpdate);
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            UiUpdateStatus::ReadyToRestart { .. } => {
+                                buttons = buttons.child(
+                                    Button::new("settings-restart-update")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Restart qdx")
+                                        .on_click({
+                                            let c = ctrl_btn;
+                                            move |_, _, cx| {
+                                                c.update(cx, |_, cx| {
+                                                    cx.emit(
+                                                        SettingsControllerEvent::RestartForUpdate,
+                                                    );
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            UiUpdateStatus::ExternallyManaged { command, .. } => {
+                                buttons = buttons.child(
+                                    Button::new("settings-copy-upgrade-cmd")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(LucideIcon::Copy).xsmall())
+                                        .label("Copy Command")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                command.to_string(),
+                                            ));
+                                        }),
+                                );
+                            }
+                            _ => {}
+                        }
+                        v_flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(status_color).child(status_text))
+                            .child(buttons)
                     })),
             );
 
@@ -3251,6 +3440,7 @@ impl SettingsController {
             manual_format: self.manual_format,
             recent_activity: self.recent_activity.clone(),
             default_page_ix: self.default_page_ix,
+            update_status: self.update_status.clone(),
         }
     }
 }
@@ -3283,6 +3473,7 @@ struct ControllerSnapshot {
     manual_format: McpConfigFormat,
     recent_activity: Vec<McpActivityEntry>,
     default_page_ix: usize,
+    update_status: UiUpdateStatus,
 }
 
 impl Render for SettingsDialogView {
@@ -3979,6 +4170,35 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(log.read(cx).remote_toggles.len(), 3);
             assert_eq!(ctrl.read(cx).settings.remote_api.tls_sans, ["10.0.0.5"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn update_auto_check_persists_and_status_snapshots(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::with_dir(dir.path()));
+        let (ctrl, log) = controller(cx, AppSettings::default(), store.clone(), None, dir.path());
+
+        cx.update(|cx| {
+            assert!(ctrl.read(cx).settings.updates.auto_check);
+            assert_eq!(ctrl.read(cx).update_status, UiUpdateStatus::Idle);
+            ctrl.update(cx, |s, cx| {
+                s.persist_setting(cx, |settings| settings.updates.auto_check = false);
+                s.update_status = UiUpdateStatus::ReadyToRestart {
+                    version: "0.2.0".into(),
+                };
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(log.read(cx).changes, 1);
+            assert!(!store.load().unwrap().updates.auto_check);
+            assert_eq!(
+                ctrl.read(cx).clone_snapshot().update_status,
+                UiUpdateStatus::ReadyToRestart {
+                    version: "0.2.0".into()
+                }
+            );
         });
     }
 }

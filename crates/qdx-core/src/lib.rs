@@ -16,6 +16,7 @@ pub mod saved_queries;
 pub mod secret;
 pub mod settings;
 pub mod staged_edit;
+pub mod updater;
 pub mod workspace;
 
 pub use activity::{ActivityLogStore, McpActivityEntry};
@@ -76,9 +77,19 @@ pub use secret::{
 pub use settings::{
     AppSettings, AppearanceSettings, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, EditorSettings,
     GeneralSettings, McpSettings, RemoteApiSettings, SecuritySettings, SettingsStore,
-    TableSettings,
+    TableSettings, UpdateSettings,
 };
 pub use staged_edit::{StagedEdit, StagedEditBatch};
+pub use updater::{
+    ALLOWED_RELEASE_HOSTS, BuildInfo, DEFAULT_RELEASE_PUBKEY_HEX, DEFAULT_UPDATE_CHECK_TTL_SECS,
+    InstallManagement, MANIFEST_SCHEMA_VERSION, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    MAX_SIGNATURE_BYTES, ReleaseArtifact, ReleaseManifest, SemVer, UpdateCacheStore,
+    UpdateCheckCache, UpdateCheckResult, UpdateOffer, cleanup_stale_windows_backup,
+    detect_install_management, is_auto_update_check_disabled_by_env, parse_and_verify_manifest,
+    parse_ed25519_pubkey_hex, parse_ed25519_signature, replace_executable_atomically,
+    smoke_test_staged_binary, validate_release_tag, validate_release_url,
+    verify_manifest_signature, verify_sha256_hex,
+};
 pub use workspace::{
     CreateWorkspaceRequest, DEFAULT_WORKSPACE_ID, MAX_WORKSPACES, MAX_WORKSPACE_NAME_BYTES,
     TransferConflict, TransferMode, WorkspaceConfig, WorkspaceKind, WorkspacePaths,

@@ -44,6 +44,11 @@ impl TokioBridge {
         })
     }
 
+    #[must_use]
+    pub fn is_deterministic(&self) -> bool {
+        self.single_threaded
+    }
+
     /// Runs an async future on the Tokio runtime inside GPUI's background executor.
     pub fn spawn<F, T>(&self, cx: &gpui_kit::App, future: F) -> gpui_kit::Task<T>
     where
