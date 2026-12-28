@@ -4429,7 +4429,7 @@ impl WorkbenchView {
                     .w_full()
                     .max_h(px(280.0))
                     .min_h_0()
-                    .gap_0p5()
+                    .gap_1()
                     .overflow_y_scrollbar();
                 for ws in persisted.iter().chain(scratch.iter()) {
                     let view = view.clone();
@@ -4531,7 +4531,7 @@ impl WorkbenchView {
                 v_flex()
                     .w(px(288.0))
                     .p_1()
-                    .gap_0p5()
+                    .gap_1()
                     .child(
                         div()
                             .px_2()
