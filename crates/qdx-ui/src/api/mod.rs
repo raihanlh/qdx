@@ -698,11 +698,30 @@ impl ApiWorkspaceView {
         if let Some(tab) = self.tabs.get(self.active_tab_ix) {
             let req = &tab.request;
             let vars = self.build_vars_for_active();
-            let resolved_url = vars.interpolate(&req.url).unwrap_or_else(|_| req.url.clone());
+            // Match the regular request sender's URL resolution (query params + scheme
+            // defaulting for scheme-less hosts like `auth.example.com/path`).
+            let resolved_url = qdx_api::vars::apply_url_with_params(&req.url, &req.params, &vars)
+                .unwrap_or_else(|_| vars.interpolate(&req.url).unwrap_or_else(|_| req.url.clone()));
             let mut target = LoadTarget::new(req.name.clone(), req.method.as_str(), resolved_url);
-            target.headers = req.headers.clone();
+            target.headers = req
+                .headers
+                .iter()
+                .filter(|row| row.enabled && !row.key.trim().is_empty())
+                .map(|row| KeyValueRow {
+                    key: vars
+                        .interpolate(&row.key)
+                        .unwrap_or_else(|_| row.key.clone()),
+                    value: vars
+                        .interpolate(&row.value)
+                        .unwrap_or_else(|_| row.value.clone()),
+                    ..row.clone()
+                })
+                .collect();
             if let BodySpec::Raw { content, .. } = &req.body {
-                target.body = Some(content.clone());
+                target.body = Some(
+                    vars.interpolate(content)
+                        .unwrap_or_else(|_| content.clone()),
+                );
             }
             target.pre_request = req.scripts.pre_request.clone();
             target.post_response = req.scripts.post_response.clone();

@@ -448,7 +448,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 /// # Errors
 /// - [`ApiError::Variable`] on template depth/size violations.
 /// - [`ApiError::Validation`] when the interpolated URL does not parse.
-fn parse_request_url(raw: &str) -> std::result::Result<Url, url::ParseError> {
+pub(crate) fn parse_request_url(raw: &str) -> std::result::Result<Url, url::ParseError> {
     let trimmed = raw.trim();
     let parsed_err = match Url::parse(trimmed) {
         Ok(url) if url.host_str().is_some() || !url.cannot_be_a_base() || trimmed.contains("://") => {
@@ -508,6 +508,22 @@ fn parse_request_url(raw: &str) -> std::result::Result<Url, url::ParseError> {
     }
 
     Err(parsed_err)
+}
+
+pub(crate) fn normalize_request_url(raw: &str) -> std::result::Result<(String, Url), url::ParseError> {
+    let trimmed = raw.trim();
+    let parsed = parse_request_url(trimmed)?;
+    let normalized = if !trimmed.contains("://")
+        && matches!(parsed.scheme(), "http" | "https")
+        && !trimmed
+            .get(..parsed.scheme().len() + 1)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&format!("{}:", parsed.scheme())))
+    {
+        format!("{}://{trimmed}", parsed.scheme())
+    } else {
+        trimmed.to_string()
+    };
+    Ok((normalized, parsed))
 }
 
 pub fn apply_url_with_params(

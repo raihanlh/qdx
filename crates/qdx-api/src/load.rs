@@ -103,13 +103,7 @@ impl LoadTarget {
 // ---------------------------------------------------------------------------
 
 fn parse_lenient_url(raw: &str) -> Option<Url> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Url::parse(trimmed)
-        .ok()
-        .or_else(|| Url::parse(&format!("http://{trimmed}")).ok())
+    crate::vars::parse_request_url(raw).ok()
 }
 
 /// True when `raw_url` targets the local machine: `localhost` (including
@@ -959,6 +953,12 @@ struct LoadExecCtx<'a> {
     cancel: &'a Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadRequestOutcome {
+    Normal,
+    BuilderError,
+}
+
 /// Executes one rendered request, records latency/status/errors, runs
 /// declarative assertions (failures count as errors) and applies extractors
 /// into `local_vars`.
@@ -968,7 +968,7 @@ async fn execute_load_request(
     rendered: &RenderedLoadRequest,
     endpoint_idx: usize,
     local_vars: &mut BTreeMap<String, String>,
-) {
+) -> LoadRequestOutcome {
     let LoadExecCtx {
         client,
         state,
@@ -1052,7 +1052,7 @@ async fn execute_load_request(
 
     if let Some(err) = script_error {
         record_outcome(state, endpoint_idx, None, None, true, Some(&err), 0);
-        return;
+        return LoadRequestOutcome::Normal;
     }
 
     let started = Instant::now();
@@ -1065,7 +1065,28 @@ async fn execute_load_request(
     }
     builder = builder.timeout(timeout);
 
-    let response = match builder.send().await {
+    let request = match builder.build() {
+        Ok(request) => request,
+        Err(err) => {
+            let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            record_outcome(
+                state,
+                endpoint_idx,
+                Some(latency_us),
+                None,
+                true,
+                Some(&format!(
+                    "{}: request failed: {}",
+                    target.name,
+                    crate::error::format_error_chain(&err)
+                )),
+                0,
+            );
+            return LoadRequestOutcome::BuilderError;
+        }
+    };
+
+    let response = match client.execute(request).await {
         Ok(response) => response,
         Err(err) => {
             let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1082,7 +1103,7 @@ async fn execute_load_request(
                 )),
                 0,
             );
-            return;
+            return LoadRequestOutcome::Normal;
         }
     };
 
@@ -1224,6 +1245,7 @@ async fn execute_load_request(
     if !target.extractors.is_empty() {
         apply_extractors(&target.extractors, &body_text, &headers, local_vars);
     }
+    LoadRequestOutcome::Normal
 }
 
 /// Sleep helper that returns early when `cancel` is raised.
@@ -1282,7 +1304,8 @@ async fn closed_loop_worker(
         let vars = merged_vars(&local_vars, row);
         let rendered = render_target(target, &vars);
         state.inflight.fetch_add(1, Ordering::Relaxed);
-        execute_load_request(
+        let req_started = Instant::now();
+        let outcome = execute_load_request(
             LoadExecCtx {
                 client: &client,
                 state: &state,
@@ -1299,8 +1322,13 @@ async fn closed_loop_worker(
         state.inflight.fetch_sub(1, Ordering::Relaxed);
         request_counter = request_counter.wrapping_add(1);
 
-        if !think_time.is_zero() {
+        if outcome == LoadRequestOutcome::BuilderError {
+            sleep_cancelable(Instant::now() + Duration::from_millis(10), &cancel).await;
+        } else if !think_time.is_zero() {
             sleep_cancelable(Instant::now() + think_time, &cancel).await;
+        } else if req_started.elapsed() < Duration::from_millis(1) {
+            // Prevent tight synchronous error/loopback loops from starving `ticker_task`.
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -1460,7 +1488,7 @@ async fn run_open_loop(
             let rendered = render_target(target, &local_vars);
             task_state.inflight.fetch_add(1, Ordering::Relaxed);
             arrivals.spawn(async move {
-                execute_load_request(
+                let _ = execute_load_request(
                     LoadExecCtx {
                         client: &task_client,
                         state: &task_state,
@@ -1683,14 +1711,15 @@ fn finalize_record(
 fn validate_config_and_targets(
     config: &LoadTestConfig,
     targets: &[LoadTarget],
-) -> Result<()> {
+) -> Result<Vec<LoadTarget>> {
     if targets.is_empty() {
         return Err(ApiError::Validation(
             "load test requires at least one target".into(),
         ));
     }
+    let mut normalized_targets = Vec::with_capacity(targets.len());
     for target in targets {
-        let Some(url) = parse_lenient_url(&target.url) else {
+        let Ok((normalized_url, url)) = crate::vars::normalize_request_url(&target.url) else {
             return Err(ApiError::Validation(format!(
                 "target '{}' has an unparsable url: {}",
                 target.name, target.url
@@ -1709,6 +1738,9 @@ fn validate_config_and_targets(
                 target.name
             )));
         }
+        let mut normalized = target.clone();
+        normalized.url = normalized_url;
+        normalized_targets.push(normalized);
     }
     match &config.mode {
         LoadTestMode::FixedVus { vus, duration_secs } => {
@@ -1778,6 +1810,44 @@ fn validate_config_and_targets(
             }
         }
     }
+    Ok(normalized_targets)
+}
+
+fn preflight_static_targets(
+    client: &reqwest::Client,
+    config: &LoadTestConfig,
+    targets: &[LoadTarget],
+    timeout: Duration,
+) -> Result<()> {
+    let empty_vars = BTreeMap::new();
+    for target in targets {
+        if config.use_scripts && !target.pre_request.trim().is_empty() {
+            continue;
+        }
+        if target.url.contains("{{") {
+            continue;
+        }
+        let has_template_header = target
+            .headers
+            .iter()
+            .any(|row| row.enabled && (row.key.contains("{{") || row.value.contains("{{")));
+        if has_template_header {
+            continue;
+        }
+        let rendered = render_target(target, &empty_vars);
+        let mut builder = method_builder(client, &target.method, &rendered.url);
+        for (key, value) in &rendered.headers {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+        builder = builder.timeout(timeout);
+        if let Err(err) = builder.build() {
+            return Err(ApiError::Validation(format!(
+                "target '{}' failed to build request: {}",
+                target.name,
+                crate::error::format_error_chain(&err)
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1798,10 +1868,13 @@ pub async fn run_load_test(
     cancel: Arc<AtomicBool>,
     tick_tx: Option<Sender<LoadTickSnapshot>>,
 ) -> Result<LoadRunRecord> {
-    validate_config_and_targets(config, targets)?;
+    let normalized_targets = validate_config_and_targets(config, targets)?;
 
     // Confirmation gate — before a single request is spawned.
-    let target_urls: Vec<String> = targets.iter().map(|target| target.url.clone()).collect();
+    let target_urls: Vec<String> = normalized_targets
+        .iter()
+        .map(|target| target.url.clone())
+        .collect();
     let required_hosts = required_load_confirmation_hosts(env_tag, &target_urls, &config.mode);
     if !confirmation_matches_hosts(config.confirmed_host.as_deref(), &required_hosts) {
         let joined = required_hosts.join(",");
@@ -1817,7 +1890,8 @@ pub async fn run_load_test(
         config.timeout_ms
     });
     let client = Arc::new(build_load_client(timeout)?);
-    let targets = Arc::new(targets.to_vec());
+    preflight_static_targets(&client, config, &normalized_targets, timeout)?;
+    let targets = Arc::new(normalized_targets);
     let state = Arc::new(SharedState::new(&targets)?);
     let iteration_rows = Arc::new(config.iteration_data.clone());
     let extracted = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2595,5 +2669,133 @@ mod tests {
         assert!(record.total_requests > 0);
         assert_eq!(record.error_count, 0, "{:?}", record.error_samples);
         assert!(record.passed);
+    }
+
+    #[test]
+    fn normalize_request_url_defaults_scheme_and_preserves_templates() {
+        let (https_url, parsed) =
+            crate::vars::normalize_request_url("auth.example.com/api/jwt/public").unwrap();
+        assert_eq!(https_url, "https://auth.example.com/api/jwt/public");
+        assert_eq!(parsed.scheme(), "https");
+
+        let (http_url, parsed) =
+            crate::vars::normalize_request_url("localhost:8080/health").unwrap();
+        assert_eq!(http_url, "http://localhost:8080/health");
+        assert_eq!(parsed.scheme(), "http");
+
+        let (templated, _) =
+            crate::vars::normalize_request_url("http://127.0.0.1:8080/{{path}}").unwrap();
+        assert_eq!(templated, "http://127.0.0.1:8080/{{path}}");
+
+        assert!(crate::vars::normalize_request_url("/api/jwt/public").is_err());
+        assert!(crate::vars::normalize_request_url("{{missing}}/api").is_err());
+    }
+
+    #[tokio::test]
+    async fn run_load_test_fails_fast_on_relative_url_and_bad_header() {
+        let config = LoadTestConfig {
+            mode: LoadTestMode::FixedVus {
+                vus: 2,
+                duration_secs: 5,
+            },
+            ..LoadTestConfig::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = run_load_test(
+            &config,
+            &[LoadTarget::new("rel", "GET", "/api/jwt/public")],
+            Some(EnvironmentTag::Local),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::Validation(_)));
+
+        let err = run_load_test(
+            &config,
+            &[LoadTarget::new("unresolved", "GET", "{{base}}/api/jwt/public")],
+            Some(EnvironmentTag::Local),
+            cancel.clone(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::Validation(_)));
+
+        let mut bad_header = LoadTarget::new("hdr", "GET", "http://127.0.0.1:1/ping");
+        bad_header
+            .headers
+            .push(KeyValueRow::new("X-Bad", "line1\nline2"));
+        let err = run_load_test(
+            &config,
+            &[bad_header],
+            Some(EnvironmentTag::Local),
+            cancel,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn run_load_test_normalizes_schemeless_loopback_target() {
+        let base = start_loopback_fixture().await;
+        let schemeless = base.strip_prefix("http://").unwrap().to_string() + "/ping";
+        let config = LoadTestConfig {
+            mode: LoadTestMode::FixedVus {
+                vus: 2,
+                duration_secs: 1,
+            },
+            timeout_ms: 2_000,
+            ..LoadTestConfig::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = run_load_test(
+            &config,
+            &[LoadTarget::new("loopback", "GET", schemeless)],
+            Some(EnvironmentTag::Local),
+            cancel,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(record.total_requests > 0);
+        assert_eq!(record.error_count, 0, "{:?}", record.error_samples);
+    }
+
+    #[tokio::test]
+    async fn failing_requests_still_stream_live_ticks() {
+        let config = LoadTestConfig {
+            mode: LoadTestMode::FixedVus {
+                vus: 10,
+                duration_secs: 2,
+            },
+            timeout_ms: 500,
+            ..LoadTestConfig::default()
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = run_load_test(
+            &config,
+            &[LoadTarget::new("refused", "GET", "http://127.0.0.1:1/ping")],
+            Some(EnvironmentTag::Local),
+            cancel,
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        let mut ticks = Vec::new();
+        while let Ok(tick) = rx.try_recv() {
+            ticks.push(tick);
+        }
+        assert!(
+            ticks.len() >= 2,
+            "expected live ticks every second even when failing, got {}",
+            ticks.len()
+        );
+        assert!(ticks.iter().any(|t| t.error_count > 0 && !t.recent_errors.is_empty()));
+        assert!(record.error_count > 0);
     }
 }
