@@ -4,10 +4,12 @@ use std::sync::Arc;
 use clap::Parser;
 use qdx_cli::{
     Cli, Commands, McpClientArg, McpSubcommand, McpTransportArg, ServeArgs, ServeSubcommand,
+    workspaces::WorkspaceContext,
 };
 use qdx_clickhouse::ClickHouseDriverFactory;
 use qdx_core::{
     ApiKeyStore, ConnectionManager, DriverRegistry, ProfileStore, QdxError, RemoteHostStore,
+    RestrictedKeySecretStore, SecretStore, WorkspaceConfig, WorkspaceKind, WorkspaceRegistry,
 };
 use qdx_duckdb::DuckDbDriverFactory;
 use qdx_mcp::{
@@ -41,15 +43,76 @@ fn build_registry() -> Arc<DriverRegistry> {
     Arc::new(registry)
 }
 
-fn build_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
+/// Builds the root (default-workspace) profile store and connection manager.
+/// Desktop launch MUST always receive the root instances so `WorkbenchView`
+/// can resolve `workspaces.toml` and scope secrets per workspace without
+/// double-wrapping `ScopedSecretStore`.
+fn build_root_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
     let store = Arc::new(ProfileStore::default_store()?);
-    let registry = build_registry();
     let remote_store = Arc::new(RemoteHostStore::default_store(store.secret_store().clone())?);
-    let manager = Arc::new(
-        ConnectionManager::new(store.clone(), registry)
-            .with_remotes(remote_store, Arc::new(HttpRemoteConnector::new())),
-    );
+    let manager = ConnectionManager::new(store.clone(), build_registry())
+        .with_remotes(remote_store, Arc::new(HttpRemoteConnector::new()));
+    Ok((store, Arc::new(manager)))
+}
+
+fn build_core() -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>)> {
+    let (store, manager, _) = build_core_for_workspace(None)?;
     Ok((store, manager))
+}
+
+/// Builds the profile store and connection manager for the requested workspace:
+/// `workspace_override` (id or name) when given, the persisted active workspace
+/// otherwise. The returned manager is bound to the workspace id (pool keys are
+/// never shared between workspaces) and, for Remote workspaces, to exactly that
+/// workspace's own remote host entry.
+fn build_core_for_workspace(
+    workspace_override: Option<&str>,
+) -> anyhow::Result<(Arc<ProfileStore>, Arc<ConnectionManager>, WorkspaceConfig)> {
+    let registry = WorkspaceRegistry::default_store()?;
+    let ws = match workspace_override {
+        Some(name) => registry.get(name)?,
+        None => registry.active_workspace()?,
+    };
+    // The root secret store every workspace scopes its secrets against: the
+    // default workspace's own encrypted vault (unchanged OS keychain ACLs).
+    let root_secrets: Arc<dyn SecretStore> = Arc::new(ProfileStore::default_store()?)
+        .secret_store()
+        .clone();
+    let store = Arc::new(registry.open_profile_store(&ws, root_secrets.clone())?);
+    let paths = registry.paths_for(&ws)?;
+    let mut manager = ConnectionManager::new(store.clone(), build_registry())
+        .with_workspace_id(&ws.id)
+        .with_remote_host_filter(ws.remote_host.clone());
+    if let Some(remotes_path) = paths.remotes_path() {
+        // Default/Remote read the root `remotes.yaml`; Remote gets a single-key
+        // view restricted strictly to its bound host's `remote:<host>:api_key`.
+        // Local/Folder use their own private manifest and scoped vault view.
+        let remote_secrets: Arc<dyn SecretStore> = match ws.kind {
+            WorkspaceKind::Default => root_secrets.clone(),
+            WorkspaceKind::Remote => match ws.remote_host.as_deref() {
+                Some(host) => Arc::new(RestrictedKeySecretStore::for_remote_host(
+                    root_secrets.clone(),
+                    host,
+                )?),
+                None => {
+                    return Err(QdxError::Config(format!(
+                        "remote workspace '{}' is missing its remote_host",
+                        ws.id
+                    ))
+                    .into());
+                }
+            },
+            _ => store.secret_store().clone(),
+        };
+        manager = manager.with_remotes(
+            Arc::new(RemoteHostStore::with_path_and_secrets(
+                remotes_path,
+                remote_secrets,
+            )),
+            Arc::new(HttpRemoteConnector::new()),
+        );
+    }
+    Ok((store, Arc::new(manager), ws))
 }
 
 fn run_serve(args: ServeArgs) -> qdx_core::Result<()> {
@@ -273,8 +336,17 @@ fn exit_with_error(err: impl std::fmt::Display, code: i32) -> ! {
 
 fn main() {
     let cli = Cli::parse();
+    let workspace_override = cli.workspace.as_deref();
 
     if let Some(Commands::Serve(args)) = cli.command {
+        // The server still serves the root config dir only; refuse instead of
+        // silently ignoring a workspace the operator asked for.
+        if workspace_override.is_some() {
+            exit_with_error(
+                QdxError::Config("`qdx serve` does not support --workspace yet".into()),
+                2,
+            );
+        }
         if let Err(err) = run_serve(args) {
             let code = err.exit_code();
             exit_with_error(err, code);
@@ -282,26 +354,51 @@ fn main() {
         return;
     }
 
-    let (store, manager) = match build_core() {
-        Ok(pair) => pair,
-        Err(err) => exit_with_error(err, 2),
+    if cli.command.is_none() {
+        // Desktop launch always receives the root store/manager; `WorkbenchView`
+        // resolves `workspaces.toml` and opens the active workspace's scoped view.
+        if let Some(target) = workspace_override {
+            let registry = match WorkspaceRegistry::default_store() {
+                Ok(reg) => reg,
+                Err(err) => exit_with_error(err, 2),
+            };
+            if let Err(err) = registry.set_active(target) {
+                exit_with_error(err, 2);
+            }
+        }
+        let (store, manager) = match build_root_core() {
+            Ok(pair) => pair,
+            Err(err) => exit_with_error(err, 2),
+        };
+        #[cfg(feature = "desktop")]
+        if let Err(err) = qdx_ui::run_desktop(store, manager) {
+            exit_with_error(err, 1);
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = (store, manager);
+            eprintln!(
+                "qdx was built in headless mode (without desktop UI). Run 'qdx --help' for CLI and server commands."
+            );
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    let (store, manager) = if workspace_override.is_some() {
+        match build_core_for_workspace(workspace_override) {
+            Ok((store, manager, _)) => (store, manager),
+            Err(err) => exit_with_error(err, 2),
+        }
+    } else {
+        match build_core() {
+            Ok(pair) => pair,
+            Err(err) => exit_with_error(err, 2),
+        }
     };
 
     match cli.command {
-        None => {
-            #[cfg(feature = "desktop")]
-            if let Err(err) = qdx_ui::run_desktop(store, manager) {
-                exit_with_error(err, 1);
-            }
-            #[cfg(not(feature = "desktop"))]
-            {
-                let _ = (store, manager);
-                eprintln!(
-                    "qdx was built in headless mode (without desktop UI). Run 'qdx --help' for CLI and server commands."
-                );
-                std::process::exit(2);
-            }
-        }
+        None => unreachable!("handled above"),
         Some(Commands::Mcp(args)) => {
             if let Some(McpSubcommand::Install {
                 client,
@@ -424,6 +521,13 @@ fn main() {
             }
         }
         Some(other) => {
+            // Workspace-aware commands (`qdx api`, `qdx workspaces`) resolve
+            // their stores through this context, keeping every command in the
+            // same workspace the core above was built for.
+            let workspace_context = match WorkspaceContext::resolve(workspace_override) {
+                Ok(ctx) => Some(ctx),
+                Err(err) => exit_with_error(err, 2),
+            };
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -434,7 +538,12 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = rt.block_on(qdx_cli::run_cli(other, &store, &manager)) {
+            if let Err(err) = rt.block_on(qdx_cli::run_cli_with_workspace(
+                other,
+                &store,
+                &manager,
+                workspace_context.as_ref(),
+            )) {
                 let code = err.exit_code();
                 exit_with_error(err, code);
             }

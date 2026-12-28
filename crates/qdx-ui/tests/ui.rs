@@ -8,13 +8,17 @@ use gpui_kit::{
 };
 use qdx_core::{
     AddProfileRequest, BrowseRequest, ColumnMeta, ConnectionHealth, ConnectionManager,
-    ConnectionProfile, ContainerKind, ContainerNode, CreateDraftRequest, DataValue, DatabaseDriver,
-    DraftStatus, DraftStore, DriverCapabilities, DriverFactory, DriverKind, DriverRegistry,
-    EnvironmentTag, ExecutionPolicy, ExplainNode, ExplainPlan, FieldInfo, JoinSuggestion,
-    MemorySecretStore, MutationResult, NamespaceKind, NamespaceNode, ObjectSchema, ObjectStats,
-    ProfileStore, QueryResult, QueryResultKind, Result, SchemaTree, SecretString, StagedEdit,
-    TabularResult,
+    ConnectionProfile, ContainerKind, ContainerNode, CreateDraftRequest, CreateWorkspaceRequest,
+    DataValue, DatabaseDriver, DEFAULT_WORKSPACE_ID, DraftStatus, DraftStore, DriverCapabilities,
+    DriverFactory, DriverKind, DriverRegistry, EnvironmentTag, ExecutionPolicy, ExplainNode,
+    ExplainPlan, FieldInfo, JoinSuggestion, MemorySecretStore, MutationResult, NamespaceKind,
+    NamespaceNode, ObjectSchema, ObjectStats, ProfileStore, QueryResult, QueryResultKind, Result,
+    SchemaTree, SecretString, StagedEdit, TabularResult, WorkspaceKind, WorkspaceRegistry,
 };
+use qdx_api::model::{AuthConfig, Collection, Environment};
+use qdx_api::store::ApiStore;
+use qdx_api::transfer::{TransferConflict, TransferMode};
+use qdx_ui::api::TransferItemKind;
 use qdx_ui::actions::register_keybindings_and_menus;
 use qdx_ui::model::ViewMode;
 use qdx_ui::query_pane::QueryPaneEvent;
@@ -3221,4 +3225,775 @@ async fn workspace_session_restores_db_and_api_state_across_restart(cx: &mut Tes
         assert_eq!(api.read(cx).active_env_id(), None);
     })
     .unwrap();
+}
+
+/// Opens a workbench over an isolated temp config dir and returns the window
+/// handle plus the view entity.
+fn open_workbench(
+    cx: &mut TestAppContext,
+    _dir: &TempDir,
+    store: Arc<ProfileStore>,
+    manager: Arc<ConnectionManager>,
+    tokio: TokioBridge,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<WorkbenchView>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings_and_menus(cx);
+    });
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| WorkbenchView::new(store, manager, tokio, window, cx)),
+            )
+        })
+        .expect("open workbench window");
+    (handle, view)
+}
+
+fn local_workspace_request(name: &str) -> CreateWorkspaceRequest {
+    CreateWorkspaceRequest {
+        name: name.to_string(),
+        kind: WorkspaceKind::Local,
+        folder_path: None,
+        remote_host: None,
+    }
+}
+
+#[gpui_kit::test]
+async fn creating_and_switching_local_workspace_isolates_profiles_api_and_session(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new().unwrap();
+    // Isolate layout prefs to temp dir so host user config is untouched.
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets.clone(),
+    ));
+    store
+        .add_profile(AddProfileRequest {
+            name: "default-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://dev:pw@localhost:5432/app"),
+            env: EnvironmentTag::Local,
+            readonly: Some(false),
+            show_all_databases: false,
+            tls_mode: None,
+            replace: false,
+        })
+        .unwrap();
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let registry = WorkspaceRegistry::with_dir(dir.path());
+    let (handle, view) = open_workbench(cx, &dir, store.clone(), manager, tokio);
+    cx.run_until_parked();
+
+    // The workbench starts in the implicit default workspace with its profile.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            assert_eq!(wb.active_workspace_id(), DEFAULT_WORKSPACE_ID);
+            assert_eq!(wb.profile_names(), vec!["default-pg".to_string()]);
+            wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+            let api = wb.ensure_api_workspace(window, cx);
+            api.update(cx, |api, _| {
+                let store = api.api_store();
+                store
+                    .upsert_collection(&Collection {
+                        id: "default-col".into(),
+                        name: "Default Col".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                store
+                    .upsert_environment(&Environment {
+                        id: "default-env".into(),
+                        name: "DefaultEnv".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Create a Local workspace through the New Workspace dialog (name + kind
+    // preselected as Local) and confirm; the workbench must switch to it.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.open_create_workspace_dialog(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-create-confirm-btn").is_some());
+        window.click("workspace-create-name-input", cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        window.input("Team Staging", cx);
+        window.render_frame(cx);
+        window.click("workspace-create-confirm-btn", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    let local = registry.get("team-staging").expect("workspace registered");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |wb, cx| {
+            // The created workspace became active (and the persisted pointer moved).
+            assert_eq!(wb.active_workspace_id(), local.id);
+            assert_eq!(registry.active_workspace().unwrap().id, local.id);
+            assert!(
+                wb.profile_names().is_empty(),
+                "a fresh workspace must not inherit the default workspace's connections"
+            );
+
+            // API collections and environments are isolated per workspace.
+            let api = wb.ensure_api_workspace(window, cx);
+            api.read(cx).api_store().list_collections().unwrap().is_empty();
+            api.read(cx).api_store().list_environments().unwrap().is_empty();
+        });
+        assert!(window.try_find("workspace-switcher-btn").is_some());
+    })
+    .unwrap();
+
+    // Seed the local workspace: a profile in its own store and a collection +
+    // environment in its own API database. Its session gets a query tab.
+    let local_store = registry.open_profile_store(&local, secrets.clone()).unwrap();
+    local_store
+        .add_profile(AddProfileRequest {
+            name: "team-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://team:pw@localhost:5432/team"),
+            env: EnvironmentTag::Development,
+            readonly: Some(false),
+            show_all_databases: false,
+            tls_mode: None,
+            replace: false,
+        })
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            let api = wb.ensure_api_workspace(window, cx);
+            api.update(cx, |api, _| {
+                let store = api.api_store();
+                store
+                    .upsert_collection(&Collection {
+                        id: "team-col".into(),
+                        name: "Team Col".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                store
+                    .upsert_environment(&Environment {
+                        id: "team-env".into(),
+                        name: "TeamEnv".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Switch back to the default workspace; the local session must be persisted
+    // on the way out, and nothing from the team workspace may leak in.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.switch_workspace(
+                registry.get(DEFAULT_WORKSPACE_ID).unwrap(),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    assert!(
+        dir.path()
+            .join("workspaces")
+            .join(&local.id)
+            .join("session.json")
+            .exists(),
+        "leaving a workspace must persist its session.json in its state dir"
+    );
+    assert!(dir.path().join("session.json").exists());
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |wb, cx| {
+            assert_eq!(wb.active_workspace_id(), DEFAULT_WORKSPACE_ID);
+            assert_eq!(
+                registry.active_workspace().unwrap().id,
+                DEFAULT_WORKSPACE_ID
+            );
+            // Connections are isolated: only the default workspace's profile.
+            assert_eq!(wb.profile_names(), vec!["default-pg".to_string()]);
+            assert!(wb.profile_names().iter().all(|name| name != "team-pg"));
+
+            // API data is isolated: the default store keeps its own collection
+            // and environment and nothing from the team workspace.
+            let api = wb.ensure_api_workspace(window, cx);
+            let default_store = api.read(cx).api_store().clone();
+            let cols = default_store.list_collections().unwrap();
+            assert_eq!(cols.len(), 1);
+            assert_eq!(cols[0].id, "default-col");
+            let envs = default_store.list_environments().unwrap();
+            assert_eq!(envs.len(), 1);
+            assert_eq!(envs[0].id, "default-env");
+
+            // The team workspace's own store still holds exactly its own data.
+            let team_api = ApiStore::open_for_workspace(
+                &registry.paths_for(&local).unwrap(),
+                secrets.clone(),
+            )
+            .unwrap();
+            let team_cols = team_api.list_collections().unwrap();
+            assert_eq!(team_cols.len(), 1);
+            assert_eq!(team_cols[0].id, "team-col");
+            let team_envs = team_api.list_environments().unwrap();
+            assert_eq!(team_envs.len(), 1);
+            assert_eq!(team_envs[0].id, "team-env");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn workspace_transfer_moves_and_duplicates_with_revaulted_secrets(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+
+    const BEARER_SECRET: &str = "tok-payments-123";
+    const ENV_SECRET: &str = "sk-staging-42";
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets.clone(),
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let registry = WorkspaceRegistry::with_dir(dir.path());
+    let archive = registry
+        .create(local_workspace_request("Archive"))
+        .expect("create archive workspace");
+    let (handle, view) = open_workbench(cx, &dir, store, manager, tokio);
+    cx.run_until_parked();
+
+    // Seed the default workspace: a collection with a secret bearer token and
+    // an environment with a secret variable, both vaulted in the default store.
+    let (col_id, src_bearer_key, env_id, src_env_key) = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_section(qdx_ui::workbench::ActiveSection::Api, window, cx);
+                let api = wb.ensure_api_workspace(window, cx);
+                api.update(cx, |api, _| {
+                    let store = api.api_store();
+                    let col = Collection {
+                        id: "pay-col".into(),
+                        name: "Payments".into(),
+                        auth: AuthConfig::Bearer {
+                            token: BEARER_SECRET.into(),
+                            vault_ref: None,
+                        },
+                        ..Default::default()
+                    };
+                    store.upsert_collection(&col).unwrap();
+                    let env = Environment {
+                        id: "stg-env".into(),
+                        name: "Staging".into(),
+                        ..Default::default()
+                    };
+                    store.upsert_environment(&env).unwrap();
+                    store
+                        .set_env_variable("stg-env", "API_KEY", ENV_SECRET, true)
+                        .unwrap();
+                    let stored = store.get_collection("pay-col").unwrap();
+                    let AuthConfig::Bearer { token, vault_ref } = &stored.auth else {
+                        panic!("bearer auth expected");
+                    };
+                    assert!(token.is_empty(), "token material must be vaulted on write");
+                    let vault_ref = vault_ref.clone().expect("vault ref");
+                    let resolved = store
+                        .resolve_secret(&vault_ref)
+                        .unwrap()
+                        .expect("secret resolves in source vault");
+                    assert_eq!(resolved.expose(), BEARER_SECRET);
+                    (
+                        stored.id.clone(),
+                        vault_ref,
+                        env.id.clone(),
+                        qdx_api::model::vault_key_env_var("stg-env", "API_KEY"),
+                    )
+                })
+            })
+        })
+        .unwrap();
+
+    // Move the collection from Default to Archive.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.run_workspace_transfer(
+                TransferItemKind::Collection {
+                    id: col_id.clone(),
+                    name: "Payments".into(),
+                },
+                TransferMode::Move,
+                TransferConflict::Rename,
+                &archive.id,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    let archive_paths = registry.paths_for(&archive).unwrap();
+    let archive_store =
+        ApiStore::open_for_workspace(&archive_paths, secrets.clone()).unwrap();
+
+    // Source store: the moved collection is gone and its vault key deleted.
+    let src_store = cx
+        .update_window(handle, |_, _, cx| {
+            view.read(cx)
+                .api_workspace_entity()
+                .map(|api| api.read(cx).api_store().clone())
+        })
+        .unwrap()
+        .expect("api workspace mounted");
+    assert!(
+        src_store.list_collections().unwrap().is_empty(),
+        "moved collection must leave the source workspace"
+    );
+    assert!(
+        src_store.resolve_secret(&src_bearer_key).unwrap().is_none(),
+        "source vault key must be deleted on move"
+    );
+
+    // Destination store: fresh collection id, secret re-vaulted under the
+    // destination's own scoped vault keys.
+    let dst_cols = archive_store.list_collections().unwrap();
+    assert_eq!(dst_cols.len(), 1);
+    let dst_col = &dst_cols[0];
+    assert_ne!(dst_col.id, col_id, "destination copy gets a fresh id");
+    assert_eq!(dst_col.name, "Payments");
+    let AuthConfig::Bearer { token, vault_ref } = &dst_col.auth else {
+        panic!("bearer auth expected");
+    };
+    assert!(token.is_empty());
+    let dst_ref = vault_ref.as_deref().expect("destination vault ref");
+    assert_eq!(
+        archive_store
+            .resolve_secret(dst_ref)
+            .unwrap()
+            .expect("re-vaulted secret")
+            .expose(),
+        BEARER_SECRET
+    );
+    // No cross-workspace leak: the source store cannot resolve the
+    // destination's vault entry (and vice versa checked above).
+    assert!(src_store.resolve_secret(dst_ref).unwrap().is_none());
+    // Raw destination database bytes carry no plaintext secret.
+    let mut db_bytes = std::fs::read(archive_paths.db_path().unwrap()).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = archive_paths.db_path().unwrap();
+        let sidecar = sidecar.with_extension(format!("db{suffix}"));
+        if let Ok(bytes) = std::fs::read(&sidecar) {
+            db_bytes.extend(bytes);
+        }
+    }
+    assert!(
+        !db_bytes
+            .windows(BEARER_SECRET.len())
+            .any(|w| w == BEARER_SECRET.as_bytes()),
+        "destination database leaked plaintext secret"
+    );
+
+    // Duplicate the environment from Default to Archive (source stays intact).
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.run_workspace_transfer(
+                TransferItemKind::Environment {
+                    id: env_id.clone(),
+                    name: "Staging".into(),
+                    is_globals: false,
+                },
+                TransferMode::Duplicate,
+                TransferConflict::Rename,
+                &archive.id,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    // Source environment untouched, secret still resolves from the source vault.
+    let src_envs = src_store.list_environments().unwrap();
+    assert_eq!(src_envs.len(), 1);
+    assert_eq!(src_envs[0].id, env_id);
+    let (_, values, _) = src_store.resolve_environment_vars(&env_id).unwrap();
+    assert_eq!(values.get("API_KEY").map(String::as_str), Some(ENV_SECRET));
+    assert!(
+        src_store
+            .resolve_secret(&src_env_key)
+            .unwrap()
+            .is_some(),
+        "source vault key preserved on duplicate"
+    );
+
+    // Destination copy re-vaulted under its own keys.
+    let dst_envs = archive_store.list_environments().unwrap();
+    assert_eq!(dst_envs.len(), 1);
+    let dst_env = &dst_envs[0];
+    assert_ne!(dst_env.id, env_id);
+    assert_eq!(dst_env.name, "Staging");
+    let dst_env_secret = dst_env
+        .variables
+        .iter()
+        .find(|v| v.key == "API_KEY")
+        .expect("secret var copied")
+        .vault_ref
+        .clone()
+        .expect("vault ref");
+    assert_eq!(
+        archive_store
+            .resolve_secret(&dst_env_secret)
+            .unwrap()
+            .expect("re-vaulted env secret")
+            .expose(),
+        ENV_SECRET
+    );
+    // And the default workspace cannot resolve the destination's key.
+    assert!(src_store.resolve_secret(&dst_env_secret).unwrap().is_none());
+}
+
+#[gpui_kit::test]
+async fn staged_edits_guard_blocks_silent_workspace_switch(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets,
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let registry = WorkspaceRegistry::with_dir(dir.path());
+    let target = registry
+        .create(local_workspace_request("Elsewhere"))
+        .expect("create target workspace");
+    let (handle, view) = open_workbench(cx, &dir, store, manager, tokio);
+    cx.run_until_parked();
+
+    // Stage one edit, then attempt to switch workspaces.
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |wb, cx| {
+            wb.debug_stage_edit(
+                StagedEdit {
+                    id: uuid::Uuid::from_u128(1),
+                    namespace: "public".into(),
+                    container: "users".into(),
+                    primary_key: vec![("id".into(), DataValue::Int(1))],
+                    column: "plan".into(),
+                    old_value: DataValue::String("free".into()),
+                    new_value: DataValue::String("pro".into()),
+                },
+                cx,
+            );
+            assert_eq!(wb.staged_edit_count(), 1);
+        });
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.switch_workspace(target.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // The switch did NOT happen silently: the confirmation dialog is up, the
+    // workbench is still in the default workspace, and the edits are intact.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-switch-discard-btn").is_some());
+        view.update(cx, |wb, _| {
+            assert_eq!(wb.active_workspace_id(), DEFAULT_WORKSPACE_ID);
+            assert_eq!(wb.staged_edit_count(), 1);
+            assert_eq!(registry.active_workspace().unwrap().id, DEFAULT_WORKSPACE_ID);
+        });
+    })
+    .unwrap();
+
+    // Confirming discards the edits and completes the switch.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("workspace-switch-discard-btn", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |wb, _| {
+            assert_eq!(wb.active_workspace_id(), target.id);
+            assert_eq!(wb.staged_edit_count(), 0);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn folder_workspace_keeps_session_out_of_repo_and_scratch_writes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(repo.join(".qdx")).unwrap();
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets,
+    ));
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let registry = WorkspaceRegistry::with_dir(dir.path());
+    let folder_ws = registry
+        .create(CreateWorkspaceRequest {
+            name: "Repo".into(),
+            kind: WorkspaceKind::Folder,
+            folder_path: Some(repo.clone()),
+            remote_host: None,
+        })
+        .unwrap();
+
+    let (handle, view) = open_workbench(cx, &dir, store, manager, tokio);
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.switch_workspace(folder_ws.clone(), window, cx);
+            wb.persist_session(cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Private session.json MUST live in `<root>/workspaces/<id>/`, NEVER in `<repo>/.qdx/`.
+    assert!(!repo.join(".qdx").join("session.json").exists());
+    assert!(
+        dir.path()
+            .join("workspaces")
+            .join(&folder_ws.id)
+            .join("session.json")
+            .exists()
+    );
+
+    // Scratch workspace must leave zero files on disk when switching into it and persisting.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.create_scratch_workspace(window, cx);
+            assert!(wb.active_workspace_id().starts_with("scratch-"));
+            let scratch_id = wb.active_workspace_id().to_string();
+            wb.persist_session(cx);
+            assert!(
+                !dir.path().join("workspaces").join(&scratch_id).exists(),
+                "scratch workspace must never create a directory on disk"
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn workspace_connection_transfer_duplicates_and_moves_with_revaulted_secrets(
+    cx: &mut TestAppContext,
+) {
+    const CONN_SECRET: &str = "conn-ui-transfer-secret-99";
+    let dir = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("QDX_CONFIG_DIR", dir.path());
+    }
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(ProfileStore::with_path_and_secrets(
+        dir.path().join("connections.toml"),
+        secrets.clone(),
+    ));
+    let original = store
+        .add_profile(AddProfileRequest {
+            name: "warehouse-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new(format!(
+                "postgres://analyst:{CONN_SECRET}@wh.internal:5432/analytics?sslmode=verify-full"
+            )),
+            env: EnvironmentTag::Prod,
+            readonly: Some(true),
+            show_all_databases: false,
+            tls_mode: Some(qdx_core::TlsMode::VerifyFull),
+            replace: false,
+        })
+        .unwrap();
+
+    let registry = WorkspaceRegistry::with_dir(dir.path());
+    let archive = registry
+        .create(local_workspace_request("Archive"))
+        .expect("create archive workspace");
+
+    let manager = Arc::new(ConnectionManager::new(
+        store.clone(),
+        Arc::new(DriverRegistry::new()),
+    ));
+    let tokio = TokioBridge::new_deterministic().unwrap();
+    let (handle, view) = open_workbench(cx, &dir, store.clone(), manager, tokio);
+    cx.run_until_parked();
+
+    // Do NOT mount api_workspace: connection transfer must work without it.
+    cx.update_window(handle, |_, _, cx| {
+        assert!(view.read(cx).api_workspace_entity().is_none());
+    })
+    .unwrap();
+
+    // Duplicate the connection into Archive.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.run_workspace_transfer(
+                TransferItemKind::Connection {
+                    name: "warehouse-pg".into(),
+                },
+                TransferMode::Duplicate,
+                TransferConflict::Rename,
+                &archive.id,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    let archive_store = registry
+        .open_profile_store(&archive, secrets.clone())
+        .unwrap();
+    let dup_profile = archive_store.get_profile("warehouse-pg").unwrap();
+    assert_ne!(dup_profile.secret_key, original.secret_key);
+    assert_eq!(
+        archive_store
+            .resolve_secret("warehouse-pg")
+            .unwrap()
+            .expose(),
+        format!("postgres://analyst:{CONN_SECRET}@wh.internal:5432/analytics?sslmode=verify-full")
+    );
+    assert!(store.get_profile("warehouse-pg").is_ok());
+    let archive_toml = std::fs::read_to_string(archive_store.manifest_path()).unwrap();
+    assert!(!archive_toml.contains(CONN_SECRET));
+
+    // Move the connection into Archive with Replace: source disappears and dst gets a new key.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |wb, cx| {
+            wb.run_workspace_transfer(
+                TransferItemKind::Connection {
+                    name: "warehouse-pg".into(),
+                },
+                TransferMode::Move,
+                TransferConflict::Replace,
+                &archive.id,
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .timer(Duration::from_millis(120))
+        .await;
+    cx.run_until_parked();
+
+    use qdx_core::SecretStore as _;
+    assert!(store.get_profile("warehouse-pg").is_err());
+    assert!(
+        secrets
+            .get_secret(&original.secret_key)
+            .unwrap()
+            .is_none()
+    );
+    let moved_profile = archive_store.get_profile("warehouse-pg").unwrap();
+    assert_ne!(moved_profile.secret_key, dup_profile.secret_key);
+    assert!(
+        secrets
+            .get_secret(&format!("ws:{}:{}", archive.id, dup_profile.secret_key))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        archive_store
+            .resolve_secret("warehouse-pg")
+            .unwrap()
+            .expose(),
+        format!("postgres://analyst:{CONN_SECRET}@wh.internal:5432/analytics?sslmode=verify-full")
+    );
 }

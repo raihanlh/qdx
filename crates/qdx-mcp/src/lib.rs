@@ -520,7 +520,11 @@ pub async fn start_http_daemon(
 
     let auto_generate_token = config.auto_generate_token;
     let active_requests = Arc::new(AtomicUsize::new(0));
-    let activity = Arc::new(ActivityLogStore::with_dir(store.config_dir()));
+    let ws_paths = server::resolve_workspace_paths(store.config_dir(), store.manifest_path());
+    // Audit logs and TLS keys always live in the root config dir, never inside
+    // a folder workspace's Git-tracked `.qdx/` directory.
+    let daemon_dir = ws_paths.root_config_dir;
+    let activity = Arc::new(ActivityLogStore::with_dir(&daemon_dir));
     let router = build_http_router(
         store.clone(),
         manager,
@@ -547,7 +551,7 @@ pub async fn start_http_daemon(
         // The certificate has to cover the address clients are told to connect to, so one that
         // lacks a requested name is replaced before anything is served.
         let (cert_path, key_path) = ensure_self_signed_tls_files_for(
-            store.config_dir(),
+            &daemon_dir,
             Some(effective_bind.ip()),
             &tls_sans,
         )?;
@@ -924,9 +928,10 @@ mod tests {
         let (dir, server) = setup_server(vec!["local-pg".into()]);
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         for expected in [
             "list_connections",
+            "list_workspaces",
             "test_connection",
             "list_schemas",
             "describe_object",

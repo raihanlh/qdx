@@ -16,6 +16,7 @@ pub mod saved_queries;
 pub mod secret;
 pub mod settings;
 pub mod staged_edit;
+pub mod workspace;
 
 pub use activity::{ActivityLogStore, McpActivityEntry};
 pub use api_keys::{
@@ -57,9 +58,10 @@ pub use policy::{
 };
 pub use profile::{
     AddProfileRequest, ConnectionProfile, DriverCatalogEntry, DriverKind, EnvironmentTag,
-    ParsedUriMetadata, ProfileStore, RemoteOrigin, SanitizedProfile, TlsMode,
-    build_uri_from_fields, default_config_dir, driver_catalog, parse_connection_uri,
-    split_federated_name, update_uri_preserving_password, validate_profile_name, with_uri_database,
+    ParsedUriMetadata, ProfileStore, ProfileTransferReport, RemoteOrigin, SanitizedProfile,
+    TlsMode, build_uri_from_fields, default_config_dir, driver_catalog, parse_connection_uri,
+    split_federated_name, transfer_profile, update_uri_preserving_password, validate_profile_name,
+    with_uri_database,
 };
 pub use remote::{
     AddRemoteHostRequest, RemoteConnectionInfo, RemoteConnector, RemoteHostConfig, RemoteHostStore,
@@ -67,8 +69,9 @@ pub use remote::{
 };
 pub use saved_queries::{SaveQueryRequest, SavedQuery, SavedQueryStore};
 pub use secret::{
-    KEYCHAIN_SERVICE, MemorySecretStore, OsKeychainStore, RedactedUri, SecretStore, SecretString,
-    VAULT_MASTER_KEY_ACCOUNT, VaultSecretStore, redact_secrets, sanitize_uri, write_private_file,
+    KEYCHAIN_SERVICE, MemorySecretStore, OsKeychainStore, RedactedUri, RestrictedKeySecretStore,
+    ScopedSecretStore, SecretStore, SecretString, VAULT_MASTER_KEY_ACCOUNT, VaultSecretStore,
+    redact_secrets, sanitize_uri, write_private_file,
 };
 pub use settings::{
     AppSettings, AppearanceSettings, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, EditorSettings,
@@ -76,3 +79,8 @@ pub use settings::{
     TableSettings,
 };
 pub use staged_edit::{StagedEdit, StagedEditBatch};
+pub use workspace::{
+    CreateWorkspaceRequest, DEFAULT_WORKSPACE_ID, MAX_WORKSPACES, MAX_WORKSPACE_NAME_BYTES,
+    TransferConflict, TransferMode, WorkspaceConfig, WorkspaceKind, WorkspacePaths,
+    WorkspaceRegistry, validate_workspace_id, validate_workspace_name,
+};

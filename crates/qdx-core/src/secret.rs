@@ -461,6 +461,163 @@ impl SecretStore for MemorySecretStore {
     }
 }
 
+/// Maximum length, in bytes, of a secret-store key.
+pub const MAX_SECRET_KEY_BYTES: usize = 256;
+/// Reserved key prefix namespace for workspace-scoped keys (`ws:<workspace_id>:<key>`). Plain
+/// keys must never start with it, or a caller inside one workspace could address another
+/// workspace's secrets directly.
+const WORKSPACE_KEY_PREFIX: &str = "ws:";
+
+/// Validates a plain (unscoped) secret-store key: non-empty, at most
+/// [`MAX_SECRET_KEY_BYTES`] bytes, free of NUL and other control characters, and never starting
+/// with the reserved [`WORKSPACE_KEY_PREFIX`].
+fn validate_unscoped_key(key: &str) -> Result<()> {
+    // The reserved prefix is matched case-insensitively: the macOS keychain can match accounts
+    // case-insensitively, so "WS:..." must be treated as an attempt to address a scoped key too.
+    let starts_with_reserved_prefix = key
+        .get(..WORKSPACE_KEY_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WORKSPACE_KEY_PREFIX));
+    let invalid = key.is_empty()
+        || key.len() > MAX_SECRET_KEY_BYTES
+        || key.bytes().any(|b| b.is_ascii_control())
+        || starts_with_reserved_prefix;
+    if invalid {
+        Err(QdxError::Config(
+            "secret key must be 1-256 bytes, contain no NUL or control characters, and must not \
+             start with the reserved 'ws:' prefix"
+                .into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// View over a shared [`SecretStore`] that namespaces every key behind
+/// `ws:<workspace_id>:` so multiple workspaces can share one backing store (the encrypted vault
+/// or OS keychain) without ever seeing each other's secrets.
+///
+/// The default workspace deliberately bypasses the prefix and delegates with the plain key, so
+/// pre-workspace OS keychain items keep resolving unchanged (preserving their ACL grants).
+pub struct ScopedSecretStore {
+    inner: Arc<dyn SecretStore>,
+    workspace_id: String,
+}
+
+impl ScopedSecretStore {
+    /// Creates a scoped view over `inner` for `workspace_id`. The id is validated with
+    /// [`crate::workspace::validate_workspace_id`] because it is embedded into secret keys.
+    pub fn new(inner: Arc<dyn SecretStore>, workspace_id: impl Into<String>) -> Result<Self> {
+        let workspace_id = workspace_id.into();
+        crate::workspace::validate_workspace_id(&workspace_id)?;
+        Ok(Self {
+            inner,
+            workspace_id,
+        })
+    }
+
+    /// The workspace this view scopes secrets to.
+    #[must_use]
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// Validates the plain key and maps it onto the backing-store key: unprefixed for the
+    /// default workspace, `ws:<workspace_id>:<key>` for every other workspace.
+    fn scoped_key(&self, key: &str) -> Result<String> {
+        validate_unscoped_key(key)?;
+        if self.workspace_id == crate::workspace::DEFAULT_WORKSPACE_ID {
+            Ok(key.to_string())
+        } else {
+            Ok(format!("{WORKSPACE_KEY_PREFIX}{}:{key}", self.workspace_id))
+        }
+    }
+}
+
+impl fmt::Debug for ScopedSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopedSecretStore")
+            .field("workspace_id", &self.workspace_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecretStore for ScopedSecretStore {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+        self.inner.set_secret(&self.scoped_key(key)?, value)
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+        self.inner.get_secret(&self.scoped_key(key)?)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        self.inner.delete_secret(&self.scoped_key(key)?)
+    }
+}
+
+/// View over a backing [`SecretStore`] that grants access to **one** exact key.
+///
+/// Used by [`crate::workspace::WorkspaceKind::Remote`] workspaces so their
+/// `RemoteHostStore` (which reads the root `remotes.yaml`) can read its bound
+/// host's `remote:<host>:api_key` entry without ever being able to access
+/// another remote's key or any root profile secret.
+pub struct RestrictedKeySecretStore {
+    inner: Arc<dyn SecretStore>,
+    allowed_key: String,
+}
+
+impl RestrictedKeySecretStore {
+    /// Creates a view restricted strictly to `remote:<host>:api_key`.
+    pub fn for_remote_host(inner: Arc<dyn SecretStore>, host: &str) -> Result<Self> {
+        crate::profile::validate_profile_name(host)?;
+        Ok(Self {
+            inner,
+            allowed_key: format!("remote:{host}:api_key"),
+        })
+    }
+
+    /// The single key this view permits.
+    #[must_use]
+    pub fn allowed_key(&self) -> &str {
+        &self.allowed_key
+    }
+
+    fn ensure_allowed(&self, key: &str) -> Result<()> {
+        if key == self.allowed_key {
+            Ok(())
+        } else {
+            Err(QdxError::Config(
+                "access denied: secret key is outside this remote workspace's bound host".into(),
+            ))
+        }
+    }
+}
+
+impl fmt::Debug for RestrictedKeySecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestrictedKeySecretStore")
+            .field("allowed_key", &self.allowed_key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecretStore for RestrictedKeySecretStore {
+    fn set_secret(&self, key: &str, value: &SecretString) -> Result<()> {
+        self.ensure_allowed(key)?;
+        self.inner.set_secret(key, value)
+    }
+
+    fn get_secret(&self, key: &str) -> Result<Option<SecretString>> {
+        self.ensure_allowed(key)?;
+        self.inner.get_secret(key)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<()> {
+        self.ensure_allowed(key)?;
+        self.inner.delete_secret(key)
+    }
+}
+
 /// Exact query-parameter names, all lowercase, that carry secrets for the PostgreSQL (`libpq`),
 /// MongoDB, MySQL, and MariaDB drivers. They are matched case-insensitively after the URI
 /// parser has percent-decoded the key.
@@ -1244,5 +1401,243 @@ mod tests {
         // A malformed escape is kept verbatim; undecodable bytes yield no distinct form.
         assert_eq!(percent_decode("bad%zz").as_deref(), Some("bad%zz"));
         assert_eq!(percent_decode("%ff"), None);
+    }
+
+    #[test]
+    fn scoped_secret_store_default_workspace_passes_through_unprefixed() {
+        let inner = Arc::new(MemorySecretStore::new());
+        let scoped = ScopedSecretStore::new(inner.clone(), "default").unwrap();
+        assert_eq!(scoped.workspace_id(), "default");
+
+        scoped
+            .set_secret("profile:pg:1", &SecretString::new("postgres://u:pw@h/d"))
+            .unwrap();
+        assert_eq!(
+            scoped
+                .get_secret("profile:pg:1")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "postgres://u:pw@h/d"
+        );
+
+        // The backing store holds the plain key: existing keychain items keep resolving
+        // unchanged (preserving their ACL grants), and no prefixed shadow key is written.
+        assert_eq!(
+            inner
+                .get_secret("profile:pg:1")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "postgres://u:pw@h/d"
+        );
+        assert!(inner.get_secret("ws:default:profile:pg:1").unwrap().is_none());
+
+        scoped.delete_secret("profile:pg:1").unwrap();
+        assert!(scoped.get_secret("profile:pg:1").unwrap().is_none());
+        assert!(inner.get_secret("profile:pg:1").unwrap().is_none());
+    }
+
+    #[test]
+    fn scoped_secret_store_prefixes_non_default_workspaces_and_isolates_them() {
+        let inner = Arc::new(MemorySecretStore::new());
+        let team_a = ScopedSecretStore::new(inner.clone(), "team-a").unwrap();
+        let team_b = ScopedSecretStore::new(inner.clone(), "team-b").unwrap();
+
+        team_a
+            .set_secret("profile:pg:1", &SecretString::new("postgres://a:pw_a@h/d"))
+            .unwrap();
+        team_b
+            .set_secret("profile:pg:1", &SecretString::new("postgres://b:pw_b@h/d"))
+            .unwrap();
+
+        // Same plain key, isolated values per workspace.
+        assert_eq!(
+            team_a.get_secret("profile:pg:1").unwrap().unwrap().expose(),
+            "postgres://a:pw_a@h/d"
+        );
+        assert_eq!(
+            team_b.get_secret("profile:pg:1").unwrap().unwrap().expose(),
+            "postgres://b:pw_b@h/d"
+        );
+
+        // The backing store only ever holds the prefixed keys.
+        assert!(inner.get_secret("profile:pg:1").unwrap().is_none());
+        assert_eq!(
+            inner
+                .get_secret("ws:team-a:profile:pg:1")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "postgres://a:pw_a@h/d"
+        );
+        assert_eq!(
+            inner
+                .get_secret("ws:team-b:profile:pg:1")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "postgres://b:pw_b@h/d"
+        );
+
+        // Deleting in one workspace leaves the other untouched.
+        team_a.delete_secret("profile:pg:1").unwrap();
+        assert!(team_a.get_secret("profile:pg:1").unwrap().is_none());
+        assert!(team_b.get_secret("profile:pg:1").unwrap().is_some());
+        assert!(
+            inner
+                .get_secret("ws:team-a:profile:pg:1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scoped_secret_store_rejects_reserved_prefix_smuggling() {
+        let inner = Arc::new(MemorySecretStore::new());
+        let scoped = ScopedSecretStore::new(inner.clone(), "team-a").unwrap();
+
+        // A plain key can never address another workspace's prefixed key directly.
+        for smuggled in [
+            "ws:team-b:profile:pg:1",
+            "ws:team-a:profile:pg:1",
+            "ws::profile:pg:1",
+            "WS:team-b:profile:pg:1",
+        ] {
+            assert!(scoped.set_secret(smuggled, &SecretString::new("x")).is_err());
+            assert!(scoped.get_secret(smuggled).is_err());
+            assert!(scoped.delete_secret(smuggled).is_err());
+        }
+        // Nothing was written under any prefixed key.
+        assert!(inner.get_secret("ws:team-b:profile:pg:1").unwrap().is_none());
+
+        // Over the default workspace the reserved prefix is equally refused, so the root
+        // store cannot be manipulated into a prefixed key through the pass-through either.
+        let default_scoped = ScopedSecretStore::new(inner, "default").unwrap();
+        assert!(
+            default_scoped
+                .set_secret("ws:team-b:profile:pg:1", &SecretString::new("x"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn scoped_secret_store_rejects_empty_oversized_and_control_keys() {
+        let inner = Arc::new(MemorySecretStore::new());
+        let scoped = ScopedSecretStore::new(inner.clone(), "team-a").unwrap();
+
+        assert!(scoped.set_secret("", &SecretString::new("x")).is_err());
+        assert!(scoped.get_secret("").is_err());
+        assert!(
+            scoped
+                .set_secret(&"k".repeat(MAX_SECRET_KEY_BYTES + 1), &SecretString::new("x"))
+                .is_err()
+        );
+        assert!(
+            scoped
+                .set_secret("bad\nkey", &SecretString::new("x"))
+                .is_err()
+        );
+        assert!(
+            scoped
+                .set_secret("nul\0key", &SecretString::new("x"))
+                .is_err()
+        );
+        assert!(
+            scoped
+                .set_secret("esc\u{1b}key", &SecretString::new("x"))
+                .is_err()
+        );
+        // Nothing above may have written to the backing store.
+        assert!(inner.get_secret("ws:team-a:bad\nkey").unwrap().is_none());
+
+        // Boundary: exactly the maximum length is accepted.
+        let max_key = "k".repeat(MAX_SECRET_KEY_BYTES);
+        scoped
+            .set_secret(&max_key, &SecretString::new("x"))
+            .unwrap();
+        assert!(scoped.get_secret(&max_key).unwrap().is_some());
+    }
+
+    #[test]
+    fn scoped_secret_store_rejects_invalid_workspace_ids() {
+        let inner = Arc::new(MemorySecretStore::new());
+        for bad_id in [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a..b",
+            "WS-UPPER",
+            "-lead",
+            &"x".repeat(65),
+            "bad\nid",
+        ] {
+            let err = ScopedSecretStore::new(inner.clone(), bad_id).unwrap_err();
+            assert!(matches!(err, QdxError::Config(_)), "{bad_id}");
+        }
+
+        // A failed construction never wraps the store, so it cannot leak writes.
+        if let Ok(scoped) = ScopedSecretStore::new(inner.clone(), "../evil") {
+            let _ = scoped.set_secret("k", &SecretString::new("x"));
+        }
+        assert!(
+            inner
+                .get_secret("ws:../evil:k")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn restricted_key_secret_store_allows_only_bound_remote_host() {
+        let inner = Arc::new(MemorySecretStore::new());
+        inner
+            .set_secret("remote:staging:api_key", &SecretString::new("stg-key"))
+            .unwrap();
+        inner
+            .set_secret("remote:prod:api_key", &SecretString::new("prod-key"))
+            .unwrap();
+        inner
+            .set_secret("profile:db:uri", &SecretString::new("postgres://secret"))
+            .unwrap();
+
+        let view = RestrictedKeySecretStore::for_remote_host(inner.clone(), "staging").unwrap();
+        assert_eq!(view.allowed_key(), "remote:staging:api_key");
+        assert_eq!(
+            view.get_secret("remote:staging:api_key")
+                .unwrap()
+                .map(|s| s.expose().to_string())
+                .as_deref(),
+            Some("stg-key")
+        );
+        // Any other remote host or profile secret must fail closed.
+        for forbidden in [
+            "remote:prod:api_key",
+            "remote:STAGING:api_key",
+            "profile:db:uri",
+            "ws:team-a:remote:staging:api_key",
+        ] {
+            assert!(view.get_secret(forbidden).is_err(), "{forbidden}");
+            assert!(
+                view.set_secret(forbidden, &SecretString::new("overwrite"))
+                    .is_err(),
+                "{forbidden}"
+            );
+            assert!(view.delete_secret(forbidden).is_err(), "{forbidden}");
+        }
+        // Forbidden writes/deletes must not have touched the backing store.
+        assert_eq!(
+            inner
+                .get_secret("remote:prod:api_key")
+                .unwrap()
+                .map(|s| s.expose().to_string())
+                .as_deref(),
+            Some("prod-key")
+        );
+        assert!(
+            RestrictedKeySecretStore::for_remote_host(inner, "../bad").is_err()
+        );
     }
 }

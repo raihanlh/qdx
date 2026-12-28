@@ -7,9 +7,9 @@ use gpui_kit::{App, Entity, ParentElement as _, Styled as _, Window};
 use qdx_core::{ConnectionProfile, QueryDraft, SavedQuery, SchemaTree};
 
 use crate::actions::{
-    CopyMcpConfig, ImportDbeaver, ImportPostman, NewApiRequest, NewConnection, NewQueryTab,
-    OpenSettings, RefreshSchema, SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly,
-    ToggleSidebar, ToggleTheme,
+    CopyMcpConfig, ImportDbeaver, ImportPostman, ManageWorkspaces, NewApiRequest, NewConnection,
+    NewQueryTab, NewScratchWorkspace, NewWorkspace, OpenSettings, RefreshSchema, SwitchToApi,
+    SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
 };
 use crate::results_grid::render_empty_state;
 
@@ -24,6 +24,9 @@ pub enum PaletteCommand {
     SwitchProfile(String),
     SwitchToDatabases,
     SwitchToApi,
+    NewWorkspace,
+    NewScratchWorkspace,
+    ManageWorkspaces,
     ImportPostman,
     NewApiRequest,
     OpenApiRequest(String),
@@ -95,6 +98,37 @@ pub fn open_command_palette(
             .keywords(["dbeaver", "import", "migrate"]),
     );
     sections.push((conn_group, conn_actions));
+
+    // 1a. Workspaces
+    let ws_actions = vec![
+        PaletteCommand::NewWorkspace,
+        PaletteCommand::NewScratchWorkspace,
+        PaletteCommand::ManageWorkspaces,
+    ];
+    let workspace_group = CommandGroup::new()
+        .label("Workspaces")
+        .item(
+            CommandItem::new()
+                .label("New workspace…")
+                .icon(Icon::new(LucideIcon::Plus).xsmall())
+                .action(Box::new(NewWorkspace))
+                .keywords(["workspace", "create", "local", "remote", "folder"]),
+        )
+        .item(
+            CommandItem::new()
+                .label("New scratch workspace")
+                .icon(Icon::new(LucideIcon::Sparkles).xsmall())
+                .action(Box::new(NewScratchWorkspace))
+                .keywords(["workspace", "scratch", "ephemeral", "memory"]),
+        )
+        .item(
+            CommandItem::new()
+                .label("Manage workspaces…")
+                .icon(Icon::new(LucideIcon::Settings2).xsmall())
+                .action(Box::new(ManageWorkspaces))
+                .keywords(["workspace", "rename", "delete", "manage", "sync"]),
+        );
+    sections.push((workspace_group, ws_actions));
 
     // 1b. API Workbench
     let mut api_group = CommandGroup::new().label("API");

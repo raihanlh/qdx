@@ -106,22 +106,27 @@ impl DriverRegistry {
     }
 }
 
-type PoolKey = (String, Option<String>);
+/// Cached pool identity: `(workspace_id, profile_name, database_override)`. The workspace id is
+/// part of the key so two workspaces never share a live driver pool even when they resolve the
+/// same profile name.
+type PoolKey = (String, String, Option<String>);
 
 /// Maximum number of live driver pools cached in memory; the oldest entry is evicted once a new
 /// pool would exceed this size.
 pub const MAX_CACHED_POOLS: usize = 64;
 
-/// Opaque digest of the exact inputs a cached pool was built from (profile revision, TLS mode and
-/// resolved credential). Deliberately neither `Debug` nor serializable: a credential digest must
-/// never reach logs or disk.
+/// Opaque digest of the exact inputs a cached pool was built from (workspace, profile revision,
+/// TLS mode and resolved credential). Deliberately neither `Debug` nor serializable: a
+/// credential digest must never reach logs or disk.
 #[derive(Clone, PartialEq, Eq)]
 struct PoolFingerprint([u8; 32]);
 
 impl PoolFingerprint {
-    fn for_profile(profile: &ConnectionProfile, secret: &SecretString) -> Self {
+    fn for_profile(workspace_id: &str, profile: &ConnectionProfile, secret: &SecretString) -> Self {
         let mut ctx = DigestContext::new(&SHA256);
         ctx.update(b"profile\0");
+        ctx.update(workspace_id.as_bytes());
+        ctx.update(b"\0");
         ctx.update(profile.updated_at.to_rfc3339().as_bytes());
         ctx.update(profile.tls_mode.as_str().as_bytes());
         ctx.update(secret.expose().as_bytes());
@@ -193,8 +198,10 @@ fn insert_pooled(
     driver
 }
 
-/// Caches live driver pools per `(profile_name, database_override)` and resolves credentials
-/// strictly on demand from [`ProfileStore`] / OS keychain, plus optional federated remote hosts.
+/// Caches live driver pools per `(workspace_id, profile_name, database_override)` and resolves
+/// credentials strictly on demand from [`ProfileStore`] / OS keychain, plus optional federated
+/// remote hosts. A manager is bound to one workspace: pools, cached remote profiles and the
+/// optional remote-host filter all belong to that workspace and are never shared.
 pub struct ConnectionManager {
     store: Arc<ProfileStore>,
     registry: Arc<DriverRegistry>,
@@ -203,6 +210,8 @@ pub struct ConnectionManager {
     remote_connector: Option<Arc<dyn RemoteConnector>>,
     remote_cache: StdRwLock<BTreeMap<String, (ConnectionProfile, RemoteConnectionInfo)>>,
     remote_sync_results: StdRwLock<BTreeMap<String, RemoteSyncResult>>,
+    workspace_id: String,
+    remote_host_filter: Option<String>,
 }
 
 impl ConnectionManager {
@@ -216,6 +225,8 @@ impl ConnectionManager {
             remote_connector: None,
             remote_cache: StdRwLock::new(BTreeMap::new()),
             remote_sync_results: StdRwLock::new(BTreeMap::new()),
+            workspace_id: crate::workspace::DEFAULT_WORKSPACE_ID.to_string(),
+            remote_host_filter: None,
         }
     }
 
@@ -228,6 +239,67 @@ impl ConnectionManager {
         self.remote_store = Some(remote_store);
         self.remote_connector = Some(remote_connector);
         self
+    }
+
+    /// Binds this manager to `workspace_id` (pool keys and fingerprints include it).
+    #[must_use]
+    pub fn with_workspace_id(mut self, workspace_id: impl Into<String>) -> Self {
+        self.workspace_id = workspace_id.into();
+        self
+    }
+
+    /// The workspace this manager caches pools for.
+    #[must_use]
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// Restricts remote-host syncing and exposure to a single host entry name. A manager bound
+    /// to a Remote workspace sets this to its own host so no other remote is ever contacted.
+    #[must_use]
+    pub fn with_remote_host_filter(mut self, host: Option<String>) -> Self {
+        self.remote_host_filter = host
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        self
+    }
+
+    /// The remote host entry this manager is restricted to, if any.
+    #[must_use]
+    pub fn remote_host_filter(&self) -> Option<&str> {
+        self.remote_host_filter.as_deref()
+    }
+
+    /// Creates an independent manager for `workspace_id` over a workspace-scoped [`ProfileStore`]
+    /// (and optional workspace-scoped [`RemoteHostStore`]). The driver registry and remote
+    /// connector are shared with `self`, but pools and the remote cache start empty so the new
+    /// workspace can never reuse a connection authenticated in another workspace.
+    #[must_use]
+    pub fn for_workspace(
+        &self,
+        workspace_id: impl Into<String>,
+        store: Arc<ProfileStore>,
+        remote_store: Option<Arc<RemoteHostStore>>,
+    ) -> Self {
+        Self {
+            store,
+            registry: self.registry.clone(),
+            pools: RwLock::new(HashMap::new()),
+            remote_store,
+            remote_connector: self.remote_connector.clone(),
+            remote_cache: StdRwLock::new(BTreeMap::new()),
+            remote_sync_results: StdRwLock::new(BTreeMap::new()),
+            workspace_id: workspace_id.into(),
+            remote_host_filter: None,
+        }
+    }
+
+    /// Returns `true` when `remote_name` may be synced or exposed by this manager.
+    fn remote_allowed(&self, remote_name: &str) -> bool {
+        match &self.remote_host_filter {
+            Some(host) => remote_name == host,
+            None => true,
+        }
     }
 
     #[must_use]
@@ -257,6 +329,14 @@ impl ConnectionManager {
     }
 
     pub async fn sync_remote(&self, remote_name: &str) -> Result<RemoteSyncResult> {
+        // A workspace bound to host X never contacts any other remote host.
+        if let Some(bound) = &self.remote_host_filter
+            && remote_name != bound
+        {
+            return Err(QdxError::Config(format!(
+                "remote host '{remote_name}' is outside this workspace (bound to '{bound}')"
+            )));
+        }
         let Some(remote_store) = &self.remote_store else {
             return Err(QdxError::Config(
                 "remote host support is not configured".into(),
@@ -311,7 +391,9 @@ impl ConnectionManager {
         self.pools
             .write()
             .await
-            .retain(|(name, _), _| !name.starts_with(&prefix));
+            .retain(|(workspace, name, _), _| {
+                !(workspace == &self.workspace_id && name.starts_with(&prefix))
+            });
 
         let res = RemoteSyncResult {
             remote_name: remote.name.clone(),
@@ -351,7 +433,15 @@ impl ConnectionManager {
         let Some(remote_store) = &self.remote_store else {
             return Vec::new();
         };
-        let Ok(remotes) = remote_store.list_remotes() else {
+        // A workspace bound to host X only ever syncs and exposes that host.
+        let Ok(remotes) = remote_store
+            .list_remotes()
+            .map(|list| {
+                list.into_iter()
+                    .filter(|remote| self.remote_allowed(&remote.name))
+                    .collect::<Vec<_>>()
+            })
+        else {
             return Vec::new();
         };
 
@@ -403,6 +493,9 @@ impl ConnectionManager {
 
     pub async fn get_profile(&self, name: &str) -> Result<ConnectionProfile> {
         if let Some((remote_name, _)) = split_federated_name(name) {
+            if !self.remote_allowed(remote_name) {
+                return Err(QdxError::ProfileNotFound(name.to_string()));
+            }
             if let Ok(guard) = self.remote_cache.read()
                 && let Some((profile, _)) = guard.get(name)
             {
@@ -440,11 +533,15 @@ impl ConnectionManager {
             .filter(|d| !d.is_empty())
             .filter(|d| profile.database.as_deref() != Some(*d))
             .map(ToString::to_string);
-        let key = (profile_name.to_string(), normalized_db.clone());
+        let key = (
+            self.workspace_id.clone(),
+            profile_name.to_string(),
+            normalized_db.clone(),
+        );
 
         // Resolve the current credential up front: a cached pool is reused only when it was
-        // built from the very same profile revision, TLS mode and secret, so rotated credentials
-        // or tightened profile settings take effect without restarting the process.
+        // built from the very same workspace, profile revision, TLS mode and secret, so rotated
+        // credentials or tightened profile settings take effect without restarting the process.
         let secret = self.store.resolve_secret(profile_name)?;
         let (effective_profile, effective_secret) = if let Some(ref db) = normalized_db {
             let mut p = profile.clone();
@@ -454,7 +551,7 @@ impl ConnectionManager {
         } else {
             (profile.clone(), secret)
         };
-        let fingerprint = PoolFingerprint::for_profile(&profile, &effective_secret);
+        let fingerprint = PoolFingerprint::for_profile(&self.workspace_id, &profile, &effective_secret);
 
         if let Some(existing) = self.cached_pool(&key, &fingerprint).await {
             return Ok(existing);
@@ -504,6 +601,10 @@ impl ConnectionManager {
         federated_name: &str,
         database: Option<&str>,
     ) -> Result<Arc<dyn DatabaseDriver>> {
+        // A workspace bound to host X never resolves federated names of other hosts.
+        if !self.remote_allowed(remote_name) {
+            return Err(QdxError::ProfileNotFound(federated_name.to_string()));
+        }
         let Some(remote_store) = &self.remote_store else {
             return Err(QdxError::ProfileNotFound(federated_name.to_string()));
         };
@@ -533,7 +634,11 @@ impl ConnectionManager {
             .filter(|d| !d.is_empty())
             .filter(|d| info.database.as_deref() != Some(*d))
             .map(ToString::to_string);
-        let key = (federated_name.to_string(), normalized_db.clone());
+        let key = (
+            self.workspace_id.clone(),
+            federated_name.to_string(),
+            normalized_db.clone(),
+        );
 
         let remote = remote_store.get_remote(remote_name)?;
         if !remote.enabled {
@@ -558,10 +663,9 @@ impl ConnectionManager {
     }
 
     pub async fn disconnect(&self, profile_name: &str) {
-        self.pools
-            .write()
-            .await
-            .retain(|(name, _), _| name != profile_name);
+        self.pools.write().await.retain(|(workspace, name, _), _| {
+            !(workspace == &self.workspace_id && name == profile_name)
+        });
     }
 
     pub async fn disconnect_remote(&self, remote_name: &str) {
@@ -572,7 +676,9 @@ impl ConnectionManager {
         self.pools
             .write()
             .await
-            .retain(|(name, _), _| !name.starts_with(&prefix));
+            .retain(|(workspace, name, _), _| {
+                !(workspace == &self.workspace_id && name.starts_with(&prefix))
+            });
     }
 
     pub async fn test_profile(
@@ -1046,5 +1152,149 @@ mod tests {
         };
         assert!(matches!(err, QdxError::Connection(_)));
         assert_eq!(connector.connects.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn connection_manager_defaults_to_default_workspace_without_filter() {
+        let (_dir, store, manager, _factory) = local_fixture();
+        assert_eq!(manager.workspace_id(), "default");
+        assert_eq!(manager.remote_host_filter(), None);
+
+        let registry = Arc::new(DriverRegistry::new());
+        let bound = ConnectionManager::new(store.clone(), registry.clone())
+            .with_workspace_id("ws-x")
+            .with_remote_host_filter(Some("  bastion  ".into()));
+        assert_eq!(bound.workspace_id(), "ws-x");
+        assert_eq!(bound.remote_host_filter(), Some("bastion"));
+
+        // An empty or whitespace-only filter means "no filter".
+        let unbound = ConnectionManager::new(store, registry)
+            .with_remote_host_filter(Some("   ".into()));
+        assert_eq!(unbound.workspace_id(), "default");
+        assert_eq!(unbound.remote_host_filter(), None);
+    }
+
+    #[tokio::test]
+    async fn for_workspace_isolates_pools_and_includes_workspace_id_in_keys() {
+        let (_dir, store, manager, factory) = local_fixture();
+        let ws_manager = manager.for_workspace("team", store.clone(), None);
+        assert_eq!(ws_manager.workspace_id(), "team");
+
+        // Both managers resolve the same profile, but each builds its own pool: the workspace
+        // manager can never inherit a connection authenticated for the default workspace.
+        let d1 = manager.get_or_connect("local-pg").await.unwrap();
+        let d2 = ws_manager.get_or_connect("local-pg").await.unwrap();
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(factory.calls.lock().unwrap().len(), 2);
+
+        {
+            let pools = manager.pools.read().await;
+            assert_eq!(pools.len(), 1);
+            assert!(
+                pools.contains_key(&(
+                    "default".to_string(),
+                    "local-pg".to_string(),
+                    None
+                ))
+            );
+        }
+        {
+            let pools = ws_manager.pools.read().await;
+            assert_eq!(pools.len(), 1);
+            assert!(
+                pools.contains_key(&("team".to_string(), "local-pg".to_string(), None))
+            );
+        }
+
+        // Repeated connects stay cached within their own workspace.
+        let _ = manager.get_or_connect("local-pg").await.unwrap();
+        let _ = ws_manager.get_or_connect("local-pg").await.unwrap();
+        assert_eq!(factory.calls.lock().unwrap().len(), 2);
+
+        // Disconnects are scoped to the manager's own workspace.
+        ws_manager.disconnect("local-pg").await;
+        assert_eq!(ws_manager.pools.read().await.len(), 0);
+        assert_eq!(manager.pools.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_host_filter_scopes_sync_and_exposure_to_one_host() {
+        let (_dir, manager, connector) = remote_fixture();
+        let remote_store = manager.remote_store().unwrap().clone();
+        remote_store
+            .add_remote(crate::remote::AddRemoteHostRequest {
+                name: "second".into(),
+                url: "https://second.internal:28431".into(),
+                api_key: Some(SecretString::new("qdx_ak_second")),
+                api_key_env: None,
+                ca_cert_path: None,
+                insecure_skip_verify: false,
+                replace: false,
+            })
+            .unwrap();
+
+        // Without a filter both hosts are synced.
+        let results = manager.sync_remotes().await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(connector.discover_count(), 2);
+
+        // A Remote workspace bound to "bastion" only ever syncs and exposes that host.
+        let workspace_store = Arc::new(ProfileStore::in_memory(Arc::new(
+            MemorySecretStore::new(),
+        )));
+        let scoped = manager
+            .for_workspace("remote-ws", workspace_store, Some(remote_store))
+            .with_remote_host_filter(Some("bastion".into()));
+
+        let results = scoped.sync_remotes().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].remote_name, "bastion");
+        assert_eq!(connector.discover_count(), 3);
+
+        // Exposure: only the bound host's federated profiles are cached and listed.
+        let listed = scoped.list_all_profiles(false).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0]
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.remote_name == "bastion")
+        );
+
+        // Other hosts are unreachable through every entry point.
+        assert!(
+            scoped
+                .get_profile("second/orders-pg")
+                .await
+                .is_err()
+        );
+        assert!(scoped.sync_remote("second").await.is_err());
+        assert!(
+            scoped
+                .get_or_connect("second/orders-pg")
+                .await
+                .is_err()
+        );
+
+        // The bound host still works, and its pool key carries the workspace id.
+        let driver = scoped.get_or_connect("bastion/orders-pg").await.unwrap();
+        assert_eq!(
+            driver.health_check().await.unwrap().driver_version,
+            "Stub orders"
+        );
+        {
+            let pools = scoped.pools.read().await;
+            assert!(
+                pools.contains_key(&(
+                    "remote-ws".to_string(),
+                    "bastion/orders-pg".to_string(),
+                    None
+                ))
+            );
+        }
+
+        // The unfiltered manager is unaffected by the scoped manager's filter.
+        assert_eq!(manager.remote_host_filter(), None);
+        assert!(manager.get_profile("second/orders-pg").await.is_ok());
     }
 }

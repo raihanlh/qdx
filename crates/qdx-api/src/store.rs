@@ -46,7 +46,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
-use qdx_core::{SecretStore, SecretString, sanitize_uri};
+use qdx_core::{
+    ConnectionProfile, DriverKind, DraftStatus, EnvironmentTag, QueryRiskLevel, SaveQueryRequest,
+    SavedQuery, SecretStore, SecretString, WorkspaceKind, WorkspacePaths, classify_query,
+    sanitize_uri,
+};
+use qdx_core::drafts::{
+    CreateDraftRequest, QueryDraft, MAX_PARAM_NAME_BYTES, MAX_PARAMS, MAX_PARAMS_TOTAL_BYTES,
+    MAX_PENDING_DRAFTS, MAX_QUERY_BYTES, MAX_RATIONALE_BYTES, MAX_TITLE_BYTES,
+};
+use qdx_core::history::{QueryHistoryRecord, redact_sql_literals};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -69,6 +78,11 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Retained request history entries; older ones are pruned after each append.
 const HISTORY_RETENTION_LIMIT: usize = 500;
+
+/// Retained database query history entries (`db_history`); older ones are pruned
+/// after each append. Mirrors the MCP-facing history surface, so it is larger than
+/// the API request history cap.
+pub const DB_HISTORY_RETENTION_LIMIT: usize = 2_000;
 
 /// Upper bound for [`ApiStore::search_requests`] results.
 const SEARCH_RESULT_LIMIT: usize = 200;
@@ -181,13 +195,23 @@ fn decode_payload<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 ///
 /// Mixed strings like `"{{prefix}}sk_live_secret{{suffix}}"` return `false` so
 /// secret material is never left inline in SQLite or YAML exports.
-fn is_template_reference(value: &str) -> bool {
+pub(crate) fn is_template_reference(value: &str) -> bool {
     let trimmed = value.trim();
     if !trimmed.starts_with("{{") || !trimmed.ends_with("}}") || trimmed.len() <= 4 {
         return false;
     }
     let inner = &trimmed[2..trimmed.len() - 2];
     !inner.is_empty() && !inner.contains("{{") && !inner.contains("}}")
+}
+
+/// Returns `true` when `text` mentions a secret-like keyword (`PASSWORD`, `SECRET`,
+/// `TOKEN`, `KEY`). Mirrors the private `is_secret_like` of
+/// `qdx-core/src/history.rs`, so both history stores apply exactly the same rule
+/// when deciding whether statement literals may be kept verbatim.
+fn is_secret_like_sql(text: &str) -> bool {
+    const SECRET_KEYWORDS: [&str; 4] = ["PASSWORD", "SECRET", "TOKEN", "KEY"];
+    let upper = text.to_ascii_uppercase();
+    SECRET_KEYWORDS.iter().any(|kw| upper.contains(kw))
 }
 
 /// Moves every secret environment/collection variable value into the vault,
@@ -524,6 +548,161 @@ fn push_auth_vault_keys(keys: &mut Vec<String>, scope: &str, owner_id: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Transfer-boundary secret resolution (used by [`crate::transfer`])
+// ---------------------------------------------------------------------------
+
+/// Resolves one auth secret field from the vault into the in-memory struct at
+/// the transfer boundary, then clears `vault_ref`.
+///
+/// A non-empty inline value (a literal or a pure `{{...}}` template reference)
+/// is kept as typed and any stale vault reference is dropped. An empty field is
+/// filled from `vault_ref`, falling back to the owner's canonical key, so the
+/// destination store always re-vaults the material under its own identifiers.
+fn resolve_auth_field_for_transfer(
+    value: &mut String,
+    vault_ref: &mut Option<String>,
+    owner_key_for_field: &dyn Fn(&str) -> String,
+    field: &str,
+    secrets: &dyn SecretStore,
+) -> Result<()> {
+    if !value.is_empty() {
+        *vault_ref = None;
+        return Ok(());
+    }
+    let key = vault_ref.clone().unwrap_or_else(|| owner_key_for_field(field));
+    let resolved = secrets
+        .get_secret(&key)
+        .map_err(|err| ApiError::Secret(err.to_string()))?;
+    if let Some(secret) = resolved {
+        value.push_str(secret.expose());
+    }
+    *vault_ref = None;
+    Ok(())
+}
+
+/// Resolves every secret [`AuthConfig`] field of `auth` from the vault and
+/// clears all vault references, matching the field enumeration of
+/// [`sanitize_auth_for_storage`] exactly. OAuth2 access/refresh token material
+/// lives only in the vault (never in the struct), so their references are
+/// cleared here; [`crate::transfer`] copies that material store-to-store under
+/// the new owner's canonical keys.
+fn resolve_auth_for_transfer(
+    auth: &mut AuthConfig,
+    owner_key_for_field: &dyn Fn(&str) -> String,
+    secrets: &dyn SecretStore,
+) -> Result<()> {
+    match auth {
+        AuthConfig::Inherit | AuthConfig::NoAuth => {}
+        AuthConfig::Bearer { token, vault_ref } => {
+            resolve_auth_field_for_transfer(token, vault_ref, owner_key_for_field, "token", secrets)?;
+        }
+        AuthConfig::Basic {
+            password, vault_ref, ..
+        } => {
+            resolve_auth_field_for_transfer(
+                password,
+                vault_ref,
+                owner_key_for_field,
+                "password",
+                secrets,
+            )?;
+        }
+        AuthConfig::ApiKey {
+            value, vault_ref, ..
+        } => {
+            resolve_auth_field_for_transfer(value, vault_ref, owner_key_for_field, "value", secrets)?;
+        }
+        AuthConfig::Digest {
+            password, vault_ref, ..
+        } => {
+            resolve_auth_field_for_transfer(
+                password,
+                vault_ref,
+                owner_key_for_field,
+                "password",
+                secrets,
+            )?;
+        }
+        AuthConfig::AwsSigV4 {
+            secret_access_key,
+            session_token,
+            secret_vault_ref,
+            session_vault_ref,
+            ..
+        } => {
+            resolve_auth_field_for_transfer(
+                secret_access_key,
+                secret_vault_ref,
+                owner_key_for_field,
+                "secret_access_key",
+                secrets,
+            )?;
+            if let Some(token) = session_token.as_mut() {
+                resolve_auth_field_for_transfer(
+                    token,
+                    session_vault_ref,
+                    owner_key_for_field,
+                    "session_token",
+                    secrets,
+                )?;
+            } else {
+                *session_vault_ref = None;
+            }
+        }
+        AuthConfig::OAuth2 {
+            client_secret,
+            client_secret_vault_ref,
+            access_token_vault_ref,
+            refresh_token_vault_ref,
+            ..
+        } => {
+            resolve_auth_field_for_transfer(
+                client_secret,
+                client_secret_vault_ref,
+                owner_key_for_field,
+                "client_secret",
+                secrets,
+            )?;
+            *access_token_vault_ref = None;
+            *refresh_token_vault_ref = None;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves every secret variable's value from the vault (via `vault_ref`, or
+/// the owner's canonical key as fallback) and clears all vault references, so
+/// the destination store re-vaults under its own identifiers. Returns the
+/// number of variables holding real secret material after resolution.
+fn resolve_variables_for_transfer(
+    vars: &mut [EnvVariable],
+    fallback_key_for: &dyn Fn(&EnvVariable) -> String,
+    secrets: &dyn SecretStore,
+) -> Result<usize> {
+    let mut resolved_count = 0usize;
+    for var in vars.iter_mut() {
+        if var.secret {
+            let key = var.vault_ref.clone().unwrap_or_else(|| fallback_key_for(var));
+            let material = secrets
+                .get_secret(&key)
+                .map_err(|err| ApiError::Secret(err.to_string()))?;
+            var.value = material
+                .map(|secret| secret.expose().to_string())
+                .unwrap_or_default();
+            var.initial_value = None;
+            var.vault_ref = None;
+            if !var.value.is_empty() && !is_template_reference(&var.value) {
+                resolved_count += 1;
+            }
+        } else {
+            // A plain variable must never carry a stale vault reference.
+            var.vault_ref = None;
+        }
+    }
+    Ok(resolved_count)
+}
+
+// ---------------------------------------------------------------------------
 // YAML envelopes
 // ---------------------------------------------------------------------------
 
@@ -647,6 +826,315 @@ impl ApiStore {
     /// Returns an error when the connection or migrations fail.
     pub fn open_in_memory(secrets: Arc<dyn SecretStore>) -> Result<Self> {
         Self::open(":memory:", secrets)
+    }
+
+    /// The filesystem path of the database file, `None` for in-memory stores.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Opens the combined per-workspace SQLite database (`workspace.db` / the
+    /// default workspace's `api.db`) backed by the workspace's own
+    /// [`qdx_core::ScopedSecretStore`] view over `root_secrets`.
+    ///
+    /// - Scratch workspaces (no `db_path`) open an isolated in-memory store.
+    /// - The default workspace runs a one-time idempotent import of the legacy
+    ///   `history.json` / `saved_queries.json` / `drafts.json` files from the
+    ///   root config dir (guarded by the `workspace_meta` key
+    ///   `legacy_db_json_imported_v1`; the legacy files are never deleted).
+    /// - Folder workspaces best-effort import collections and environments
+    ///   from the folder's `.qdx` API directory when it carries any, using
+    ///   [`ConflictStrategy::Skip`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace secrets cannot be scoped, the
+    /// database cannot be opened or migrated, or the folder API directory
+    /// cannot be imported.
+    pub fn open_for_workspace(
+        paths: &WorkspacePaths,
+        root_secrets: Arc<dyn SecretStore>,
+    ) -> Result<Self> {
+        let scoped = paths
+            .scoped_secrets(root_secrets)
+            .map_err(|err| ApiError::Secret(err.to_string()))?;
+        Self::open_for_workspace_with_scoped_secrets(paths, scoped)
+    }
+
+    /// Opens a workspace's [`ApiStore`] using a [`SecretStore`] that has
+    /// **already** been scoped to that workspace (for example, the secret store
+    /// carried by a workspace's [`qdx_core::ProfileStore`]), avoiding a second
+    /// `ScopedSecretStore` wrapper that would reject `ws:`-prefixed keys.
+    pub fn open_for_workspace_with_scoped_secrets(
+        paths: &WorkspacePaths,
+        scoped_secrets: Arc<dyn SecretStore>,
+    ) -> Result<Self> {
+        let store = match paths.db_path() {
+            Some(db_path) => Self::open(db_path, scoped_secrets)?,
+            None => Self::open_in_memory(scoped_secrets)?,
+        };
+        if paths.kind == WorkspaceKind::Default {
+            let imported = store.import_legacy_db_json(&paths.root_config_dir);
+            if imported > 0 {
+                tracing::debug!(
+                    workspace = %paths.workspace_id,
+                    imported,
+                    "imported legacy JSON stores into the workspace database"
+                );
+            }
+        }
+        if paths.kind == WorkspaceKind::Folder
+            && let Some(api_dir) = paths.folder_api_dir()
+        {
+            let has_api_files = api_dir.join("collections").exists()
+                || api_dir.join("environments").exists();
+            if has_api_files {
+                store.import_from_dir(&api_dir, ConflictStrategy::Skip)?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Best-effort deletes every vault entry referenced by collections,
+    /// folders, requests, environments, and cookies in this store. Intended to
+    /// run immediately before deleting a non-default workspace directory so
+    /// secrets do not stay orphaned in the root vault or OS keychain.
+    pub fn purge_all_secrets(&self) {
+        let mut vault_keys: Vec<String> = Vec::new();
+        if let Ok(trees) = self.list_collection_trees() {
+            for tree in trees {
+                push_variable_vault_keys(&mut vault_keys, &tree.collection.variables, &|var| {
+                    vault_key_collection_var(&tree.collection.id, &var.key)
+                });
+                push_auth_vault_keys(&mut vault_keys, "collection", &tree.collection.id);
+                for folder in tree.folders {
+                    push_auth_vault_keys(&mut vault_keys, "folder", &folder.id);
+                }
+                for req in tree.requests {
+                    push_auth_vault_keys(&mut vault_keys, "request", &req.id);
+                }
+            }
+        }
+        if let Ok(envs) = self.list_environments() {
+            for env in envs {
+                push_variable_vault_keys(&mut vault_keys, &env.variables, &|var| {
+                    vault_key_env_var(&env.id, &var.key)
+                });
+            }
+        }
+        if let Ok(cookies) = self.list_cookies() {
+            for cookie in cookies {
+                vault_keys.push(vault_key_cookie(&cookie.id));
+            }
+        }
+        for key in vault_keys {
+            self.vault_delete_best_effort(&key);
+        }
+    }
+
+    /// Writes the workspace's collections and environments as YAML files under
+    /// `dir` (see [`ApiStore::export_to_dir`]), returning the number of files
+    /// written. This is the folder-workspace sync direction: secrets are
+    /// strictly omitted, so the directory stays git-safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns I/O or serialization errors.
+    pub fn sync_to_folder(&self, dir: &Path) -> Result<usize> {
+        self.export_to_dir(dir)
+    }
+
+    /// One-time idempotent import of the legacy per-file JSON stores
+    /// (`history.json`, `saved_queries.json`, `drafts.json`) into the
+    /// workspace database. Rows are inserted with `INSERT OR IGNORE` under
+    /// their original ids, so a partially completed import is safely retried
+    /// and the legacy files are never modified or deleted. Returns the number
+    /// of newly inserted rows. Failures are logged and skipped; the
+    /// `workspace_meta` completion flag is only set when every existing file
+    /// was read cleanly, so a corrupt file is retried on the next open.
+    fn import_legacy_db_json(&self, config_dir: &Path) -> usize {
+        const FLAG_KEY: &str = "legacy_db_json_imported_v1";
+        {
+            let conn = self.lock_conn();
+            let already: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM workspace_meta WHERE key = ?1",
+                    params![FLAG_KEY],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if already.is_some() {
+                return 0;
+            }
+        }
+
+        let mut imported = 0usize;
+        let mut failures = 0usize;
+
+        match read_legacy_json_array::<QueryHistoryRecord>(
+            &config_dir.join("history.json"),
+            "entries",
+        ) {
+            LegacyJsonFile::Missing => {}
+            LegacyJsonFile::Loaded(entries) => {
+                let conn = self.lock_conn();
+                for record in entries {
+                    match compress_blob(&record) {
+                        Ok(payload) => {
+                            let inserted = conn.execute(
+                                "INSERT OR IGNORE INTO db_history
+                                     (id, connection, driver, executed_at, is_safe_read, payload_zstd)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    record.id,
+                                    record.connection,
+                                    record.driver.as_str(),
+                                    dt_string(&record.executed_at),
+                                    record.is_safe_read.map(i64::from),
+                                    payload
+                                ],
+                            );
+                            match inserted {
+                                Ok(count) => imported += count,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        id = %record.id,
+                                        error = %err,
+                                        "skipping legacy history entry"
+                                    );
+                                    failures += 1;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                id = %record.id,
+                                error = %err,
+                                "skipping oversized legacy history entry"
+                            );
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+            LegacyJsonFile::Failed => failures += 1,
+        }
+
+        match read_legacy_json_array::<SavedQuery>(
+            &config_dir.join("saved_queries.json"),
+            "queries",
+        ) {
+            LegacyJsonFile::Missing => {}
+            LegacyJsonFile::Loaded(queries) => {
+                let conn = self.lock_conn();
+                for query in queries {
+                    match compress_blob(&query) {
+                        Ok(payload) => {
+                            let inserted = conn.execute(
+                                "INSERT OR IGNORE INTO db_saved_queries
+                                     (id, title, connection, driver, updated_at, payload_zstd)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    query.id,
+                                    query.title,
+                                    query.connection,
+                                    query.driver.as_str(),
+                                    dt_string(&query.updated_at),
+                                    payload
+                                ],
+                            );
+                            match inserted {
+                                Ok(count) => imported += count,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        id = %query.id,
+                                        error = %err,
+                                        "skipping legacy saved query"
+                                    );
+                                    failures += 1;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                id = %query.id,
+                                error = %err,
+                                "skipping oversized legacy saved query"
+                            );
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+            LegacyJsonFile::Failed => failures += 1,
+        }
+
+        match read_legacy_json_array::<QueryDraft>(&config_dir.join("drafts.json"), "drafts") {
+            LegacyJsonFile::Missing => {}
+            LegacyJsonFile::Loaded(drafts) => {
+                let conn = self.lock_conn();
+                for draft in drafts {
+                    match compress_blob(&draft) {
+                        Ok(payload) => {
+                            let inserted = conn.execute(
+                                "INSERT OR IGNORE INTO db_drafts
+                                     (id, connection, status, created_at, updated_at, payload_zstd)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    draft.id,
+                                    draft.connection,
+                                    db_draft_status_str(draft.status),
+                                    dt_string(&draft.created_at),
+                                    dt_string(&draft.updated_at),
+                                    payload
+                                ],
+                            );
+                            match inserted {
+                                Ok(count) => imported += count,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        id = %draft.id,
+                                        error = %err,
+                                        "skipping legacy draft"
+                                    );
+                                    failures += 1;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                id = %draft.id,
+                                error = %err,
+                                "skipping oversized legacy draft"
+                            );
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+            LegacyJsonFile::Failed => failures += 1,
+        }
+
+        if failures == 0 {
+            let conn = self.lock_conn();
+            if let Err(err) = conn.execute(
+                "INSERT INTO workspace_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![FLAG_KEY, dt_string(&Utc::now())],
+            ) {
+                // Without the flag the next open re-reads the files; `INSERT OR
+                // IGNORE` keeps that retry free of duplicates.
+                tracing::warn!(error = %err, "could not persist the legacy import flag");
+            }
+        } else {
+            tracing::warn!(
+                failures,
+                "legacy JSON import incomplete; it will be retried on the next open"
+            );
+        }
+        imported
     }
 
     /// Forces `0o600` on the database file and any `-wal`/`-shm` sidecars
@@ -908,6 +1396,59 @@ impl ApiStore {
             folders,
             requests,
         })
+    }
+
+    /// Full hydrated collection tree with every vault-backed secret resolved
+    /// into the in-memory structs and **all vault references cleared**.
+    ///
+    /// This is the transfer boundary helper used by [`crate::transfer`]: the
+    /// returned tree can be re-identified and handed to another
+    /// [`ApiStore`]'s `upsert_*` methods, which re-vault the material into the
+    /// destination's own [`SecretStore`] under the destination's own canonical
+    /// keys. Template references (`{{token}}`) stay inline untouched. Plain
+    /// [`ApiStore::get_collection_tree`] reads remain stripped; this helper
+    /// must only be called at the transfer boundary.
+    ///
+    /// # Security
+    ///
+    /// The returned tree holds plaintext secret material in memory. Never log
+    /// or persist it outside of a destination store write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when the collection does not exist and
+    /// [`ApiError::Secret`] when the vault fails.
+    pub fn get_collection_tree_with_secrets(&self, id: &str) -> Result<CollectionTree> {
+        let mut tree = self.get_collection_tree(id)?;
+        let secrets = self.secrets.as_ref();
+        let collection_id = tree.collection.id.clone();
+        resolve_variables_for_transfer(
+            &mut tree.collection.variables,
+            &|var| vault_key_collection_var(&collection_id, &var.key),
+            secrets,
+        )?;
+        resolve_auth_for_transfer(
+            &mut tree.collection.auth,
+            &|field| vault_key_auth_field("collection", &collection_id, field),
+            secrets,
+        )?;
+        for folder in &mut tree.folders {
+            let folder_id = folder.id.clone();
+            resolve_auth_for_transfer(
+                &mut folder.auth,
+                &|field| vault_key_auth_field("folder", &folder_id, field),
+                secrets,
+            )?;
+        }
+        for request in &mut tree.requests {
+            let request_id = request.id.clone();
+            resolve_auth_for_transfer(
+                &mut request.auth,
+                &|field| vault_key_auth_field("request", &request_id, field),
+                secrets,
+            )?;
+        }
+        Ok(tree)
     }
 
     /// Full hydrated trees for every collection, ordered like
@@ -1999,6 +2540,392 @@ impl ApiStore {
         Ok(())
     }
 
+    // -- Database history, saved queries & drafts (workspace.db tables) ----
+
+    /// Appends one executed database query to `db_history` and prunes the log
+    /// to [`DB_HISTORY_RETENTION_LIMIT`] entries.
+    ///
+    /// # Secret handling
+    ///
+    /// The statement text is stored verbatim inside the compressed payload
+    /// only when [`qdx_core::classify_query`] rates it a pure read *and* the
+    /// text mentions no secret-like keyword (`PASSWORD`, `SECRET`, `TOKEN`,
+    /// `KEY`). Everything else is stored with its literals redacted by
+    /// [`qdx_core::history::redact_sql_literals`], mirroring
+    /// `qdx-core/src/history.rs`, so credentials typed by the operator never
+    /// reach `workspace.db`.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn record_db_history(
+        &self,
+        connection: &str,
+        driver: DriverKind,
+        query: &str,
+        row_count: usize,
+        elapsed_ms: u64,
+    ) -> Result<()> {
+        // `classify_query`'s risk level does not depend on the environment tag,
+        // which only adds confirmation hazards.
+        let is_safe_read =
+            classify_query(driver, query, EnvironmentTag::Local).risk == QueryRiskLevel::SafeRead;
+        let stored_query = if is_safe_read && !is_secret_like_sql(query) {
+            query.to_string()
+        } else {
+            redact_sql_literals(query)
+        };
+        let record = QueryHistoryRecord {
+            id: Uuid::new_v4().simple().to_string(),
+            connection: connection.to_string(),
+            driver,
+            query: stored_query,
+            row_count,
+            elapsed_ms,
+            executed_at: Utc::now(),
+            is_safe_read: Some(is_safe_read),
+        };
+        let payload = compress_blob(&record)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO db_history (id, connection, driver, executed_at, is_safe_read, payload_zstd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.id,
+                record.connection,
+                record.driver.as_str(),
+                dt_string(&record.executed_at),
+                record.is_safe_read.map(i64::from),
+                payload
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM db_history WHERE rowid NOT IN (
+                SELECT rowid FROM db_history ORDER BY executed_at DESC, rowid DESC LIMIT ?1
+            )",
+            params![DB_HISTORY_RETENTION_LIMIT as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Lists the most recent database history entries, newest first, optionally
+    /// restricted to one connection. `limit` is clamped to `1..=LIST_HARD_LIMIT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn list_db_history(
+        &self,
+        connection: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QueryHistoryRecord>> {
+        let limit = limit.clamp(1, LIST_HARD_LIMIT);
+        let conn = self.lock_conn();
+        match connection {
+            Some(connection) => Self::decode_all_payloads(
+                &conn,
+                "SELECT payload_zstd FROM db_history WHERE connection = ?1
+                 ORDER BY executed_at DESC, rowid DESC LIMIT ?2",
+                params![connection, limit as i64],
+            ),
+            None => Self::decode_all_payloads(
+                &conn,
+                "SELECT payload_zstd FROM db_history
+                 ORDER BY executed_at DESC, rowid DESC LIMIT ?1",
+                params![limit as i64],
+            ),
+        }
+    }
+
+    /// Lists every saved database query, newest update first.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn list_db_saved_queries(&self) -> Result<Vec<SavedQuery>> {
+        let conn = self.lock_conn();
+        Self::decode_all_payloads(
+            &conn,
+            "SELECT payload_zstd FROM db_saved_queries ORDER BY updated_at DESC, rowid DESC",
+            [],
+        )
+    }
+
+    /// Lists saved database queries for MCP callers, omitting `notes` whenever
+    /// `private_notes` is set (the operator flagged the note as private, so
+    /// agents must never see it). A `connection_filter` of `None` matches
+    /// everything; `Some(connection)` also matches queries saved without a
+    /// connection, mirroring `qdx_core::SavedQueryStore::list_for_mcp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn list_db_saved_queries_for_mcp(
+        &self,
+        connection_filter: Option<&str>,
+    ) -> Result<Vec<SavedQuery>> {
+        Ok(self
+            .list_db_saved_queries()?
+            .into_iter()
+            .filter(|query| {
+                connection_filter.is_none_or(|filter| {
+                    query
+                        .connection
+                        .as_deref()
+                        .is_none_or(|connection| connection == filter)
+                })
+            })
+            .map(|mut query| {
+                if query.private_notes {
+                    query.notes = None;
+                }
+                query
+            })
+            .collect())
+    }
+
+    /// Saves a new database query snippet, rejecting an empty title or query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Validation`] for empty title/query and storage
+    /// errors for failed writes.
+    pub fn save_db_query(&self, req: SaveQueryRequest) -> Result<SavedQuery> {
+        if req.title.trim().is_empty() || req.query.trim().is_empty() {
+            return Err(ApiError::Validation(
+                "saved query requires non-empty title and query".into(),
+            ));
+        }
+        let now = Utc::now();
+        let entry = SavedQuery {
+            id: format!("sq-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            title: req.title.trim().to_string(),
+            connection: req.connection,
+            driver: req.driver,
+            query: req.query,
+            default_params: req.default_params,
+            notes: req.notes,
+            private_notes: req.private_notes,
+            created_at: now,
+            updated_at: now,
+        };
+        let payload = compress_blob(&entry)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO db_saved_queries (id, title, connection, driver, updated_at, payload_zstd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.id,
+                entry.title,
+                entry.connection,
+                entry.driver.as_str(),
+                dt_string(&entry.updated_at),
+                payload
+            ],
+        )?;
+        Ok(entry)
+    }
+
+    /// Deletes one saved database query, returning whether a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors.
+    pub fn delete_db_query(&self, id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        Ok(conn.execute("DELETE FROM db_saved_queries WHERE id = ?1", params![id])? > 0)
+    }
+
+    /// Lists database query drafts, newest creation first, optionally restricted
+    /// to still-pending drafts (the human review queue).
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn list_db_drafts(&self, pending_only: bool) -> Result<Vec<QueryDraft>> {
+        let conn = self.lock_conn();
+        if pending_only {
+            Self::decode_all_payloads(
+                &conn,
+                "SELECT payload_zstd FROM db_drafts WHERE status = 'pending'
+                 ORDER BY created_at DESC, rowid DESC",
+                [],
+            )
+        } else {
+            Self::decode_all_payloads(
+                &conn,
+                "SELECT payload_zstd FROM db_drafts ORDER BY created_at DESC, rowid DESC",
+                [],
+            )
+        }
+    }
+
+    /// Fetches one database query draft, `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage/serialization errors.
+    pub fn get_db_draft(&self, id: &str) -> Result<Option<QueryDraft>> {
+        let conn = self.lock_conn();
+        Self::decode_payload_by_id(
+            &conn,
+            "SELECT payload_zstd FROM db_drafts WHERE id = ?1",
+            id,
+        )
+    }
+
+    /// Creates a database query draft from an MCP agent request.
+    ///
+    /// Enforces the same bounds as `qdx-core`'s `DraftStore`: non-empty title
+    /// and query, the `qdx_core::drafts::MAX_*` size limits, plain-identifier
+    /// parameter names without control characters in values, and the pending
+    /// draft cap. Risk is classified with [`qdx_core::classify_query`] using
+    /// the profile's driver and environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::Validation`] for rejected input and
+    /// [`ApiError::Conflict`] when the pending draft cap is reached.
+    pub fn create_db_draft(
+        &self,
+        profile: &ConnectionProfile,
+        req: CreateDraftRequest,
+    ) -> Result<QueryDraft> {
+        if req.title.trim().is_empty() {
+            return Err(ApiError::Validation("draft title must not be empty".into()));
+        }
+        if req.query.trim().is_empty() {
+            return Err(ApiError::Validation("draft query must not be empty".into()));
+        }
+        if req.title.len() > MAX_TITLE_BYTES {
+            return Err(ApiError::Validation(format!(
+                "draft title must not exceed {MAX_TITLE_BYTES} bytes"
+            )));
+        }
+        if req.rationale.len() > MAX_RATIONALE_BYTES {
+            return Err(ApiError::Validation(format!(
+                "draft rationale must not exceed {MAX_RATIONALE_BYTES} bytes"
+            )));
+        }
+        if req.query.len() > MAX_QUERY_BYTES {
+            return Err(ApiError::Validation(format!(
+                "draft query must not exceed {MAX_QUERY_BYTES} bytes"
+            )));
+        }
+        if req.params.len() > MAX_PARAMS {
+            return Err(ApiError::Validation(format!(
+                "draft must not define more than {MAX_PARAMS} parameters"
+            )));
+        }
+        let params_bytes: usize = req.params.iter().map(|(key, value)| key.len() + value.len()).sum();
+        if params_bytes > MAX_PARAMS_TOTAL_BYTES {
+            return Err(ApiError::Validation(format!(
+                "draft parameters must not exceed {MAX_PARAMS_TOTAL_BYTES} bytes in total"
+            )));
+        }
+        for (name, value) in &req.params {
+            if !is_valid_db_param_name(name) {
+                // The untrusted name is never echoed back: it may itself carry
+                // terminal control sequences.
+                return Err(ApiError::Validation(format!(
+                    "draft parameter names must match [A-Za-z_][A-Za-z0-9_]* and be at most \
+                     {MAX_PARAM_NAME_BYTES} characters long"
+                )));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(ApiError::Validation(
+                    "draft parameter values must not contain control characters".into(),
+                ));
+            }
+        }
+
+        {
+            let conn = self.lock_conn();
+            let pending: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM db_drafts WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?;
+            if pending as usize >= MAX_PENDING_DRAFTS {
+                return Err(ApiError::Conflict(format!(
+                    "pending draft limit of {MAX_PENDING_DRAFTS} reached; \
+                     execute or dismiss existing drafts first"
+                )));
+            }
+        }
+
+        let classification = classify_query(profile.driver, &req.query, profile.env);
+        let now = Utc::now();
+        let draft = QueryDraft {
+            id: format!("draft-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            connection: profile.name.clone(),
+            title: req.title.trim().to_string(),
+            query: req.query,
+            params: req.params,
+            rationale: req.rationale.trim().to_string(),
+            risk: classification.risk,
+            hazards: classification.hazards,
+            requires_typed_confirmation: classification.requires_typed_confirmation,
+            status: DraftStatus::Pending,
+            created_at: now,
+            updated_at: now,
+        };
+        let payload = compress_blob(&draft)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO db_drafts (id, connection, status, created_at, updated_at, payload_zstd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                draft.id,
+                draft.connection,
+                db_draft_status_str(draft.status),
+                dt_string(&draft.created_at),
+                dt_string(&draft.updated_at),
+                payload
+            ],
+        )?;
+        Ok(draft)
+    }
+
+    /// Updates a database draft's review status (both the indexed column and
+    /// the payload), returning the updated draft.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError::NotFound`] when the draft does not exist.
+    pub fn set_db_draft_status(&self, id: &str, status: DraftStatus) -> Result<QueryDraft> {
+        let conn = self.lock_conn();
+        let mut draft: QueryDraft = Self::require_payload(
+            &conn,
+            "SELECT payload_zstd FROM db_drafts WHERE id = ?1",
+            id,
+            &format!("draft {id}"),
+        )?;
+        draft.status = status;
+        draft.updated_at = Utc::now();
+        let payload = compress_blob(&draft)?;
+        conn.execute(
+            "UPDATE db_drafts SET status = ?1, updated_at = ?2, payload_zstd = ?3 WHERE id = ?4",
+            params![
+                db_draft_status_str(status),
+                dt_string(&draft.updated_at),
+                payload,
+                id
+            ],
+        )?;
+        Ok(draft)
+    }
+
+    /// Deletes one database draft, returning whether a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage errors.
+    pub fn delete_db_draft(&self, id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        Ok(conn.execute("DELETE FROM db_drafts WHERE id = ?1", params![id])? > 0)
+    }
+
     // -- Existence checks (import support) ---------------------------------
 
     /// `true` when a folder row with this id exists.
@@ -2029,7 +2956,7 @@ impl ApiStore {
     }
 
     /// Id of an existing collection with this name (ASCII case-insensitive).
-    fn find_collection_id_by_name(&self, name: &str) -> Result<Option<String>> {
+    pub(crate) fn find_collection_id_by_name(&self, name: &str) -> Result<Option<String>> {
         let conn = self.lock_conn();
         conn.query_row(
             "SELECT id FROM collections WHERE name = ?1 COLLATE NOCASE
@@ -2052,7 +2979,7 @@ impl ApiStore {
 
     /// Id of an existing named (non-globals) environment with this name (ASCII
     /// case-insensitive).
-    fn find_environment_id_by_name(&self, name: &str) -> Result<Option<String>> {
+    pub(crate) fn find_environment_id_by_name(&self, name: &str) -> Result<Option<String>> {
         let conn = self.lock_conn();
         conn.query_row(
             "SELECT id FROM environments WHERE name = ?1 COLLATE NOCASE AND is_globals = 0
@@ -2142,8 +3069,11 @@ impl ApiStore {
     ///
     /// Returns I/O or serialization errors.
     pub fn export_to_dir(&self, dir: &Path) -> Result<usize> {
+        ensure_not_symlink(dir)?;
         let collections_dir = dir.join("collections");
         let environments_dir = dir.join("environments");
+        ensure_not_symlink(&collections_dir)?;
+        ensure_not_symlink(&environments_dir)?;
         fs::create_dir_all(&collections_dir)?;
         fs::create_dir_all(&environments_dir)?;
 
@@ -2168,7 +3098,9 @@ impl ApiStore {
             }
             let yaml = serde_yaml_ng::to_string(&file)?;
             let stem = unique_stem(&slugify(&file.collection.name), &mut used_collection_stems);
-            fs::write(collections_dir.join(format!("{stem}.yaml")), yaml)?;
+            let out_path = collections_dir.join(format!("{stem}.yaml"));
+            ensure_not_symlink(&out_path)?;
+            fs::write(out_path, yaml)?;
             files_written += 1;
         }
 
@@ -2186,7 +3118,9 @@ impl ApiStore {
             } else {
                 unique_stem(&slugify(&file.environment.name), &mut used_environment_stems)
             };
-            fs::write(environments_dir.join(format!("{stem}.yaml")), yaml)?;
+            let out_path = environments_dir.join(format!("{stem}.yaml"));
+            ensure_not_symlink(&out_path)?;
+            fs::write(out_path, yaml)?;
             files_written += 1;
         }
 
@@ -2530,6 +3464,41 @@ r#"
 ALTER TABLE collections ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_collections_pinned_sort
     ON collections (pinned DESC, sort_order, name COLLATE NOCASE);
+"#,
+r#"
+CREATE TABLE IF NOT EXISTS workspace_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS db_history (
+    id TEXT PRIMARY KEY,
+    connection TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    executed_at TEXT NOT NULL,
+    is_safe_read INTEGER,
+    payload_zstd BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_db_history_executed ON db_history (executed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_db_history_conn ON db_history (connection, executed_at DESC);
+CREATE TABLE IF NOT EXISTS db_saved_queries (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    connection TEXT,
+    driver TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    payload_zstd BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_db_saved_queries_conn ON db_saved_queries (connection);
+CREATE INDEX IF NOT EXISTS idx_db_saved_queries_updated ON db_saved_queries (updated_at DESC);
+CREATE TABLE IF NOT EXISTS db_drafts (
+    id TEXT PRIMARY KEY,
+    connection TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    payload_zstd BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_db_drafts_status ON db_drafts (status, created_at DESC);
 "#];
 
 /// Applies the mandatory pragmas to a freshly opened connection.
@@ -2610,6 +3579,21 @@ fn unique_stem(base: &str, used: &mut HashSet<String>) -> String {
     candidate
 }
 
+/// Refuses to traverse or overwrite a symlink during directory export (mirrors
+/// the symlink check on `import_from_dir` so a malicious repo cannot redirect
+/// writes outside `.qdx/`).
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ApiError::Storage(format!(
+            "refusing to write through symlink '{}'",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Lists the `*.yaml` / `*.yml` files directly inside `dir` (sorted by file
 /// name), rejecting symlinks and non-regular files. A missing directory yields
 /// an empty list plus a warning.
@@ -2687,6 +3671,99 @@ fn draft_status_str(status: ApiDraftStatus) -> &'static str {
         ApiDraftStatus::Pending => "pending",
         ApiDraftStatus::Opened => "opened",
         ApiDraftStatus::Dismissed => "dismissed",
+    }
+}
+
+/// Snake-case string for a [`qdx_core::DraftStatus`] (matches its serde
+/// encoding, so payload blobs and the indexed column agree).
+fn db_draft_status_str(status: DraftStatus) -> &'static str {
+    match status {
+        DraftStatus::Pending => "pending",
+        DraftStatus::Executed => "executed",
+        DraftStatus::Dismissed => "dismissed",
+    }
+}
+
+/// Returns `true` when `name` is a plain parameter identifier: an ASCII letter
+/// or `_` followed by up to [`MAX_PARAM_NAME_BYTES`] `- 1` further ASCII
+/// letters, digits or `_`. Mirrors `qdx-core/src/drafts.rs`, where parameter
+/// names are agent-supplied and printed by the operator's confirmation prompt.
+fn is_valid_db_param_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= MAX_PARAM_NAME_BYTES
+        && (first.is_ascii_alphabetic() || *first == b'_')
+        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Outcome of reading one legacy JSON manifest.
+enum LegacyJsonFile<T> {
+    /// The file does not exist (nothing to import for this store).
+    Missing,
+    /// The file existed and parsed cleanly.
+    Loaded(Vec<T>),
+    /// The file existed but could not be read, was oversized or did not parse;
+    /// the import completion flag must not be set.
+    Failed,
+}
+
+/// Reads one legacy JSON manifest (e.g. `history.json` with its `entries`
+/// array) and returns the deserialized record list. Missing files yield
+/// [`LegacyJsonFile::Missing`]; anything unreadable, larger than
+/// [`MAX_IMPORT_FILE_BYTES`] or unparseable yields [`LegacyJsonFile::Failed`]
+/// instead of an error, so a corrupt legacy file can never fail the workspace
+/// open.
+fn read_legacy_json_array<T: DeserializeOwned>(
+    path: &Path,
+    field: &str,
+) -> LegacyJsonFile<T> {
+    if !path.exists() {
+        return LegacyJsonFile::Missing;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "cannot stat legacy JSON store");
+            return LegacyJsonFile::Failed;
+        }
+    };
+    if !meta.is_file() {
+        tracing::warn!(path = %path.display(), "legacy JSON store is not a regular file");
+        return LegacyJsonFile::Failed;
+    }
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        tracing::warn!(path = %path.display(), "legacy JSON store exceeds the import size limit");
+        return LegacyJsonFile::Failed;
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "cannot read legacy JSON store");
+            return LegacyJsonFile::Failed;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "legacy JSON store is corrupt");
+            return LegacyJsonFile::Failed;
+        }
+    };
+    let Some(items) = value.get(field) else {
+        return LegacyJsonFile::Missing;
+    };
+    match serde_json::from_value::<Vec<T>>(items.clone()) {
+        Ok(items) => LegacyJsonFile::Loaded(items),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "legacy JSON store records do not match the expected shape"
+            );
+            LegacyJsonFile::Failed
+        }
     }
 }
 
@@ -4201,5 +5278,822 @@ mod tests {
         assert_eq!(values.get("region").map(String::as_str), Some("ap-southeast-1"));
         assert_eq!(values.get("g_token").map(String::as_str), Some("tok-global"));
         assert!(secret_keys.contains("g_token"));
+    }
+
+    // -- Combined workspace.db tables (Unit 2) -------------------------------
+
+    fn secret_db_var(key: &str, value: &str) -> EnvVariable {
+        EnvVariable {
+            key: key.to_string(),
+            value: value.to_string(),
+            initial_value: None,
+            enabled: true,
+            secret: true,
+            vault_ref: None,
+            description: None,
+        }
+    }
+
+    fn db_sample_profile() -> qdx_core::ConnectionProfile {
+        let now = Utc::now();
+        qdx_core::ConnectionProfile {
+            name: "prod-pg".into(),
+            driver: DriverKind::Postgres,
+            env: EnvironmentTag::Prod,
+            readonly: true,
+            show_all_databases: false,
+            host: "db.example.com".into(),
+            port: Some(5432),
+            database: Some("app".into()),
+            username: Some("ro".into()),
+            tls_mode: qdx_core::TlsMode::Require,
+            secret_key: "key".into(),
+            remote: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn db_history_redacts_secrets_and_prunes_retention() {
+        let (dir, store, _secrets) = file_store();
+
+        store
+            .record_db_history(
+                "local-pg",
+                DriverKind::Postgres,
+                "SELECT * FROM users WHERE status = 'active'",
+                2,
+                3,
+            )
+            .expect("record plain read");
+        store
+            .record_db_history(
+                "local-pg",
+                DriverKind::Postgres,
+                "CREATE ROLE app WITH LOGIN PASSWORD 's3cret'",
+                0,
+                5,
+            )
+            .expect("record mutating query");
+        store
+            .record_db_history(
+                "local-pg",
+                DriverKind::Postgres,
+                "SELECT * FROM users WHERE password = 'hunter2'",
+                1,
+                2,
+            )
+            .expect("record secret-filtered read");
+
+        let all = store.list_db_history(None, 10).expect("list history");
+        assert_eq!(all.len(), 3);
+        // Newest first.
+        assert_eq!(all[0].query, "SELECT * FROM users WHERE password = '<redacted>'");
+        assert_eq!(all[0].is_safe_read, Some(true));
+        assert_eq!(
+            all[1].query,
+            "CREATE ROLE app WITH LOGIN PASSWORD '<redacted>'"
+        );
+        assert_eq!(all[1].is_safe_read, Some(false));
+        assert_eq!(all[2].query, "SELECT * FROM users WHERE status = 'active'");
+        assert_eq!(all[2].is_safe_read, Some(true));
+
+        // Connection filter and limit clamping.
+        assert_eq!(store.list_db_history(Some("local-pg"), 10).unwrap().len(), 3);
+        assert!(store.list_db_history(Some("other"), 10).unwrap().is_empty());
+        assert_eq!(store.list_db_history(None, 0).unwrap().len(), 1, "0 clamps to 1");
+        assert_eq!(store.list_db_history(None, usize::MAX).unwrap().len(), 3);
+
+        // No secret literal ever reaches the raw database bytes.
+        checkpoint(&store);
+        let raw = read_db_bytes(dir.path());
+        for secret in ["s3cret", "hunter2"] {
+            assert!(
+                !raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "db_history leaked {secret}"
+            );
+        }
+
+        // Retention: only the newest DB_HISTORY_RETENTION_LIMIT entries remain.
+        for i in 0..(DB_HISTORY_RETENTION_LIMIT + 5) {
+            store
+                .record_db_history("local-pg", DriverKind::Postgres, &format!("SELECT {i}"), 1, 1)
+                .expect("record bulk");
+        }
+        let kept = store
+            .list_db_history(None, DB_HISTORY_RETENTION_LIMIT)
+            .expect("list capped");
+        assert_eq!(kept.len(), DB_HISTORY_RETENTION_LIMIT);
+        assert_eq!(kept[0].query, format!("SELECT {}", DB_HISTORY_RETENTION_LIMIT + 4));
+        assert_eq!(kept.last().expect("oldest kept").query, "SELECT 5");
+        assert!(kept.iter().all(|record| record.query != "SELECT 4"));
+    }
+
+    #[test]
+    fn db_saved_queries_crud_and_private_notes_stripped_for_mcp() {
+        let store = ApiStore::open_in_memory(memory_store()).expect("store");
+
+        let private = store
+            .save_db_query(qdx_core::SaveQueryRequest {
+                title: "Active users".into(),
+                connection: Some("local-pg".into()),
+                driver: DriverKind::Postgres,
+                query: "SELECT * FROM users WHERE tenant_id = :tid".into(),
+                default_params: BTreeMap::from([("tid".into(), "1".into())]),
+                notes: Some("Internal audit note".into()),
+                private_notes: true,
+            })
+            .expect("save private query");
+        let public = store
+            .save_db_query(qdx_core::SaveQueryRequest {
+                title: "Orders".into(),
+                connection: Some("local-pg".into()),
+                driver: DriverKind::Postgres,
+                query: "SELECT * FROM orders LIMIT 10".into(),
+                default_params: BTreeMap::new(),
+                notes: Some("Public note".into()),
+                private_notes: false,
+            })
+            .expect("save public query");
+        let unconnected = store
+            .save_db_query(qdx_core::SaveQueryRequest {
+                title: "Port scan".into(),
+                connection: None,
+                driver: DriverKind::Postgres,
+                query: "SELECT 1".into(),
+                default_params: BTreeMap::new(),
+                notes: None,
+                private_notes: false,
+            })
+            .expect("save unconnected query");
+
+        assert_eq!(store.list_db_saved_queries().expect("list").len(), 3);
+
+        // MCP listing strips private notes and honours the connection filter.
+        let mcp = store
+            .list_db_saved_queries_for_mcp(Some("local-pg"))
+            .expect("mcp list");
+        assert_eq!(mcp.len(), 3, "queries without a connection match any filter");
+        let by_title = |title: &str| {
+            mcp.iter()
+                .find(|query| query.title == title)
+                .unwrap_or_else(|| panic!("no query titled {title}"))
+        };
+        assert_eq!(by_title("Active users").notes, None, "private notes stripped");
+        assert_eq!(
+            by_title("Orders").notes.as_deref(),
+            Some("Public note"),
+            "public notes kept"
+        );
+        assert!(
+            store
+                .list_db_saved_queries_for_mcp(Some("other"))
+                .expect("mcp filter")
+                .iter()
+                .all(|query| query.connection.as_deref() != Some("local-pg"))
+        );
+        assert_eq!(
+            store.list_db_saved_queries_for_mcp(None).unwrap().len(),
+            3
+        );
+
+        // Validation: empty title or query is rejected.
+        for bad in [
+            ("", "SELECT 1"),
+            ("   ", "SELECT 1"),
+            ("Title", ""),
+            ("Title", "  "),
+        ] {
+            let err = store
+                .save_db_query(qdx_core::SaveQueryRequest {
+                    title: bad.0.into(),
+                    connection: None,
+                    driver: DriverKind::Postgres,
+                    query: bad.1.into(),
+                    default_params: BTreeMap::new(),
+                    notes: None,
+                    private_notes: false,
+                })
+                .expect_err("empty title/query must be rejected");
+            assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        }
+
+        assert!(store.delete_db_query(&private.id).expect("delete"), "first delete");
+        assert!(!store.delete_db_query(&private.id).expect("repeat delete"));
+        let remaining = store.list_db_saved_queries().expect("list");
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|query| query.id != private.id));
+        assert!(
+            remaining
+                .iter()
+                .any(|query| query.id == public.id && query.id != unconnected.id)
+        );
+    }
+
+    #[test]
+    fn db_drafts_validation_limits_and_status_transitions() {
+        let store = ApiStore::open_in_memory(memory_store()).expect("store");
+        let profile = db_sample_profile();
+
+        let draft = store
+            .create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "Purge old logs".into(),
+                    query: "DELETE FROM logs".into(),
+                    params: BTreeMap::new(),
+                    rationale: "Agent proposes cleanup".into(),
+                },
+            )
+            .expect("create draft");
+        assert_eq!(draft.connection, "prod-pg");
+        assert_eq!(draft.risk, qdx_core::QueryRiskLevel::Destructive);
+        assert!(draft.requires_typed_confirmation);
+        assert_eq!(draft.status, qdx_core::DraftStatus::Pending);
+        assert_eq!(store.list_db_drafts(true).expect("pending").len(), 1);
+        assert_eq!(
+            store.get_db_draft(&draft.id).expect("get").expect("some").id,
+            draft.id
+        );
+        assert!(store.get_db_draft("missing").expect("get").is_none());
+
+        // Status transitions move the draft in and out of the review queue.
+        let updated = store
+            .set_db_draft_status(&draft.id, qdx_core::DraftStatus::Executed)
+            .expect("set status");
+        assert_eq!(updated.status, qdx_core::DraftStatus::Executed);
+        assert!(store.list_db_drafts(true).expect("pending").is_empty());
+        assert_eq!(store.list_db_drafts(false).expect("all").len(), 1);
+        assert!(
+            store
+                .set_db_draft_status("missing", qdx_core::DraftStatus::Executed)
+                .is_err()
+        );
+        assert!(store.delete_db_draft(&draft.id).expect("delete"));
+        assert!(!store.delete_db_draft(&draft.id).expect("repeat delete"));
+        assert!(store.list_db_drafts(false).expect("all").is_empty());
+
+        // Validation failures mirror qdx-core's DraftStore rules.
+        let request = |title: &str, query: &str, params: BTreeMap<String, String>| {
+            store.create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: title.into(),
+                    query: query.into(),
+                    params,
+                    rationale: String::new(),
+                },
+            )
+        };
+        for (title, query) in [("", "SELECT 1"), ("  ", "SELECT 1"), ("T", ""), ("T", " \n ")] {
+            let err = request(title, query, BTreeMap::new()).expect_err("empty rejected");
+            assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        }
+        let oversized = [
+            (
+                "x".repeat(qdx_core::drafts::MAX_TITLE_BYTES + 1),
+                "SELECT 1".to_string(),
+            ),
+            (
+                "t".to_string(),
+                "x".repeat(qdx_core::drafts::MAX_QUERY_BYTES + 1),
+            ),
+        ];
+        for (title, query) in oversized {
+            let err = request(&title, &query, BTreeMap::new()).expect_err("oversized rejected");
+            assert!(matches!(err, ApiError::Validation(_)), "{err}");
+        }
+        let err = store
+            .create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "t".into(),
+                    query: "SELECT 1".into(),
+                    params: BTreeMap::from([("user-id".into(), "7".into())]),
+                    rationale: String::new(),
+                },
+            )
+            .expect_err("non-identifier param name rejected");
+        assert!(matches!(err, ApiError::Validation(_)));
+        let err = store
+            .create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "t".into(),
+                    query: "SELECT 1".into(),
+                    params: BTreeMap::from([("valid".into(), "bad\u{1b}[3A".into())]),
+                    rationale: String::new(),
+                },
+            )
+            .expect_err("control character in param value rejected");
+        assert!(matches!(err, ApiError::Validation(_)));
+        let err = store
+            .create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "t".into(),
+                    query: "SELECT 1".into(),
+                    params: (0..=qdx_core::drafts::MAX_PARAMS)
+                        .map(|i| (format!("p{i}"), "v".into()))
+                        .collect(),
+                    rationale: String::new(),
+                },
+            )
+            .expect_err("too many params rejected");
+        assert!(matches!(err, ApiError::Validation(_)));
+        let err = store
+            .create_db_draft(
+                &profile,
+                qdx_core::CreateDraftRequest {
+                    title: "t".into(),
+                    query: "SELECT 1".into(),
+                    params: BTreeMap::from([(
+                        "k".into(),
+                        "v".repeat(qdx_core::drafts::MAX_PARAMS_TOTAL_BYTES + 1),
+                    )]),
+                    rationale: String::new(),
+                },
+            )
+            .expect_err("param budget rejected");
+        assert!(matches!(err, ApiError::Validation(_)));
+        assert!(store.list_db_drafts(false).expect("all").is_empty());
+
+        // Pending draft cap, and freeing one slot by resolving a draft.
+        for i in 0..qdx_core::drafts::MAX_PENDING_DRAFTS {
+            store
+                .create_db_draft(
+                    &profile,
+                    qdx_core::CreateDraftRequest {
+                        title: format!("Draft {i}"),
+                        query: "SELECT 1".into(),
+                        params: BTreeMap::new(),
+                        rationale: String::new(),
+                    },
+                )
+                .unwrap_or_else(|err| panic!("draft {i} rejected: {err}"));
+        }
+        let err = request("one too many", "SELECT 1", BTreeMap::new())
+            .expect_err("pending cap must reject");
+        assert!(matches!(err, ApiError::Conflict(_)), "{err}");
+        let oldest = store.list_db_drafts(true).expect("pending").remove(0);
+        store
+            .set_db_draft_status(&oldest.id, qdx_core::DraftStatus::Dismissed)
+            .expect("dismiss");
+        request("fits again", "SELECT 1", BTreeMap::new()).expect("slot freed");
+        assert!(
+            request("still full", "SELECT 1", BTreeMap::new()).is_err(),
+            "cap is still enforced"
+        );
+    }
+
+    #[test]
+    fn collection_tree_with_secrets_resolves_values_and_clears_vault_refs() {
+        let (_dir, store, secrets) = file_store();
+
+        let mut collection = Collection::default();
+        collection.name = "Secured".into();
+        collection
+            .variables
+            .push(secret_db_var("DB_PASSWORD", "tree-hunter2"));
+        collection.auth = AuthConfig::Basic {
+            username: "alice".into(),
+            password: "tree-basic-pw".into(),
+            vault_ref: None,
+        };
+        store.upsert_collection(&collection).expect("upsert");
+
+        let mut folder = Folder::default();
+        folder.collection_id = collection.id.clone();
+        folder.name = "Auth".into();
+        folder.auth = AuthConfig::Bearer {
+            token: "tree-folder-token".into(),
+            vault_ref: None,
+        };
+        store.upsert_folder(&folder).expect("upsert folder");
+
+        let mut request = ApiRequestSpec::default();
+        request.collection_id = collection.id.clone();
+        request.folder_id = Some(folder.id.clone());
+        request.name = "Login".into();
+        request.auth = AuthConfig::ApiKey {
+            key: "X-Key".into(),
+            value: "tree-request-key".into(),
+            location: crate::model::ApiKeyLocation::Header,
+            vault_ref: None,
+        };
+        store.upsert_request(&request).expect("upsert request");
+
+        // The stored read stays stripped.
+        let stored = store.get_collection(&collection.id).expect("stored");
+        assert_eq!(stored.variables[0].value, "");
+        assert!(stored.variables[0].vault_ref.is_some());
+
+        // The transfer boundary read resolves everything and clears the refs.
+        let tree = store
+            .get_collection_tree_with_secrets(&collection.id)
+            .expect("hydrated tree");
+        let var = &tree.collection.variables[0];
+        assert_eq!(var.value, "tree-hunter2");
+        assert_eq!(var.vault_ref, None);
+        assert!(matches!(
+            &tree.collection.auth,
+            AuthConfig::Basic { username, password, vault_ref }
+                if username == "alice" && password == "tree-basic-pw" && vault_ref.is_none()
+        ));
+        assert!(matches!(
+            &tree.folders[0].auth,
+            AuthConfig::Bearer { token, vault_ref }
+                if token == "tree-folder-token" && vault_ref.is_none()
+        ));
+        assert!(matches!(
+            &tree.requests[0].auth,
+            AuthConfig::ApiKey { value, vault_ref, .. }
+                if value == "tree-request-key" && vault_ref.is_none()
+        ));
+        // Nothing was written to the vault by the resolution itself.
+        assert_eq!(
+            secrets
+                .get_secret(&vault_key_collection_var(&collection.id, "DB_PASSWORD"))
+                .expect("vault read")
+                .expect("present")
+                .expose(),
+            "tree-hunter2"
+        );
+        assert!(matches!(
+            store.get_collection_tree_with_secrets("missing"),
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn sync_to_folder_writes_git_safe_yaml_files() {
+        let (_dir, store, _secrets) = file_store();
+        let mut collection = Collection::default();
+        collection.name = "Synced".into();
+        store.upsert_collection(&collection).expect("upsert");
+
+        let out = TempDir::new().expect("out dir");
+        let written = store.sync_to_folder(out.path()).expect("sync");
+        assert_eq!(written, 1, "one collection file, no environments");
+        assert!(out.path().join("collections").join("synced.yaml").exists());
+        assert!(out.path().join("environments").exists());
+    }
+
+    // -- Workspace stores (open_for_workspace) -------------------------------
+
+    fn default_paths(dir: &Path) -> WorkspacePaths {
+        WorkspacePaths {
+            workspace_id: qdx_core::DEFAULT_WORKSPACE_ID.to_string(),
+            kind: WorkspaceKind::Default,
+            root_config_dir: dir.to_path_buf(),
+            state_dir: Some(dir.to_path_buf()),
+            definitions_dir: Some(dir.to_path_buf()),
+        }
+    }
+
+    fn write_legacy_json_files(dir: &Path) {
+        let history = serde_json::json!({
+            "entries": [
+                {
+                    "id": "legacy-h-1",
+                    "connection": "local-pg",
+                    "driver": "postgres",
+                    "query": "SELECT 1",
+                    "row_count": 1,
+                    "elapsed_ms": 2,
+                    "executed_at": "2024-01-01T00:00:00Z",
+                    "is_safe_read": true
+                },
+                {
+                    "id": "legacy-h-2",
+                    "connection": "local-pg",
+                    "driver": "postgres",
+                    "query": "CREATE ROLE app WITH LOGIN PASSWORD 'legacy-secret'",
+                    "row_count": 0,
+                    "elapsed_ms": 5,
+                    "executed_at": "2024-01-01T00:00:01Z"
+                }
+            ]
+        });
+        let saved = serde_json::json!({
+            "queries": [
+                {
+                    "id": "sq-legacy1",
+                    "title": "Legacy query",
+                    "connection": "local-pg",
+                    "driver": "postgres",
+                    "query": "SELECT 2",
+                    "default_params": {"tid": "1"},
+                    "notes": "legacy note",
+                    "private_notes": true,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-01T00:00:00Z"
+                }
+            ]
+        });
+        let drafts = serde_json::json!({
+            "drafts": [
+                {
+                    "id": "draft-legacy1",
+                    "connection": "prod-pg",
+                    "title": "Legacy draft",
+                    "query": "DELETE FROM x",
+                    "params": {"p": "1"},
+                    "rationale": "legacy rationale",
+                    "risk": "destructive",
+                    "hazards": [],
+                    "requires_typed_confirmation": true,
+                    "status": "pending",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-01T00:00:00Z"
+                }
+            ]
+        });
+        fs::write(dir.join("history.json"), serde_json::to_vec_pretty(&history).unwrap()).unwrap();
+        fs::write(
+            dir.join("saved_queries.json"),
+            serde_json::to_vec_pretty(&saved).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("drafts.json"), serde_json::to_vec_pretty(&drafts).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn open_for_workspace_imports_legacy_json_idempotently() {
+        let dir = TempDir::new().expect("tempdir");
+        write_legacy_json_files(dir.path());
+        let root_secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+        let store =
+            ApiStore::open_for_workspace(&default_paths(dir.path()), root_secrets.clone())
+                .expect("first open");
+        let history = store.list_db_history(None, 100).expect("history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].id, "legacy-h-1");
+        assert_eq!(history[1].query, "SELECT 1");
+        assert_eq!(history[1].is_safe_read, Some(true));
+        // Imported rows keep the legacy file's text verbatim (it was already
+        // redacted by qdx-core's HistoryStore when it was written) and carry
+        // `is_safe_read: None` when the legacy record predates the flag.
+        assert_eq!(history[0].id, "legacy-h-2");
+        assert_eq!(
+            history[0].query,
+            "CREATE ROLE app WITH LOGIN PASSWORD 'legacy-secret'"
+        );
+        assert_eq!(history[0].is_safe_read, None);
+        let saved = store.list_db_saved_queries().expect("saved");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, "sq-legacy1");
+        let drafts = store.list_db_drafts(false).expect("drafts");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, "draft-legacy1");
+        assert_eq!(drafts[0].risk, qdx_core::QueryRiskLevel::Destructive);
+
+        // The legacy files are never deleted by the import.
+        assert!(dir.path().join("history.json").exists());
+        assert!(dir.path().join("saved_queries.json").exists());
+        assert!(dir.path().join("drafts.json").exists());
+
+        // Second open on the same dir: the flag guards a re-import, and
+        // `INSERT OR IGNORE` would keep it duplicate-free regardless.
+        drop(store);
+        let reopened =
+            ApiStore::open_for_workspace(&default_paths(dir.path()), root_secrets.clone())
+                .expect("second open");
+        assert_eq!(reopened.list_db_history(None, 100).unwrap().len(), 2);
+        assert_eq!(reopened.list_db_saved_queries().unwrap().len(), 1);
+        assert_eq!(reopened.list_db_drafts(false).unwrap().len(), 1);
+
+        // The completion flag is recorded in workspace_meta.
+        {
+            let conn = reopened.lock_conn();
+            let flagged: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM workspace_meta WHERE key = 'legacy_db_json_imported_v1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .expect("flag query");
+            assert!(flagged.is_some(), "import flag must be persisted");
+        }
+
+        // New executions recorded after the import follow the redaction rule,
+        // so the raw database bytes never hold a fresh secret literal.
+        reopened
+            .record_db_history(
+                "local-pg",
+                DriverKind::Postgres,
+                "CREATE ROLE app WITH LOGIN PASSWORD 'fresh-secret-42'",
+                0,
+                5,
+            )
+            .expect("record after import");
+        checkpoint(&reopened);
+        let raw = read_db_bytes(dir.path());
+        assert!(
+            !raw.windows("fresh-secret-42".len()).any(|w| w == b"fresh-secret-42"),
+            "db_history leaked a freshly recorded secret literal"
+        );
+    }
+
+    #[test]
+    fn open_for_workspace_wires_local_folder_and_scratch_stores() {
+        let dir = TempDir::new().expect("tempdir");
+        let root_secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+        // Local workspace: workspace.db inside its private state dir.
+        let local_paths = WorkspacePaths {
+            workspace_id: "team".into(),
+            kind: WorkspaceKind::Local,
+            root_config_dir: dir.path().to_path_buf(),
+            state_dir: Some(dir.path().join("workspaces").join("team")),
+            definitions_dir: Some(dir.path().join("workspaces").join("team")),
+        };
+        let local =
+            ApiStore::open_for_workspace(&local_paths, root_secrets.clone()).expect("local open");
+        assert_eq!(
+            local.path().expect("file-backed").extension().and_then(|e| e.to_str()),
+            Some("db")
+        );
+        assert_eq!(
+            local.path().expect("path").to_path_buf(),
+            dir.path().join("workspaces").join("team").join("workspace.db")
+        );
+
+        // Scratch workspace: no db path at all, isolated in-memory secrets.
+        let scratch_paths = WorkspacePaths {
+            workspace_id: "scratch-1".into(),
+            kind: WorkspaceKind::Scratch,
+            root_config_dir: dir.path().to_path_buf(),
+            state_dir: None,
+            definitions_dir: None,
+        };
+        let scratch = ApiStore::open_for_workspace(&scratch_paths, root_secrets.clone())
+            .expect("scratch open");
+        assert!(scratch.path().is_none(), "scratch must be in-memory");
+        scratch
+            .set_global_variable("SCRATCH_TOKEN", "scratch-secret", true)
+            .expect("scratch var");
+        assert!(scratch.list_environments().expect("list").len() == 1);
+
+        // Folder workspace: collections/environments are imported from `.qdx`.
+        let folder_root = dir.path().join("proj");
+        fs::create_dir_all(folder_root.join(".qdx")).expect("mkdir .qdx");
+        let donor = ApiStore::open_in_memory(memory_store()).expect("donor");
+        let mut collection = Collection::default();
+        collection.name = "Folder API".into();
+        donor.upsert_collection(&collection).expect("upsert");
+        let mut env = Environment::default();
+        env.name = "Folder env".into();
+        donor.upsert_environment(&env).expect("upsert env");
+        let synced = donor.sync_to_folder(&folder_root.join(".qdx")).expect("export");
+        assert_eq!(synced, 2);
+
+        let folder_paths = WorkspacePaths {
+            workspace_id: "proj-ws".into(),
+            kind: WorkspaceKind::Folder,
+            root_config_dir: dir.path().to_path_buf(),
+            state_dir: Some(dir.path().join("workspaces").join("proj-ws")),
+            definitions_dir: Some(folder_root.join(".qdx")),
+        };
+        let folder_store =
+            ApiStore::open_for_workspace(&folder_paths, root_secrets.clone()).expect("folder open");
+        let collections = folder_store.list_collections().expect("imported collections");
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "Folder API");
+        assert_eq!(
+            folder_store
+                .list_environments()
+                .expect("imported environments")
+                .len(),
+            1
+        );
+
+        // Re-opening imports nothing twice (Skip keeps the same rows).
+        drop(folder_store);
+        let reopened = ApiStore::open_for_workspace(&folder_paths, root_secrets).expect("reopen");
+        assert_eq!(reopened.list_collections().unwrap().len(), 1);
+        assert_eq!(reopened.list_environments().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_to_dir_refuses_symlinks_without_writing_target() {
+        let dir = TempDir::new().expect("tempdir");
+        let target_dir = TempDir::new().expect("target");
+        let target_file = target_dir.path().join("victim.yaml");
+        fs::write(&target_file, "DO_NOT_OVERWRITE").expect("seed victim");
+
+        let store = ApiStore::open_in_memory(memory_store()).expect("store");
+        let mut collection = Collection::default();
+        collection.name = "Victim".into();
+        store.upsert_collection(&collection).expect("upsert");
+
+        // 1. Symlinked export root dir.
+        let linked_root = dir.path().join("linked-root");
+        std::os::unix::fs::symlink(target_dir.path(), &linked_root).expect("symlink root");
+        assert!(store.export_to_dir(&linked_root).is_err());
+
+        // 2. Symlinked collections dir.
+        let real_root = dir.path().join("real-root");
+        fs::create_dir_all(&real_root).expect("mkdir real");
+        std::os::unix::fs::symlink(target_dir.path(), real_root.join("collections"))
+            .expect("symlink collections");
+        assert!(store.export_to_dir(&real_root).is_err());
+
+        // 3. Symlinked output YAML file inside a real collections dir.
+        let clean_root = dir.path().join("clean-root");
+        fs::create_dir_all(clean_root.join("collections")).expect("mkdir collections");
+        std::os::unix::fs::symlink(
+            &target_file,
+            clean_root.join("collections").join("victim.yaml"),
+        )
+        .expect("symlink yaml");
+        assert!(store.export_to_dir(&clean_root).is_err());
+        assert_eq!(
+            fs::read_to_string(&target_file).expect("read victim"),
+            "DO_NOT_OVERWRITE"
+        );
+    }
+
+    #[test]
+    fn open_for_workspace_with_scoped_secrets_avoids_double_wrap() {
+        let dir = TempDir::new().expect("tempdir");
+        let root_secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let paths = WorkspacePaths {
+            workspace_id: "team-a".into(),
+            kind: WorkspaceKind::Local,
+            root_config_dir: dir.path().to_path_buf(),
+            state_dir: Some(dir.path().join("workspaces").join("team-a")),
+            definitions_dir: Some(dir.path().join("workspaces").join("team-a")),
+        };
+        let already_scoped = paths.scoped_secrets(root_secrets.clone()).expect("scoped");
+        let store = ApiStore::open_for_workspace_with_scoped_secrets(&paths, already_scoped)
+            .expect("open without double wrap");
+        let env = Environment {
+            id: "env-1".into(),
+            name: "Dev".into(),
+            variables: vec![EnvVariable {
+                key: "API_TOKEN".into(),
+                value: "top-secret-token".into(),
+                secret: true,
+                enabled: true,
+                ..EnvVariable::default()
+            }],
+            ..Environment::default()
+        };
+        store.upsert_environment(&env).expect("upsert env");
+        let (_, resolved) = store.get_environment_with_secrets("env-1").expect("resolve");
+        assert_eq!(
+            resolved.get("API_TOKEN").map(String::as_str),
+            Some("top-secret-token")
+        );
+        // Stored in root vault under exactly one `ws:team-a:` prefix.
+        assert_eq!(
+            root_secrets
+                .get_secret("ws:team-a:api:env:env-1:API_TOKEN")
+                .unwrap()
+                .map(|s| s.expose().to_string())
+                .as_deref(),
+            Some("top-secret-token")
+        );
+
+        // purge_all_secrets clears collection, environment, and cookie secrets.
+        let col = Collection {
+            id: "col-1".into(),
+            name: "Col".into(),
+            variables: vec![EnvVariable {
+                key: "COL_SECRET".into(),
+                value: "col-val".into(),
+                secret: true,
+                enabled: true,
+                ..EnvVariable::default()
+            }],
+            ..Collection::default()
+        };
+        store.upsert_collection(&col).expect("upsert col");
+        store
+            .upsert_cookie(&CookieRecord {
+                id: "ck-1".into(),
+                domain: "example.com".into(),
+                path: "/".into(),
+                name: "sid".into(),
+                value: "cookie-val".into(),
+                ..CookieRecord::default()
+            })
+            .expect("upsert cookie");
+        store.purge_all_secrets();
+        for key in [
+            "ws:team-a:api:env:env-1:API_TOKEN",
+            "ws:team-a:api:col:col-1:COL_SECRET",
+            "ws:team-a:api:cookie:ck-1",
+        ] {
+            assert!(
+                root_secrets.get_secret(key).unwrap().is_none(),
+                "expected {key} to be purged"
+            );
+        }
     }
 }

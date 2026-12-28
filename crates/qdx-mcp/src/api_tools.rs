@@ -1,5 +1,6 @@
 //! Read-only and draft-only MCP tool helpers over the local API collections
-//! store (`api.db`).
+//! store (the configured workspace's own `workspace.db` / the default
+//! workspace's `api.db`; the server opens exactly its own workspace's store).
 //!
 //! Everything in this module is safe by construction:
 //! - Functions never execute HTTP requests, scripts, load tests or mocks; they

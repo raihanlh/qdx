@@ -36,6 +36,8 @@ pub enum SidebarEvent {
     EditProfile(String),
     TestProfile(String),
     DuplicateProfile(String),
+    MoveProfileToWorkspace(String),
+    DuplicateProfileToWorkspace(String),
     CopyProfileInfo(String),
     RemoveProfile(String),
     OpenNewConnection,
@@ -825,6 +827,14 @@ impl SidebarView {
                 let v_dup = view.clone();
                 let op_dup = outer_popover.clone();
                 let cp_dup = ctx_popover.clone();
+                let n_mv_ws = name.clone();
+                let v_mv_ws = view.clone();
+                let op_mv_ws = outer_popover.clone();
+                let cp_mv_ws = ctx_popover.clone();
+                let n_dup_ws = name.clone();
+                let v_dup_ws = view.clone();
+                let op_dup_ws = outer_popover.clone();
+                let cp_dup_ws = ctx_popover.clone();
                 col.child(divider(cx))
                     .child(
                         make_row_btn(
@@ -889,6 +899,46 @@ impl SidebarView {
                                 this.context_menu_profile = None;
                                 this.switcher_open = false;
                                 cx.emit(SidebarEvent::DuplicateProfile(n_dup.clone()));
+                            });
+                        }),
+                    )
+                    .child(
+                        make_row_btn(
+                            "conn-ctx-move-workspace",
+                            LucideIcon::ArrowUpRight,
+                            fg,
+                            "Move to workspace…",
+                            fg,
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_mv_ws.update(cx, |st, cx| st.dismiss(window, cx));
+                            op_mv_ws.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_mv_ws.update(cx, |this, cx| {
+                                this.context_menu_profile = None;
+                                this.switcher_open = false;
+                                cx.emit(SidebarEvent::MoveProfileToWorkspace(n_mv_ws.clone()));
+                            });
+                        }),
+                    )
+                    .child(
+                        make_row_btn(
+                            "conn-ctx-dup-workspace",
+                            LucideIcon::Files,
+                            fg,
+                            "Duplicate to workspace…",
+                            fg,
+                            false,
+                        )
+                        .on_click(move |_, window, cx| {
+                            cp_dup_ws.update(cx, |st, cx| st.dismiss(window, cx));
+                            op_dup_ws.update(cx, |st, cx| st.dismiss(window, cx));
+                            v_dup_ws.update(cx, |this, cx| {
+                                this.context_menu_profile = None;
+                                this.switcher_open = false;
+                                cx.emit(SidebarEvent::DuplicateProfileToWorkspace(
+                                    n_dup_ws.clone(),
+                                ));
                             });
                         }),
                     )
@@ -1210,6 +1260,7 @@ impl Render for SidebarView {
                 let active_ctx_name = profile.name.clone();
                 let active_ctx_readonly = profile.readonly;
                 let active_ctx_show_all = profile.show_all_databases;
+                let active_ctx_is_remote = profile.is_remote();
 
                 col.child(
                     // Connection switcher popover + readonly lock + host/status metadata
@@ -1242,6 +1293,10 @@ impl Render for SidebarView {
                                             let v_all = v.clone();
                                             let n_dup = n.clone();
                                             let v_dup = v.clone();
+                                            let n_mv_ws = n.clone();
+                                            let v_mv_ws = v.clone();
+                                            let n_dup_ws = n.clone();
+                                            let v_dup_ws = v.clone();
                                             let n_copy = n.clone();
                                             let v_copy = v.clone();
                                             let n_rem = n;
@@ -1326,6 +1381,37 @@ impl Render for SidebarView {
                                                         });
                                                     }),
                                             )
+                                            .when(!active_ctx_is_remote, |menu| {
+                                                menu.item(
+                                                    PopupMenuItem::new("Move to workspace…")
+                                                        .icon(
+                                                            Icon::new(LucideIcon::ArrowUpRight)
+                                                                .xsmall(),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            v_mv_ws.update(cx, |_, cx| {
+                                                                cx.emit(
+                                                                    SidebarEvent::MoveProfileToWorkspace(
+                                                                        n_mv_ws.clone(),
+                                                                    ),
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Duplicate to workspace…")
+                                                        .icon(Icon::new(LucideIcon::Files).xsmall())
+                                                        .on_click(move |_, _, cx| {
+                                                            v_dup_ws.update(cx, |_, cx| {
+                                                                cx.emit(
+                                                                    SidebarEvent::DuplicateProfileToWorkspace(
+                                                                        n_dup_ws.clone(),
+                                                                    ),
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                            })
                                             .item(
                                                 PopupMenuItem::new("Copy connection info")
                                                     .icon(Icon::new(LucideIcon::Copy).xsmall())

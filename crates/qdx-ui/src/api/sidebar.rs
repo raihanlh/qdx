@@ -125,6 +125,16 @@ pub enum ApiSidebarEvent {
     },
     DeleteCollection(String),
     DeleteRequest(String),
+    /// Move this collection (with its folders and requests) into another workspace.
+    MoveCollectionToWorkspace(String),
+    /// Copy this collection into another workspace, keeping the source intact.
+    DuplicateCollectionToWorkspace(String),
+    /// Move this environment into another workspace (never offered for Globals).
+    MoveEnvironmentToWorkspace(String),
+    /// Copy this environment into another workspace, keeping the source intact.
+    DuplicateEnvironmentToWorkspace(String),
+    /// Delete this environment from the current workspace.
+    DeleteEnvironment(String),
     OpenImportPostman,
     ExportDir,
     OpenHistory(ApiHistoryEntry),
@@ -478,6 +488,8 @@ impl ApiSidebarView {
         let col_id_run = col_id.clone();
         let col_id_load = col_id.clone();
         let col_id_del = col_id.clone();
+        let col_id_move = col_id.clone();
+        let col_id_dup = col_id.clone();
         let row_group = SharedString::from(format!("api-col-grp-{col_id}"));
         let pin_label = if pinned {
             "Unpin collection"
@@ -577,12 +589,16 @@ impl ApiSidebarView {
                 let v3 = view.clone();
                 let v4 = view.clone();
                 let v5 = view.clone();
+                let v6 = view.clone();
+                let v7 = view.clone();
                 let c_pin = col_id_menu_pin.clone();
                 let c1 = col_id_new.clone();
                 let c2 = col_id_folder.clone();
                 let c3 = col_id_run.clone();
                 let c4 = col_id_load.clone();
                 let c5 = col_id_del.clone();
+                let c6 = col_id_move.clone();
+                let c7 = col_id_dup.clone();
                 menu.item(PopupMenuItem::new(pin_label).on_click(move |_, _, cx| {
                     v_pin.update(cx, |_, cx| {
                         cx.emit(ApiSidebarEvent::TogglePinCollection {
@@ -623,6 +639,19 @@ impl ApiSidebarView {
                             collection_id: c4.clone(),
                             folder_id: None,
                         });
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new("Move to workspace…").on_click(move |_, _, cx| {
+                    v6.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::MoveCollectionToWorkspace(c6.clone()));
+                    });
+                }))
+                .item(PopupMenuItem::new("Duplicate to workspace…").on_click(move |_, _, cx| {
+                    v7.update(cx, |_, cx| {
+                        cx.emit(ApiSidebarEvent::DuplicateCollectionToWorkspace(
+                            c7.clone(),
+                        ));
                     });
                 }))
                 .separator()
@@ -897,7 +926,13 @@ impl ApiSidebarView {
                 let is_active = self.active_env_id.as_deref() == Some(&id);
                 let id_sel = id.clone();
                 let id_act = id.clone();
+                let id_act_menu = id_act.clone();
+                let id_move = id.clone();
+                let id_dup = id.clone();
+                let id_del = id.clone();
+                let is_globals = env.is_globals;
                 let dot = Self::env_dot_color(env.env_tag, cx);
+                let view = cx.entity();
                 h_flex()
                     .id(SharedString::from(format!("api-env-row-{id}")))
                     .w_full()
@@ -935,6 +970,57 @@ impl ApiSidebarView {
                                 cx.emit(ApiSidebarEvent::SelectEnvironment(Some(id_act.clone())));
                             })),
                     )
+                    .context_menu(move |menu, _, _| {
+                        let v_act = view.clone();
+                        let v_dup = view.clone();
+                        let v_move = view.clone();
+                        let v_del = view.clone();
+                        let id_act_menu = id_act_menu.clone();
+                        let id_dup_menu = id_dup.clone();
+                        let id_move_menu = id_move.clone();
+                        let id_del_menu = id_del.clone();
+                        let mut menu = menu
+                            .item(PopupMenuItem::new("Set active").on_click(move |_, _, cx| {
+                                v_act.update(cx, |_, cx| {
+                                    cx.emit(ApiSidebarEvent::SelectEnvironment(Some(
+                                        id_act_menu.clone(),
+                                    )));
+                                });
+                            }))
+                            .separator()
+                            .item(PopupMenuItem::new("Duplicate to workspace…").on_click(
+                                move |_, _, cx| {
+                                    v_dup.update(cx, |_, cx| {
+                                        cx.emit(ApiSidebarEvent::DuplicateEnvironmentToWorkspace(
+                                            id_dup_menu.clone(),
+                                        ));
+                                    });
+                                },
+                            ));
+                        if !is_globals {
+                            menu = menu
+                                .item(PopupMenuItem::new("Move to workspace…").on_click(
+                                    move |_, _, cx| {
+                                        v_move.update(cx, |_, cx| {
+                                            cx.emit(ApiSidebarEvent::MoveEnvironmentToWorkspace(
+                                                id_move_menu.clone(),
+                                            ));
+                                        });
+                                    },
+                                ))
+                                .separator()
+                                .item(PopupMenuItem::new("Delete environment").on_click(
+                                    move |_, _, cx| {
+                                        v_del.update(cx, |_, cx| {
+                                            cx.emit(ApiSidebarEvent::DeleteEnvironment(
+                                                id_del_menu.clone(),
+                                            ));
+                                        });
+                                    },
+                                ));
+                        }
+                        menu
+                    })
             }))
             .when_some(selected_env, |el, env| {
                 let eid = env.id.clone();

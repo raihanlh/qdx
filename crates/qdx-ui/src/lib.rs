@@ -16,6 +16,7 @@ pub mod staged_bar;
 pub mod syntax;
 pub mod theme;
 pub mod workbench;
+pub mod workspace_dialog;
 
 use std::sync::Arc;
 

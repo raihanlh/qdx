@@ -29,8 +29,7 @@ use qdx_api::script::{
 use qdx_api::store::ApiStore;
 use qdx_api::vars::VariableContext;
 use qdx_core::{
-    ConnectionManager, EnvironmentTag, ProfileStore, QdxError, Result, SecretString,
-    sanitize_uri,
+    ConnectionManager, EnvironmentTag, QdxError, Result, SecretString, sanitize_uri,
 };
 
 use crate::format::{SimpleFormat, sanitize_terminal_text};
@@ -254,7 +253,7 @@ impl From<EnvTagArg> for EnvironmentTag {
     }
 }
 
-fn map_api_err(err: ApiError) -> QdxError {
+pub(crate) fn map_api_err(err: ApiError) -> QdxError {
     match err {
         ApiError::ConfirmationRequired(msg) => QdxError::Forbidden(msg),
         ApiError::Validation(msg)
@@ -645,17 +644,6 @@ fn list_environments_formatted(
         }
         Ok(())
     })
-}
-
-pub async fn run_api_cli<W: Write>(
-    args: ApiArgs,
-    store: &ProfileStore,
-    manager: &ConnectionManager,
-    stdout: &mut W,
-) -> Result<()> {
-    let api = ApiStore::default_store(store.config_dir(), store.secret_store().clone())
-        .map_err(map_api_err)?;
-    run_api_cli_with_store(args, &api, Some(manager), stdout).await
 }
 
 pub async fn run_api_cli_with_store<W: Write>(

@@ -78,6 +78,7 @@ use qdx_api::protocols::{WsSessionHandle, connect_websocket, stream_sse};
 use qdx_api::runner::folder_ancestry;
 use qdx_api::script::{ScriptInput, ScriptPhase, ScriptRequestSnapshot, ScriptResponseSnapshot, run_script_async};
 use qdx_api::store::ApiStore;
+use qdx_api::transfer::TransferMode;
 use qdx_api::vars::VariableContext;
 use qdx_core::{ConnectionManager, ProfileStore, sanitize_uri};
 use uuid::Uuid;
@@ -98,6 +99,34 @@ use crate::runtime::{
 #[derive(Debug, Clone)]
 pub enum ApiWorkspaceEvent {
     SessionChanged,
+    /// A collection or environment should be moved or duplicated into another
+    /// workspace. [`crate::workbench::WorkbenchView`] opens the transfer
+    /// dialog and executes the store-to-store transfer.
+    RequestTransfer {
+        kind: TransferItemKind,
+        mode: TransferMode,
+    },
+}
+
+/// The item a cross-workspace Move/Duplicate transfer targets. Carries the
+/// display name so the transfer dialog can name the object and the verb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferItemKind {
+    Collection { id: String, name: String },
+    Environment { id: String, name: String, is_globals: bool },
+    Connection { name: String },
+}
+
+impl TransferItemKind {
+    /// Human-readable object label, e.g. `collection 'Payments'`.
+    #[must_use]
+    pub fn summary_label(&self) -> String {
+        match self {
+            Self::Collection { name, .. } => format!("collection '{name}'"),
+            Self::Environment { name, .. } => format!("environment '{name}'"),
+            Self::Connection { name } => format!("connection '{name}'"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +178,11 @@ pub struct ApiWorkspaceView {
 impl EventEmitter<ApiWorkspaceEvent> for ApiWorkspaceView {}
 
 impl ApiWorkspaceView {
+    /// Creates an API workspace view. `api_store` may be a pre-opened
+    /// workspace-scoped [`ApiStore`] (used when switching workspaces); when
+    /// `None` the default store under `profile_store.config_dir()` is opened.
     pub fn new(
+        api_store: Option<Arc<ApiStore>>,
         profile_store: Arc<ProfileStore>,
         db_manager: Option<Arc<ConnectionManager>>,
         tokio: TokioBridge,
@@ -157,16 +190,18 @@ impl ApiWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let api_store = ApiStore::default_store(
-            profile_store.config_dir(),
-            profile_store.secret_store().clone(),
-        )
-        .or_else(|err| {
-            tracing::warn!("falling back to in-memory api store: {err}");
-            ApiStore::open_in_memory(profile_store.secret_store().clone())
-        })
-        .map(Arc::new)
-        .expect("api store initializes");
+        let api_store = api_store.unwrap_or_else(|| {
+            ApiStore::default_store(
+                profile_store.config_dir(),
+                profile_store.secret_store().clone(),
+            )
+            .or_else(|err| {
+                tracing::warn!("falling back to in-memory api store: {err}");
+                ApiStore::open_in_memory(profile_store.secret_store().clone())
+            })
+            .map(Arc::new)
+            .expect("api store initializes")
+        });
 
         let http = Arc::new(HttpExecutor::new());
         let main_split = cx.new(|_| ResizableState::default());
@@ -488,6 +523,39 @@ impl ApiWorkspaceView {
         }
         self.history = self.api_store.list_history(100).unwrap_or_default();
         self.cookies = self.api_store.list_cookies().unwrap_or_default();
+        self.sync_children(window, cx);
+    }
+
+    /// Reloads trees, environments, history, and cookies from the bound
+    /// [`ApiStore`] and drops open tabs whose saved request no longer exists
+    /// (e.g. after a Move moved it into another workspace). Scratch tabs and
+    /// dirty unsaved tabs are always kept.
+    pub fn refresh_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trees = self.api_store.list_collection_trees().unwrap_or_default();
+        self.envs = self.api_store.list_environments().unwrap_or_default();
+        self.history = self.api_store.list_history(100).unwrap_or_default();
+        self.cookies = self.api_store.list_cookies().unwrap_or_default();
+        self.tabs.retain(|tab| {
+            tab.dirty
+                || tab.request.id.is_empty()
+                || self.api_store.get_request(&tab.request.id).is_ok()
+        });
+        if self.active_tab_ix >= self.tabs.len() {
+            self.active_tab_ix = self.tabs.len().saturating_sub(1);
+        }
+        if let Some(id) = self.active_env_id.as_deref()
+            && !self.envs.iter().any(|e| e.id == id)
+        {
+            self.active_env_id = None;
+            self.env_explicitly_none = false;
+        }
+        if self.active_env_id.is_none() && !self.env_explicitly_none {
+            self.active_env_id = self
+                .envs
+                .iter()
+                .find(|e| !e.is_globals)
+                .map(|e| e.id.clone());
+        }
         self.sync_children(window, cx);
     }
 
@@ -1213,6 +1281,59 @@ impl ApiWorkspaceView {
                 cx.emit(ApiWorkspaceEvent::SessionChanged);
             }
             ApiSidebarEvent::OpenImportPostman => self.open_postman_import_dialog(window, cx),
+            ApiSidebarEvent::MoveCollectionToWorkspace(id) => {
+                let name = self
+                    .trees
+                    .iter()
+                    .find(|t| t.collection.id == id)
+                    .map(|t| t.collection.name.clone())
+                    .unwrap_or_else(|| "collection".into());
+                cx.emit(ApiWorkspaceEvent::RequestTransfer {
+                    kind: TransferItemKind::Collection { id, name },
+                    mode: TransferMode::Move,
+                });
+            }
+            ApiSidebarEvent::DuplicateCollectionToWorkspace(id) => {
+                let name = self
+                    .trees
+                    .iter()
+                    .find(|t| t.collection.id == id)
+                    .map(|t| t.collection.name.clone())
+                    .unwrap_or_else(|| "collection".into());
+                cx.emit(ApiWorkspaceEvent::RequestTransfer {
+                    kind: TransferItemKind::Collection { id, name },
+                    mode: TransferMode::Duplicate,
+                });
+            }
+            ApiSidebarEvent::MoveEnvironmentToWorkspace(id) => {
+                if let Some(env) = self.envs.iter().find(|e| e.id == id) {
+                    cx.emit(ApiWorkspaceEvent::RequestTransfer {
+                        kind: TransferItemKind::Environment {
+                            id: id.clone(),
+                            name: env.name.clone(),
+                            is_globals: env.is_globals,
+                        },
+                        mode: TransferMode::Move,
+                    });
+                }
+            }
+            ApiSidebarEvent::DuplicateEnvironmentToWorkspace(id) => {
+                if let Some(env) = self.envs.iter().find(|e| e.id == id) {
+                    cx.emit(ApiWorkspaceEvent::RequestTransfer {
+                        kind: TransferItemKind::Environment {
+                            id: id.clone(),
+                            name: env.name.clone(),
+                            is_globals: env.is_globals,
+                        },
+                        mode: TransferMode::Duplicate,
+                    });
+                }
+            }
+            ApiSidebarEvent::DeleteEnvironment(id) => {
+                let _ = self.api_store.delete_environment(&id);
+                self.refresh_data(window, cx);
+                cx.emit(ApiWorkspaceEvent::SessionChanged);
+            }
             ApiSidebarEvent::ExportDir => {
                 if let Some(home) = dirs::home_dir() {
                     let out = home.join("qdx-api-export");

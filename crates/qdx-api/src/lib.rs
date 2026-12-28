@@ -10,7 +10,12 @@ pub mod protocols;
 pub mod runner;
 pub mod script;
 pub mod store;
+pub mod transfer;
 pub mod vars;
 
 pub use error::{ApiError, Result};
 pub use model::*;
+pub use transfer::{
+    CollectionTransferReport, EnvironmentTransferReport, TransferConflict, TransferMode,
+    transfer_collection, transfer_environment,
+};

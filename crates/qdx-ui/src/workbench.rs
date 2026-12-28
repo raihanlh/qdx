@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,9 @@ use gpui_kit::component::{
     dialog::DialogFooter,
     h_flex,
     input::{Input, InputState},
+    popover::Popover,
     resizable::{ResizableState, h_resizable, resizable_panel},
+    scroll::ScrollableElement as _,
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     v_flex,
@@ -22,12 +25,19 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use qdx_api::store::ApiStore;
+use qdx_api::transfer::{
+    CollectionTransferReport, EnvironmentTransferReport, TransferConflict, TransferMode,
+    transfer_collection, transfer_environment,
+};
 use qdx_core::{
     ApiKeyStore, AppSettings, BrowseRequest, ConnectionManager, ConnectionProfile, DataValue,
     DraftStatus, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
-    ProfileStore, QueryClassification, QueryRiskLevel, SaveQueryRequest, SavedQueryStore,
-    SchemaTree, SettingsStore, StagedEdit, StagedEditBatch, classify_query, redis_glob_escape,
-    redis_quote_arg, substitute_named_params,
+    ProfileStore, ProfileTransferReport, QueryClassification, QueryRiskLevel, RemoteHostStore,
+    RestrictedKeySecretStore, SaveQueryRequest, SavedQueryStore, SchemaTree, SecretStore,
+    SettingsStore, StagedEdit, StagedEditBatch, WorkspaceConfig, WorkspaceKind, WorkspaceRegistry,
+    classify_query, redis_glob_escape, redis_quote_arg, substitute_named_params, transfer_profile,
+    DEFAULT_WORKSPACE_ID,
 };
 use qdx_mcp::{McpDaemonHandle, McpServerConfig, McpTransport, start_http_daemon};
 use qdx_remote::{
@@ -37,11 +47,12 @@ use qdx_remote::{
 
 use crate::actions::{
     CloseActiveTab, CopyMcpConfig, ExplainQuery, ImportDbeaver, ImportPostman, KEY_CONTEXT,
-    NewApiRequest, NewConnection, NewQueryTab, OpenCommandPalette, OpenSettings, Quit,
-    RefreshSchema, RunQuery, RunSelection, SaveQuery, SendApiRequest, StartLoadTest,
-    SwitchToApi, SwitchToDatabases, ToggleInspector, ToggleReadOnly, ToggleSidebar, ToggleTheme,
+    ManageWorkspaces, NewApiRequest, NewConnection, NewQueryTab, NewScratchWorkspace,
+    NewWorkspace, OpenCommandPalette, OpenSettings, Quit, RefreshSchema, RunQuery, RunSelection,
+    SaveQuery, SendApiRequest, StartLoadTest, SwitchToApi, SwitchToDatabases, ToggleInspector,
+    ToggleReadOnly, ToggleSidebar, ToggleTheme,
 };
-use crate::api::{ApiWorkspaceEvent, ApiWorkspaceView};
+use crate::api::{ApiWorkspaceEvent, ApiWorkspaceView, TransferItemKind};
 use crate::command_palette::{PaletteCommand, open_command_palette};
 use crate::connection_sheet::{ConnectionFormEvent, ConnectionFormView};
 use crate::dbeaver_import::{DbeaverImportEvent, DbeaverImportView};
@@ -64,6 +75,11 @@ use crate::sidebar::{
     summarize_connection_error,
 };
 use crate::staged_bar::render_staged_bar;
+use crate::workspace_dialog::{
+    CreateWorkspaceDialog, CreateWorkspaceEvent, ManageWorkspacesDialog, ManageWorkspacesEvent,
+    TransferWorkspaceDialog, TransferWorkspaceEvent, render_workspace_kind_badge,
+    workspace_kind_icon,
+};
 
 /// `true` only when the profile is unlocked AND the statement was proven to be more than a
 /// read. `SafeRead` statements always execute inside a READ ONLY transaction: a plain `SELECT`
@@ -181,6 +197,216 @@ fn stage_bound_edit(
     true
 }
 
+/// The implicit default workspace config for a root config dir. Used when the
+/// registry cannot be read, so the workbench always has an active workspace.
+fn default_workspace_config() -> WorkspaceConfig {
+    let now = chrono::Utc::now();
+    WorkspaceConfig {
+        id: DEFAULT_WORKSPACE_ID.to_string(),
+        name: "Default".to_string(),
+        kind: WorkspaceKind::Default,
+        folder_path: None,
+        remote_host: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Result of a cross-workspace transfer executed on the Tokio bridge.
+#[derive(Debug)]
+enum TransferOutcome {
+    Collection(CollectionTransferReport),
+    Environment(EnvironmentTransferReport),
+}
+
+/// Workspace-scoped runtime: a [`ProfileStore`] with scoped secrets, an
+/// isolated [`ConnectionManager`] (pools and remote caches start empty, and a
+/// Remote workspace is filtered to its own host), and the workspace's own
+/// [`ApiStore`].
+struct WorkspaceRuntime {
+    store: Arc<ProfileStore>,
+    manager: ConnectionManager,
+    api_store: Arc<ApiStore>,
+}
+
+/// Opens the runtime of workspace `ws` from the registry, the root secret
+/// store, and the root manager. Every store is scoped to the workspace:
+/// secrets are re-encrypted under `ws:<id>:` keys (in-memory for Scratch) and
+/// pools are never shared across workspaces.
+fn open_workspace_runtime(
+    registry: &WorkspaceRegistry,
+    root_manager: &ConnectionManager,
+    root_store: &Arc<ProfileStore>,
+    root_secrets: &Arc<dyn SecretStore>,
+    ws: &WorkspaceConfig,
+) -> qdx_core::Result<WorkspaceRuntime> {
+    let paths = registry.paths_for(ws)?;
+    let scoped_secrets = paths.scoped_secrets(root_secrets.clone())?;
+    let store = match ws.kind {
+        // Reuse the exact store the app was launched with so hand-built
+        // manifests and live caches keep working in the default workspace.
+        WorkspaceKind::Default => root_store.clone(),
+        WorkspaceKind::Scratch => Arc::new(ProfileStore::in_memory(scoped_secrets.clone())),
+        _ => Arc::new(registry.open_profile_store(ws, root_secrets.clone())?),
+    };
+    let remote_store = paths.remotes_path().and_then(|path| {
+        // Default uses the root vault; Remote gets a single-key view restricted
+        // strictly to its bound host's `remote:<host>:api_key`; Local/Folder
+        // use their own private manifest and scoped vault view.
+        let remote_secrets: Arc<dyn SecretStore> = match ws.kind {
+            WorkspaceKind::Default => root_secrets.clone(),
+            WorkspaceKind::Remote => {
+                let host = ws.remote_host.as_deref()?;
+                Arc::new(RestrictedKeySecretStore::for_remote_host(root_secrets.clone(), host).ok()?)
+            }
+            _ => scoped_secrets.clone(),
+        };
+        Some(Arc::new(RemoteHostStore::with_path_and_secrets(
+            path,
+            remote_secrets,
+        )))
+    });
+    let mut manager = root_manager.for_workspace(ws.id.as_str(), store.clone(), remote_store);
+    if ws.kind == WorkspaceKind::Remote {
+        // A Remote workspace sees exactly its own host entry, never another.
+        manager = manager.with_remote_host_filter(ws.remote_host.clone());
+    }
+    let api_store = ApiStore::open_for_workspace(&paths, root_secrets.clone())
+        .or_else(|err| {
+            tracing::warn!("workspace '{}' api store failed to open: {err}", ws.id);
+            ApiStore::open_in_memory(scoped_secrets.clone())
+        })
+        .map_err(|err| qdx_core::QdxError::Config(err.to_string()))
+        .map(Arc::new)?;
+    Ok(WorkspaceRuntime {
+        store,
+        manager,
+        api_store,
+    })
+}
+
+/// Resolves the initially selected profile and database for a freshly loaded
+/// session: the saved selection when it still exists, otherwise the first
+/// Local, then Development, then first profile.
+fn initial_profile_selection(
+    session_db: &DbSessionState,
+    profiles: &[ConnectionProfile],
+) -> (Option<String>, Option<String>) {
+    let saved_profile_name = session_db
+        .active_profile
+        .as_deref()
+        .filter(|name| profiles.iter().any(|p| p.name == *name));
+    let active_profile = saved_profile_name
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.env == EnvironmentTag::Local)
+                .or_else(|| profiles.iter().find(|p| p.env == EnvironmentTag::Development))
+                .or_else(|| profiles.first())
+                .map(|p| p.name.clone())
+        });
+    let active_database = active_profile.as_deref().and_then(|name| {
+        let prof = profiles.iter().find(|p| p.name == name)?;
+        if saved_profile_name == Some(name)
+            && let Some(db) = session_db.active_database.as_deref()
+            && (prof.show_all_databases || prof.database.as_deref() == Some(db))
+        {
+            return Some(db.to_string());
+        }
+        prof.database.clone()
+    });
+    (active_profile, active_database)
+}
+
+/// Rebuilds the DB tabs persisted in `session` for `profiles`, dropping
+/// entries whose connection or draft no longer exists in this workspace.
+fn restored_db_tabs(
+    session: &WorkspaceSessionState,
+    profiles: &[ConnectionProfile],
+    drafts: &[qdx_core::QueryDraft],
+) -> (Vec<WorkspaceTab>, usize) {
+    let mut restored_tabs = Vec::new();
+    for spec in session.db.open_tabs.iter().take(MAX_PERSISTED_TABS) {
+        match spec {
+            PersistedDbTab::Browse {
+                profile_name,
+                database,
+                namespace,
+                container,
+                title,
+                filter_text,
+                view_mode,
+                scratchpad_open,
+                query_text,
+            } => {
+                let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
+                    continue;
+                };
+                let mut tab = WorkspaceTab::new_browse(
+                    prof.name.clone(),
+                    database.clone(),
+                    prof.driver,
+                    namespace.clone(),
+                    container.clone(),
+                    title.clone(),
+                );
+                tab.is_loading = false;
+                tab.filter_text = filter_text.clone();
+                tab.view_mode = match view_mode {
+                    PersistedViewMode::Json => ViewMode::Json,
+                    PersistedViewMode::Table => ViewMode::Table,
+                };
+                tab.scratchpad_open = *scratchpad_open;
+                tab.query_text = query_text.clone();
+                restored_tabs.push(tab);
+            }
+            PersistedDbTab::Query {
+                profile_name,
+                database,
+                title,
+                query_text,
+                view_mode,
+            } => {
+                let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
+                    continue;
+                };
+                let mut tab = WorkspaceTab::new_query(
+                    prof.name.clone(),
+                    database.clone(),
+                    prof.driver,
+                    title.clone(),
+                    query_text.clone(),
+                );
+                tab.view_mode = match view_mode {
+                    PersistedViewMode::Json => ViewMode::Json,
+                    PersistedViewMode::Table => ViewMode::Table,
+                };
+                restored_tabs.push(tab);
+            }
+            PersistedDbTab::Draft { draft_id } => {
+                let Some(draft) = drafts.iter().find(|d| d.id == *draft_id) else {
+                    continue;
+                };
+                let Some(prof) = profiles.iter().find(|p| p.name == draft.connection) else {
+                    continue;
+                };
+                restored_tabs.push(WorkspaceTab::new_draft(
+                    prof.driver,
+                    prof.database.clone(),
+                    draft,
+                ));
+            }
+        }
+    }
+    let active_tab_ix = if restored_tabs.is_empty() {
+        0
+    } else {
+        session.db.active_tab_ix.min(restored_tabs.len() - 1)
+    };
+    (restored_tabs, active_tab_ix)
+}
+
 /// Top-level workspace section switched via the `TitleBar` segmented control (`⌘1` / `⌘2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveSection {
@@ -193,10 +419,36 @@ pub enum ActiveSection {
 pub struct WorkbenchView {
     active_section: ActiveSection,
     api_workspace: Option<Entity<ApiWorkspaceView>>,
+    /// Subscription of the currently mounted API workspace; dropped and
+    /// re-installed when the workspace (and its ApiStore) is rebound.
+    api_ws_sub: Option<Subscription>,
     focus_handle: FocusHandle,
+    /// The store and manager `run_desktop` was handed: the runtime of the
+    /// implicit default workspace. Switching back to it restores these exact
+    /// instances so hand-built manifests keep working.
+    root_store: Arc<ProfileStore>,
+    root_manager: Arc<ConnectionManager>,
     store: Arc<ProfileStore>,
     manager: Arc<ConnectionManager>,
     tokio: TokioBridge,
+    /// Root qdx config dir shared by every workspace (`workspaces.toml`, `vault.enc`).
+    root_config_dir: PathBuf,
+    /// Unscoped secret store; each workspace derives its own scoped view.
+    root_secrets: Arc<dyn SecretStore>,
+    workspace_registry: Arc<WorkspaceRegistry>,
+    active_workspace: WorkspaceConfig,
+    /// Persisted workspaces from the registry (always includes the default).
+    workspaces: Vec<WorkspaceConfig>,
+    /// Live scratch workspaces of this session (never persisted).
+    scratch_workspaces: Vec<WorkspaceConfig>,
+    /// In-memory ApiStores of live scratch workspaces keyed by workspace id,
+    /// so switching back to a scratch keeps its data for the session.
+    scratch_api_stores: HashMap<String, Arc<ApiStore>>,
+    /// In-memory ProfileStores of live scratch workspaces keyed by workspace id.
+    scratch_profile_stores: HashMap<String, Arc<ProfileStore>>,
+    /// Pre-opened ApiStore of the active workspace; `ensure_api_workspace`
+    /// binds it lazily when the API section is first shown.
+    active_api_store: Option<Arc<ApiStore>>,
     layout_prefs: WorkspaceLayoutPrefs,
     session: WorkspaceSessionState,
     session_save_seq: u64,
@@ -254,9 +506,49 @@ impl WorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let layout_prefs = WorkspaceLayoutPrefs::load();
-        let config_dir = store.config_dir().to_path_buf();
-        let session = WorkspaceSessionState::load(&config_dir);
-        let settings_store = Arc::new(SettingsStore::with_dir(&config_dir));
+        let root_config_dir = store.config_dir().to_path_buf();
+        let root_secrets = store.secret_store().clone();
+        let workspace_registry = Arc::new(WorkspaceRegistry::with_dir(&root_config_dir));
+        let mut workspaces = workspace_registry.list().unwrap_or_default();
+        if workspaces.is_empty() {
+            // A registry that cannot be read still serves the implicit default.
+            workspaces.push(default_workspace_config());
+        }
+        let active_workspace = workspace_registry
+            .active_workspace()
+            .unwrap_or_else(|_| default_workspace_config());
+        // Honor the persisted active workspace at startup: for anything but the
+        // implicit default, swap the handed-in runtime for the workspace-scoped
+        // one. The default keeps the exact instances `run_desktop` was given.
+        let root_store = store.clone();
+        let root_manager = manager.clone();
+        let mut store = store;
+        let mut manager = manager;
+        let mut active_api_store: Option<Arc<ApiStore>> = None;
+        if active_workspace.kind != WorkspaceKind::Default
+            && let Ok(runtime) = open_workspace_runtime(
+                &workspace_registry,
+                &root_manager,
+                &root_store,
+                &root_secrets,
+                &active_workspace,
+            )
+        {
+            store = runtime.store;
+            manager = Arc::new(runtime.manager);
+            active_api_store = Some(runtime.api_store);
+        }
+        let state_dir = workspace_registry
+            .paths_for(&active_workspace)
+            .ok()
+            .and_then(|p| p.state_dir)
+            .unwrap_or_else(|| root_config_dir.clone());
+        let session = if active_workspace.kind.is_ephemeral() {
+            WorkspaceSessionState::default()
+        } else {
+            WorkspaceSessionState::load(&state_dir)
+        };
+        let settings_store = Arc::new(SettingsStore::with_dir(&root_config_dir));
         let settings = settings_store.load().unwrap_or_default();
         let initial_theme = if settings.appearance.dark_mode {
             gpui_kit::component::ThemeMode::Dark
@@ -264,125 +556,21 @@ impl WorkbenchView {
             gpui_kit::component::ThemeMode::Light
         };
         crate::theme::apply_qdx_theme(initial_theme, cx);
-        let draft_store = Arc::new(DraftStore::with_dir(&config_dir));
-        let saved_query_store = Arc::new(SavedQueryStore::with_dir(&config_dir));
-        let history_store = Arc::new(HistoryStore::with_dir(&config_dir));
+        let draft_store = Arc::new(DraftStore::with_dir(&state_dir));
+        let saved_query_store = Arc::new(SavedQueryStore::with_dir(&state_dir));
+        let history_store = Arc::new(HistoryStore::with_dir(&state_dir));
         let mut profiles = store.list_profiles().unwrap_or_default();
         profiles.extend(manager.cached_remote_profiles());
         let remote_store = manager.remote_store().cloned();
 
-        let saved_profile_name = session
-            .db
-            .active_profile
-            .as_deref()
-            .filter(|name| profiles.iter().any(|p| p.name == *name));
-        let active_profile = saved_profile_name
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                profiles
-                    .iter()
-                    .find(|p| p.env == EnvironmentTag::Local)
-                    .or_else(|| {
-                        profiles
-                            .iter()
-                            .find(|p| p.env == EnvironmentTag::Development)
-                    })
-                    .or_else(|| profiles.first())
-                    .map(|p| p.name.clone())
-            });
-        let active_database = active_profile.as_deref().and_then(|name| {
-            let prof = profiles.iter().find(|p| p.name == name)?;
-            if saved_profile_name == Some(name)
-                && let Some(db) = session.db.active_database.as_deref()
-                && (prof.show_all_databases || prof.database.as_deref() == Some(db))
-            {
-                return Some(db.to_string());
-            }
-            prof.database.clone()
-        });
+        let pending_drafts = draft_store.list(true).unwrap_or_default();
+        let (active_profile, active_database) =
+            initial_profile_selection(&session.db, &profiles);
+        let (restored_tabs, restored_tab_ix) =
+            restored_db_tabs(&session, &profiles, &pending_drafts);
         let initial_section = match session.active_section {
             PersistedSection::Api => ActiveSection::Api,
             PersistedSection::Databases => ActiveSection::Databases,
-        };
-
-        let pending_drafts = draft_store.list(true).unwrap_or_default();
-        let mut restored_tabs = Vec::new();
-        for spec in session.db.open_tabs.iter().take(MAX_PERSISTED_TABS) {
-            match spec {
-                PersistedDbTab::Browse {
-                    profile_name,
-                    database,
-                    namespace,
-                    container,
-                    title,
-                    filter_text,
-                    view_mode,
-                    scratchpad_open,
-                    query_text,
-                } => {
-                    let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
-                        continue;
-                    };
-                    let mut tab = WorkspaceTab::new_browse(
-                        prof.name.clone(),
-                        database.clone(),
-                        prof.driver,
-                        namespace.clone(),
-                        container.clone(),
-                        title.clone(),
-                    );
-                    tab.is_loading = false;
-                    tab.filter_text = filter_text.clone();
-                    tab.view_mode = match view_mode {
-                        PersistedViewMode::Json => ViewMode::Json,
-                        PersistedViewMode::Table => ViewMode::Table,
-                    };
-                    tab.scratchpad_open = *scratchpad_open;
-                    tab.query_text = query_text.clone();
-                    restored_tabs.push(tab);
-                }
-                PersistedDbTab::Query {
-                    profile_name,
-                    database,
-                    title,
-                    query_text,
-                    view_mode,
-                } => {
-                    let Some(prof) = profiles.iter().find(|p| p.name == *profile_name) else {
-                        continue;
-                    };
-                    let mut tab = WorkspaceTab::new_query(
-                        prof.name.clone(),
-                        database.clone(),
-                        prof.driver,
-                        title.clone(),
-                        query_text.clone(),
-                    );
-                    tab.view_mode = match view_mode {
-                        PersistedViewMode::Json => ViewMode::Json,
-                        PersistedViewMode::Table => ViewMode::Table,
-                    };
-                    restored_tabs.push(tab);
-                }
-                PersistedDbTab::Draft { draft_id } => {
-                    let Some(draft) = pending_drafts.iter().find(|d| d.id == *draft_id) else {
-                        continue;
-                    };
-                    let Some(prof) = profiles.iter().find(|p| p.name == draft.connection) else {
-                        continue;
-                    };
-                    restored_tabs.push(WorkspaceTab::new_draft(
-                        prof.driver,
-                        prof.database.clone(),
-                        draft,
-                    ));
-                }
-            }
-        }
-        let restored_tab_ix = if restored_tabs.is_empty() {
-            0
-        } else {
-            session.db.active_tab_ix.min(restored_tabs.len() - 1)
         };
 
         let focus_handle = cx.focus_handle();
@@ -456,6 +644,36 @@ impl WorkbenchView {
                 }
                 SidebarEvent::DuplicateProfile(name) => {
                     this.duplicate_profile(name.clone(), window, cx);
+                }
+                SidebarEvent::MoveProfileToWorkspace(name) => {
+                    if this.find_profile(name).is_some_and(|p| p.is_remote()) {
+                        window.push_notification(
+                            format!("'{name}' is a remote connection and cannot be moved across workspaces."),
+                            cx,
+                        );
+                    } else {
+                        this.begin_workspace_transfer(
+                            TransferItemKind::Connection { name: name.clone() },
+                            TransferMode::Move,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                SidebarEvent::DuplicateProfileToWorkspace(name) => {
+                    if this.find_profile(name).is_some_and(|p| p.is_remote()) {
+                        window.push_notification(
+                            format!("'{name}' is a remote connection and cannot be duplicated across workspaces."),
+                            cx,
+                        );
+                    } else {
+                        this.begin_workspace_transfer(
+                            TransferItemKind::Connection { name: name.clone() },
+                            TransferMode::Duplicate,
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 SidebarEvent::CopyProfileInfo(name) => {
                     this.copy_profile_info(name.clone(), window, cx);
@@ -643,10 +861,22 @@ impl WorkbenchView {
         let mut view = Self {
             active_section: initial_section,
             api_workspace: None,
+            api_ws_sub: None,
             focus_handle,
+            root_store,
+            root_manager,
             store,
             manager,
             tokio,
+            root_config_dir,
+            root_secrets,
+            workspace_registry,
+            active_workspace,
+            workspaces,
+            scratch_workspaces: Vec::new(),
+            scratch_api_stores: HashMap::new(),
+            scratch_profile_stores: HashMap::new(),
+            active_api_store,
             layout_prefs,
             session,
             session_save_seq: 0,
@@ -796,7 +1026,13 @@ impl WorkbenchView {
         if let Some(ws) = &self.api_workspace {
             self.session.api = ws.read(cx).snapshot_session(cx);
         }
-        self.session.save(self.store.config_dir());
+        // Scratch workspaces keep everything in memory: nothing may hit the
+        // disk, including session state. Folder workspaces store session.json
+        // in their private state dir under `<root>/workspaces/<id>`, never in
+        // the Git-tracked `<folder>/.qdx/` directory.
+        if let Some(dir) = self.session_dir() {
+            self.session.save(&dir);
+        }
     }
 
     fn schedule_debounced_session_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -872,7 +1108,11 @@ impl WorkbenchView {
         let active_db = self.active_database.clone();
         let available_dbs = self.available_databases.clone();
         let schema = self.active_schema.clone();
-        let drafts = self.draft_store.list(true).unwrap_or_default();
+        let drafts = if self.active_workspace.kind.is_ephemeral() {
+            Vec::new()
+        } else {
+            self.draft_store.list(true).unwrap_or_default()
+        };
         self.sidebar.update(cx, |sb, cx| {
             sb.set_profiles(profiles.clone(), active, cx);
             sb.set_connection_statuses(connection_statuses, cx);
@@ -1552,13 +1792,24 @@ impl WorkbenchView {
                             }
                             target_tab.results = Arc::new(results);
                             target_tab.active_sub_tab = ResultSubTab::Result(0);
-                            let _ = view.history_store.record(
-                                &profile.name,
-                                driver_kind,
-                                &raw_query,
-                                row_count,
-                                elapsed_ms,
-                            );
+                            if !view.active_workspace.kind.is_ephemeral() {
+                                let _ = view.history_store.record(
+                                    &profile.name,
+                                    driver_kind,
+                                    &raw_query,
+                                    row_count,
+                                    elapsed_ms,
+                                );
+                            }
+                            if let Some(api_store) = &view.active_api_store {
+                                let _ = api_store.record_db_history(
+                                    &profile.name,
+                                    driver_kind,
+                                    &raw_query,
+                                    row_count,
+                                    elapsed_ms,
+                                );
+                            }
                             if let Some(did) = &draft_id {
                                 let _ = view.draft_store.set_status(did, DraftStatus::Executed);
                                 view.sidebar.update(cx, |sb, cx| {
@@ -1654,6 +1905,22 @@ impl WorkbenchView {
         let mut defaults = BTreeMap::new();
         for (k, v) in &tab.param_values {
             defaults.insert(k.clone(), v.clone());
+        }
+        if self.active_workspace.kind.is_ephemeral() {
+            if let Some(api_store) = &self.active_api_store
+                && let Ok(saved) = api_store.save_db_query(SaveQueryRequest {
+                    title: tab.title.clone(),
+                    connection: Some(tab.profile_name.clone()),
+                    driver: tab.driver,
+                    query: query_text,
+                    default_params: defaults,
+                    notes: None,
+                    private_notes: false,
+                })
+            {
+                window.push_notification(format!("Saved query '{}' (in-memory)", saved.title), cx);
+            }
+            return;
         }
         if let Ok(saved) = self.saved_query_store.save_new(SaveQueryRequest {
             title: tab.title.clone(),
@@ -2527,6 +2794,17 @@ impl WorkbenchView {
             return;
         }
 
+        if self.active_workspace.kind.is_ephemeral() {
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.mcp_status_note = Some(
+                    "MCP Server not started: switch to a saved workspace before starting the server."
+                        .into(),
+                );
+                cx.notify();
+            });
+            return;
+        }
+
         let ip = if self.settings.mcp.allow_remote_tls {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -2623,6 +2901,17 @@ impl WorkbenchView {
             return;
         }
 
+        if self.active_workspace.kind.is_ephemeral() {
+            self.settings_controller.update(cx, |ctrl, cx| {
+                ctrl.remote_api_status_note = Some(
+                    "Remote API server not started: switch to a saved workspace before starting the server."
+                        .into(),
+                );
+                cx.notify();
+            });
+            return;
+        }
+
         let ip = if self.settings.remote_api.allow_remote_tls
             || self.settings.remote_api.allow_insecure_http
         {
@@ -2654,7 +2943,9 @@ impl WorkbenchView {
         } else {
             RemoteTlsConfig::Disabled
         };
-        let config_dir = self.store.config_dir().to_path_buf();
+        // API keys and self-signed TLS material always live in the root config
+        // dir, never inside a folder workspace's Git-tracked `.qdx/` directory.
+        let config_dir = self.root_config_dir.clone();
         let cfg = RemoteServerConfig {
             bind,
             tls,
@@ -2751,21 +3042,891 @@ impl WorkbenchView {
         if let Some(existing) = self.api_workspace.clone() {
             return existing;
         }
-        let store = self.store.clone();
+        let api_store = self.active_api_store.clone();
+        let profile_store = self.store.clone();
         let manager = Some(self.manager.clone());
         let tokio = self.tokio.clone();
         let initial_api = self.session.api.clone();
         let ws = cx.new(|cx| {
-            ApiWorkspaceView::new(store, manager, tokio, initial_api, window, cx)
+            ApiWorkspaceView::new(
+                api_store,
+                profile_store,
+                manager,
+                tokio,
+                initial_api,
+                window,
+                cx,
+            )
         });
-        let sub = cx.subscribe(&ws, |this, _, event: &ApiWorkspaceEvent, cx| {
-            match event {
-                ApiWorkspaceEvent::SessionChanged => this.persist_session(cx),
+        let sub = cx.subscribe_in(&ws, window, |this, _, event, window, cx| match event {
+            ApiWorkspaceEvent::SessionChanged => this.persist_session(cx),
+            ApiWorkspaceEvent::RequestTransfer { kind, mode } => {
+                this.begin_workspace_transfer(kind.clone(), *mode, window, cx);
             }
         });
-        self._subscriptions.push(sub);
+        self.api_ws_sub = Some(sub);
         self.api_workspace = Some(ws.clone());
         ws
+    }
+
+    /// The directory the active workspace persists `session.json` into, or
+    /// `None` for Scratch workspaces (which never persist anything).
+    fn session_dir(&self) -> Option<PathBuf> {
+        self.workspace_registry
+            .paths_for(&self.active_workspace)
+            .ok()
+            .and_then(|paths| paths.state_dir)
+    }
+
+    /// Re-reads the persisted workspace list from the registry.
+    fn refresh_workspace_lists(&mut self) {
+        if let Ok(list) = self.workspace_registry.list() {
+            self.workspaces = list;
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_workspace_id(&self) -> &str {
+        &self.active_workspace.id
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_workspace_name(&self) -> &str {
+        &self.active_workspace.name
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn workspaces(&self) -> &[WorkspaceConfig] {
+        &self.workspaces
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn scratch_workspaces(&self) -> &[WorkspaceConfig] {
+        &self.scratch_workspaces
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn profile_names(&self) -> Vec<String> {
+        self.profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn staged_edit_count(&self) -> usize {
+        self.staged_edits.len()
+    }
+
+    #[doc(hidden)]
+    pub fn debug_stage_edit(&mut self, edit: StagedEdit, cx: &mut Context<Self>) {
+        stage_bound_edit(&mut self.staged_edits, None, None, edit);
+        cx.notify();
+    }
+
+    /// Switches the whole workbench runtime to `target`: persists the current
+    /// workspace's session, swaps store/manager/ApiStore, restores the target
+    /// session, and refreshes every pane.
+    ///
+    /// Staged edits are bound to this workspace's connections, so they are
+    /// never carried over: when any are staged, a confirmation dialog asks to
+    /// discard them before the switch happens instead of silently moving on.
+    pub fn switch_workspace(
+        &mut self,
+        target: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target.id == self.active_workspace.id {
+            return;
+        }
+        if !self.staged_edits.is_empty() {
+            self.open_staged_edits_switch_guard(target, window, cx);
+            return;
+        }
+        self.apply_workspace_switch(target, window, cx);
+    }
+
+    /// Confirmation dialog shown instead of silently switching when staged
+    /// edits exist: "Discard N staged edits and switch to '<name>'?".
+    fn open_staged_edits_switch_guard(
+        &mut self,
+        target: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.staged_edits.len();
+        let edit_word = if count == 1 { "edit" } else { "edits" };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let view_discard = view.clone();
+            let target = target.clone();
+            alert
+                .width(px(480.0))
+                .icon(
+                    Icon::new(LucideIcon::TriangleAlert)
+                        .small()
+                        .text_color(cx.theme().warning),
+                )
+                .title(format!(
+                    "Discard {count} staged {edit_word} and switch to '{}'?",
+                    target.name
+                ))
+                .description(
+                    "Staged edits belong to this workspace's connections. They are never applied to another workspace.",
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("workspace-switch-cancel-btn")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("workspace-switch-discard-btn")
+                                .danger()
+                                .label("Discard & switch")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    view_discard.update(cx, |this, cx| {
+                                        this.staged_edits.discard_all();
+                                        this.apply_workspace_switch(target.clone(), window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// Performs the workspace switch after the staged-edit guard has passed.
+    fn apply_workspace_switch(
+        &mut self,
+        target: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. Persist the current workspace's session first (scratch never does).
+        if !self.active_workspace.kind.is_ephemeral() {
+            self.persist_session(cx);
+        }
+        // 2. Record the persisted active pointer; scratch is never recorded.
+        if !target.kind.is_ephemeral() {
+            let _ = self.workspace_registry.set_active(&target.id);
+        }
+        // 3. Open the target runtime (isolated store, pools, and ApiStore).
+        let runtime = match open_workspace_runtime(
+            &self.workspace_registry,
+            &self.root_manager,
+            &self.root_store,
+            &self.root_secrets,
+            &target,
+        ) {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                window.push_notification(
+                    format!("Failed to open workspace \"{}\": {err}", target.name),
+                    cx,
+                );
+                return;
+            }
+        };
+        if target.kind == WorkspaceKind::Scratch {
+            let cached_api = self
+                .scratch_api_stores
+                .entry(target.id.clone())
+                .or_insert_with(|| runtime.api_store.clone())
+                .clone();
+            let cached_profile = self
+                .scratch_profile_stores
+                .entry(target.id.clone())
+                .or_insert_with(|| runtime.store.clone())
+                .clone();
+            if !self.scratch_workspaces.iter().any(|ws| ws.id == target.id) {
+                self.scratch_workspaces.push(target.clone());
+            }
+            self.active_workspace = target.clone();
+            self.store = cached_profile.clone();
+            self.manager = Arc::new(self.root_manager.for_workspace(
+                target.id.as_str(),
+                cached_profile,
+                None,
+            ));
+            self.active_api_store = Some(cached_api);
+        } else {
+            self.refresh_workspace_lists();
+            // 4. Install the workspace-scoped runtime.
+            self.active_workspace = target.clone();
+            self.store = runtime.store;
+            self.manager = Arc::new(runtime.manager);
+            self.active_api_store = Some(runtime.api_store);
+        }
+
+        // 5. Restore the target session and rebind DB operational stores to
+        // the target workspace's private state dir (never `<folder>/.qdx/`).
+        if let Some(dir) = self.session_dir() {
+            self.session = WorkspaceSessionState::load(&dir);
+            self.draft_store = Arc::new(DraftStore::with_dir(&dir));
+            self.saved_query_store = Arc::new(SavedQueryStore::with_dir(&dir));
+            self.history_store = Arc::new(HistoryStore::with_dir(&dir));
+        } else {
+            self.session = WorkspaceSessionState::default();
+        }
+
+        // 6. Reset and restore per-workspace DB state.
+        self.reload_profiles();
+        self.connection_statuses.clear();
+        let pending_drafts = if self.active_workspace.kind.is_ephemeral() {
+            Vec::new()
+        } else {
+            self.draft_store.list(true).unwrap_or_default()
+        };
+        let (tabs, tab_ix) = restored_db_tabs(&self.session, &self.profiles, &pending_drafts);
+        let (active_profile, active_database) =
+            initial_profile_selection(&self.session.db, &self.profiles);
+        self.tabs = tabs;
+        self.active_tab_ix = tab_ix;
+        self.active_profile = active_profile;
+        self.active_database = active_database;
+        self.available_databases.clear();
+        self.active_schema = AsyncState::Idle;
+        self.active_schema_arc = None;
+        // Defense in depth: staged edits never survive a workspace switch.
+        self.staged_edits = StagedEditBatch::new();
+
+        // 7. Rebind the API workspace to the target's ApiStore on next use.
+        self.api_workspace = None;
+        self.api_ws_sub = None;
+
+        // 8. Refresh every pane.
+        self.sync_sidebar(cx);
+        if self.active_profile.is_some() {
+            self.refresh_active_schema(window, cx);
+        }
+        self.push_tabs_to_pane(window, cx);
+        if self.active_section == ActiveSection::Api {
+            let sb = self.layout_prefs.sidebar_visible;
+            let insp = self.layout_prefs.inspector_visible;
+            let ws = self.ensure_api_workspace(window, cx);
+            ws.update(cx, |api, cx| api.set_pane_visibility(sb, insp, cx));
+        }
+        // 9. Remote workspaces sync their single host on entry.
+        if target.kind == WorkspaceKind::Remote
+            && self
+                .manager
+                .remote_store()
+                .and_then(|rs| rs.list_remotes().ok())
+                .is_some_and(|list| list.iter().any(|r| r.enabled))
+        {
+            self.sync_remotes_async(cx);
+        }
+        window.push_notification(format!("Switched to workspace \"{}\"", target.name), cx);
+        cx.notify();
+    }
+
+    /// Opens the "New Workspace" dialog (Local, Remote, Folder, Scratch).
+    pub fn open_create_workspace_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Always list remotes from the root `remotes.yaml` so a user can create
+        // a Remote workspace from inside any active workspace (including Scratch).
+        let remote_store = Some(Arc::new(RemoteHostStore::with_path_and_secrets(
+            self.root_config_dir.join("remotes.yaml"),
+            self.root_secrets.clone(),
+        )));
+        let registry = self.workspace_registry.clone();
+        let dialog = cx.new(|cx| {
+            CreateWorkspaceDialog::new(registry, remote_store, window, cx)
+        });
+        let sub = cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
+            CreateWorkspaceEvent::Created(config) => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+                this.adopt_created_workspace(config.clone(), window, cx);
+            }
+            CreateWorkspaceEvent::Cancelled => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+            }
+        });
+        self.modal_subscription = Some(sub);
+        window.open_dialog(cx, move |dlg, _, _| {
+            dlg.title("New workspace")
+                .width(px(520.0))
+                .child(dialog.clone())
+        });
+    }
+
+    /// Registers a freshly created workspace (or mints a scratch one) and
+    /// switches to it.
+    fn adopt_created_workspace(
+        &mut self,
+        config: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if config.kind == WorkspaceKind::Scratch {
+            let store = self.workspace_registry.paths_for(&config).map_err(|e| e.to_string()).and_then(|paths| {
+                ApiStore::open_for_workspace(&paths, self.root_secrets.clone())
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            });
+            match store {
+                Ok(store) => {
+                    self.scratch_api_stores.insert(config.id.clone(), store);
+                }
+                Err(err) => {
+                    window.push_notification(
+                        format!("Failed to prepare scratch workspace: {err}"),
+                        cx,
+                    );
+                    return;
+                }
+            }
+            self.scratch_workspaces.push(config.clone());
+            window.push_notification(
+                format!(
+                    "Created scratch workspace \"{}\" (in-memory only)",
+                    config.name
+                ),
+                cx,
+            );
+        } else {
+            self.refresh_workspace_lists();
+            window.push_notification(format!("Created workspace \"{}\"", config.name), cx);
+        }
+        self.switch_workspace(config, window, cx);
+    }
+
+    /// Creates a new ephemeral scratch workspace and switches to it.
+    pub fn create_scratch_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = format!("Scratch {}", self.scratch_workspaces.len() + 1);
+        let Ok(config) = WorkspaceRegistry::new_scratch_config(name) else {
+            return;
+        };
+        self.adopt_created_workspace(config, window, cx);
+    }
+
+    /// Opens the workspace management dialog (rename, folder sync, delete).
+    pub fn open_manage_workspaces_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.active_workspace.id.clone();
+        let scratch = self.scratch_workspaces.clone();
+        let registry = self.workspace_registry.clone();
+        let dialog = cx.new(|cx| {
+            ManageWorkspacesDialog::new(
+                registry,
+                self.root_secrets.clone(),
+                active_id,
+                scratch,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&dialog, window, |this, emitter, event, window, cx| {
+            match event {
+                ManageWorkspacesEvent::Renamed(updated) => {
+                    if this.active_workspace.id == updated.id {
+                        this.active_workspace = updated.clone();
+                    }
+                    this.refresh_workspace_lists();
+                    emitter.update(cx, |dlg, cx| {
+                        dlg.set_scratch(this.scratch_workspaces.clone(), cx);
+                    });
+                    cx.notify();
+                    window.push_notification(
+                        format!("Renamed workspace to \"{}\"", updated.name),
+                        cx,
+                    );
+                }
+                ManageWorkspacesEvent::Deleted(deleted) => {
+                    this.refresh_workspace_lists();
+                    window.push_notification(
+                        format!("Deleted workspace \"{}\"", deleted.name),
+                        cx,
+                    );
+                    if this.active_workspace.id == deleted.id {
+                        let next = this
+                            .workspaces
+                            .iter()
+                            .find(|ws| ws.id == DEFAULT_WORKSPACE_ID)
+                            .cloned()
+                            .or_else(|| this.workspaces.first().cloned());
+                        if let Some(ws) = next {
+                            this.apply_workspace_switch(ws, window, cx);
+                        }
+                    }
+                }
+                ManageWorkspacesEvent::SyncFolder(workspace_id) => {
+                    this.sync_folder_workspace(workspace_id, window, cx);
+                }
+                ManageWorkspacesEvent::Closed => {
+                    this.modal_subscription = None;
+                    window.close_dialog(cx);
+                }
+            }
+        });
+        self.modal_subscription = Some(sub);
+        window.open_dialog(cx, move |dlg, _, _| {
+            dlg.title("Manage workspaces")
+                .width(px(600.0))
+                .child(dialog.clone())
+        });
+    }
+
+    /// Exports a Folder workspace's API data into its `.qdx` directory.
+    fn sync_folder_workspace(
+        &mut self,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == workspace_id)
+            .cloned()
+        else {
+            return;
+        };
+        if ws.kind != WorkspaceKind::Folder {
+            return;
+        }
+        let root_secrets = self.root_secrets.clone();
+        let registry = self.workspace_registry.clone();
+        let task = self.tokio.spawn(cx, async move {
+            let paths = registry.paths_for(&ws).map_err(|e| e.to_string())?;
+            let dir = paths
+                .folder_api_dir()
+                .ok_or_else(|| "workspace has no folder API directory".to_string())?;
+            let store = ApiStore::open_for_workspace(&paths, root_secrets.clone())
+                .map_err(|e| e.to_string())?;
+            let written = store.sync_to_folder(&dir).map_err(|e| e.to_string())?;
+            Ok::<usize, String>(written)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |_view, window, cx| match res {
+                Ok(written) => window.push_notification(
+                    format!("Synced {written} file(s) to the folder's .qdx directory"),
+                    cx,
+                ),
+                Err(err) => {
+                    window.push_notification(format!("Folder sync failed: {err}"), cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the Move/Duplicate transfer dialog for `kind` with the target
+    /// workspace list: Move excludes the current workspace; Duplicate may
+    /// target it (labeled "(Current)" in the dialog).
+    fn begin_workspace_transfer(
+        &mut self,
+        kind: TransferItemKind,
+        mode: TransferMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = self.active_workspace.clone();
+        let mut targets = self.workspaces.clone();
+        targets.extend(self.scratch_workspaces.iter().cloned());
+        if mode == TransferMode::Move {
+            targets.retain(|ws| ws.id != source.id);
+        }
+        let dialog = cx.new(|cx| {
+            TransferWorkspaceDialog::new(kind.clone(), mode, source.clone(), targets, window, cx)
+        });
+        let title = dialog.read(cx).title();
+        let sub = cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| match event {
+            TransferWorkspaceEvent::Confirmed { target, conflict } => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+                this.execute_workspace_transfer(
+                    kind.clone(),
+                    mode,
+                    *conflict,
+                    target.clone(),
+                    window,
+                    cx,
+                );
+            }
+            TransferWorkspaceEvent::Cancelled => {
+                this.modal_subscription = None;
+                window.close_dialog(cx);
+            }
+        });
+        self.modal_subscription = Some(sub);
+        window.open_dialog(cx, move |dlg, _, _| {
+            dlg.title(SharedString::from(title.clone()))
+                .width(px(520.0))
+                .child(dialog.clone())
+        });
+    }
+
+    /// Direct transfer entry point (also used by tests): runs the
+    /// store-to-store transfer between the active workspace and the workspace
+    /// named `target_workspace_id`, then refreshes the API workspace.
+    #[doc(hidden)]
+    pub fn run_workspace_transfer(
+        &mut self,
+        kind: TransferItemKind,
+        mode: TransferMode,
+        conflict: TransferConflict,
+        target_workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self
+            .workspaces
+            .iter()
+            .chain(self.scratch_workspaces.iter())
+            .find(|ws| ws.id == target_workspace_id)
+            .cloned()
+        else {
+            window.push_notification(
+                format!("Workspace '{target_workspace_id}' not found"),
+                cx,
+            );
+            return;
+        };
+        self.execute_workspace_transfer(kind, mode, conflict, target, window, cx);
+    }
+
+    /// Executes the transfer on the Tokio bridge: source is the active
+    /// workspace's ApiStore, destination is freshly opened for the target
+    /// workspace (scratch reuses its cached in-memory store).
+    fn execute_workspace_transfer(
+        &mut self,
+        kind: TransferItemKind,
+        mode: TransferMode,
+        conflict: TransferConflict,
+        target: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let TransferItemKind::Connection { name } = kind {
+            self.execute_connection_transfer(name, mode, conflict, target, window, cx);
+            return;
+        }
+        let Some(api_entity) = self.api_workspace.clone() else {
+            return;
+        };
+        let src_store = api_entity.read(cx).api_store().clone();
+        let source = self.active_workspace.clone();
+        let open_target = |view: &WorkbenchView,
+                           target: &WorkspaceConfig|
+         -> std::result::Result<Arc<ApiStore>, String> {
+            if target.kind == WorkspaceKind::Scratch
+                && let Some(cached) = view.scratch_api_stores.get(&target.id)
+            {
+                return Ok(cached.clone());
+            }
+            let paths = view
+                .workspace_registry
+                .paths_for(target)
+                .map_err(|e| e.to_string())?;
+            ApiStore::open_for_workspace(&paths, view.root_secrets.clone())
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        };
+        let dst_store = match open_target(self, &target) {
+            Ok(store) => store,
+            Err(err) => {
+                window.push_notification(format!("Failed to open target workspace: {err}"), cx);
+                return;
+            }
+        };
+
+        let verb = match mode {
+            TransferMode::Move => "Moved",
+            TransferMode::Duplicate => "Duplicated",
+        };
+        let kind_for_task = kind.clone();
+        let task = self.tokio.spawn(cx, {
+            let src = src_store.clone();
+            let dst = dst_store.clone();
+            async move {
+                match &kind_for_task {
+                    TransferItemKind::Collection { id, .. } => {
+                        transfer_collection(&src, &dst, id, mode, conflict).map(TransferOutcome::Collection)
+                    }
+                    TransferItemKind::Environment { id, .. } => {
+                        transfer_environment(&src, &dst, id, mode, conflict)
+                            .map(TransferOutcome::Environment)
+                    }
+                    TransferItemKind::Connection { .. } => {
+                        unreachable!("connections are routed to execute_connection_transfer")
+                    }
+                }
+            }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                let detail = match res {
+                    Ok(TransferOutcome::Collection(report)) if report.skipped => format!(
+                        "Skipped — collection \"{}\" already exists in workspace \"{}\".",
+                        report.collection_name, target.name
+                    ),
+                    Ok(TransferOutcome::Collection(report)) => format!(
+                        "{verb} collection \"{}\" to workspace \"{}\" ({} folder(s), {} request(s), {} secret(s) re-vaulted).",
+                        report.collection_name,
+                        target.name,
+                        report.folders_copied,
+                        report.requests_copied,
+                        report.secrets_migrated
+                    ),
+                    Ok(TransferOutcome::Environment(report)) if report.skipped => format!(
+                        "Skipped — environment \"{}\" already exists in workspace \"{}\".",
+                        report.environment_name, target.name
+                    ),
+                    Ok(TransferOutcome::Environment(report)) => format!(
+                        "{verb} environment \"{}\" to workspace \"{}\" ({} variable(s), {} secret(s) re-vaulted).",
+                        report.environment_name,
+                        target.name,
+                        report.variables_copied,
+                        report.secrets_migrated
+                    ),
+                    Err(err) => {
+                        window.push_notification(
+                            format!("Transfer failed: {err}"),
+                            cx,
+                        );
+                        view.refresh_api_after_transfer(window, cx);
+                        return;
+                    }
+                };
+                // Folder workspaces mirror collections/environments into `.qdx`.
+                let mut sync_errors = Vec::new();
+                for ws in [&source, &target] {
+                    if ws.kind == WorkspaceKind::Folder
+                        && let Err(err) = view.sync_folder_store(ws)
+                    {
+                        sync_errors.push(err);
+                    }
+                }
+                view.refresh_api_after_transfer(window, cx);
+                if let Some(err) = sync_errors.first() {
+                    window.push_notification(format!("Folder sync failed: {err}"), cx);
+                } else {
+                    window.push_notification(detail, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Executes a connection profile Move/Duplicate between the active
+    /// workspace's [`ProfileStore`] and `target`'s store, re-vaulting its
+    /// credential under a fresh key and updating open tabs/sidebar state.
+    fn execute_connection_transfer(
+        &mut self,
+        name: String,
+        mode: TransferMode,
+        conflict: TransferConflict,
+        target: WorkspaceConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_profile(&name).is_some_and(|p| p.is_remote()) {
+            window.push_notification(
+                format!("'{name}' is a remote connection and cannot be transferred across workspaces."),
+                cx,
+            );
+            return;
+        }
+        let src_store = self.store.clone();
+        let source = self.active_workspace.clone();
+        let dst_store = if target.id == source.id {
+            self.store.clone()
+        } else if target.kind == WorkspaceKind::Default {
+            self.root_store.clone()
+        } else if target.kind == WorkspaceKind::Scratch {
+            if let Some(cached) = self.scratch_profile_stores.get(&target.id) {
+                cached.clone()
+            } else {
+                let paths = match self.workspace_registry.paths_for(&target) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        window.push_notification(
+                            format!("Failed to open target workspace: {err}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let secrets = match paths.scoped_secrets(self.root_secrets.clone()) {
+                    Ok(secrets) => secrets,
+                    Err(err) => {
+                        window.push_notification(
+                            format!("Failed to open target workspace: {err}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let store = Arc::new(ProfileStore::in_memory(secrets));
+                self.scratch_profile_stores
+                    .insert(target.id.clone(), store.clone());
+                store
+            }
+        } else {
+            match self
+                .workspace_registry
+                .open_profile_store(&target, self.root_secrets.clone())
+            {
+                Ok(store) => Arc::new(store),
+                Err(err) => {
+                    window.push_notification(
+                        format!("Failed to open target workspace: {err}"),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        };
+
+        let verb = match mode {
+            TransferMode::Move => "Moved",
+            TransferMode::Duplicate => "Duplicated",
+        };
+        let task = self.tokio.spawn(cx, async move {
+            transfer_profile(&src_store, &dst_store, &name, mode, conflict)
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res: qdx_core::Result<ProfileTransferReport> = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                let report = match res {
+                    Ok(report) => report,
+                    Err(err) => {
+                        window.push_notification(format!("Transfer failed: {err}"), cx);
+                        view.reload_profiles();
+                        view.sync_sidebar(cx);
+                        return;
+                    }
+                };
+                if report.skipped {
+                    window.push_notification(
+                        format!(
+                            "Skipped — connection \"{}\" already exists in workspace \"{}\".",
+                            report.source_name, target.name
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                if mode == TransferMode::Move {
+                    let manager = view.manager.clone();
+                    let disconnect_name = report.source_name.clone();
+                    view.tokio
+                        .spawn(cx, async move {
+                            manager.disconnect(&disconnect_name).await;
+                        })
+                        .detach();
+
+                    view.tabs.retain(|t| t.profile_name != report.source_name);
+                    if view.active_tab_ix >= view.tabs.len() && !view.tabs.is_empty() {
+                        view.active_tab_ix = view.tabs.len() - 1;
+                    }
+                    view.connection_statuses.remove(&report.source_name);
+                    view.reload_profiles();
+                    if view.active_profile.as_deref() == Some(report.source_name.as_str()) {
+                        view.staged_edits = StagedEditBatch::new();
+                        let next = view
+                            .profiles
+                            .iter()
+                            .find(|p| p.env == EnvironmentTag::Local)
+                            .or_else(|| {
+                                view.profiles
+                                    .iter()
+                                    .find(|p| p.env == EnvironmentTag::Development)
+                            })
+                            .or_else(|| view.profiles.first())
+                            .map(|p| p.name.clone());
+                        if let Some(next_name) = next {
+                            view.select_profile(next_name, window, cx);
+                        } else {
+                            view.active_profile = None;
+                            view.active_database = None;
+                            view.available_databases.clear();
+                            view.active_schema = AsyncState::Idle;
+                            view.active_schema_arc = None;
+                            view.sync_sidebar(cx);
+                            view.push_tabs_to_pane(window, cx);
+                        }
+                    } else {
+                        view.sync_sidebar(cx);
+                        view.push_tabs_to_pane(window, cx);
+                    }
+                    view.persist_session(cx);
+                } else if target.id == source.id {
+                    view.reload_profiles();
+                    view.sync_sidebar(cx);
+                }
+                let detail = if report.destination_name != report.source_name {
+                    format!(
+                        "{verb} connection \"{}\" as \"{}\" to workspace \"{}\" ({} secret(s) re-vaulted).",
+                        report.source_name,
+                        report.destination_name,
+                        target.name,
+                        report.secrets_migrated
+                    )
+                } else {
+                    format!(
+                        "{verb} connection \"{}\" to workspace \"{}\" ({} secret(s) re-vaulted).",
+                        report.source_name, target.name, report.secrets_migrated
+                    )
+                };
+                window.push_notification(detail, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reloads the API workspace from its store, dropping tabs whose saved
+    /// request moved away.
+    fn refresh_api_after_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = &self.api_workspace {
+            ws.update(cx, |api, cx| api.refresh_from_store(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Syncs one Folder workspace's API store into its `.qdx` directory.
+    fn sync_folder_store(&self, ws: &WorkspaceConfig) -> std::result::Result<(), String> {
+        if ws.kind != WorkspaceKind::Folder {
+            return Ok(());
+        }
+        let paths = self
+            .workspace_registry
+            .paths_for(ws)
+            .map_err(|e| e.to_string())?;
+        let Some(dir) = paths.folder_api_dir() else {
+            return Ok(());
+        };
+        let store = ApiStore::open_for_workspace(&paths, self.root_secrets.clone())
+            .map_err(|e| e.to_string())?;
+        store.sync_to_folder(&dir).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn set_section(
@@ -2794,7 +3955,11 @@ impl WorkbenchView {
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view_entity = cx.entity();
-        let drafts = self.draft_store.list(true).unwrap_or_default();
+        let drafts = if self.active_workspace.kind.is_ephemeral() {
+            Vec::new()
+        } else {
+            self.draft_store.list(true).unwrap_or_default()
+        };
         let saved = self.saved_query_store.list().unwrap_or_default();
         let api_requests = self
             .api_workspace
@@ -2863,6 +4028,13 @@ impl WorkbenchView {
                         ws.update(cx, |api, cx| api.open_api_draft(&id, window, cx));
                     }
                     PaletteCommand::NewConnection => this.open_new_connection_sheet(window, cx),
+                    PaletteCommand::NewWorkspace => this.open_create_workspace_dialog(window, cx),
+                    PaletteCommand::NewScratchWorkspace => {
+                        this.create_scratch_workspace(window, cx);
+                    }
+                    PaletteCommand::ManageWorkspaces => {
+                        this.open_manage_workspaces_dialog(window, cx);
+                    }
                     PaletteCommand::ImportDbeaver => this.open_dbeaver_import_dialog(window, cx),
                     PaletteCommand::OpenSettings => this.open_settings_dialog(0, window, cx),
                     PaletteCommand::NewQueryTab => this.open_new_query_tab(None, window, cx),
@@ -2930,6 +4102,246 @@ impl WorkbenchView {
         gpui_kit::component::Theme::change(next, Some(window), cx);
         cx.notify();
     }
+
+    /// Subtle StatusBar pill shown while the active workspace is Scratch: it
+    /// exists in memory only and never touches disk or the Keychain.
+    fn render_ephemeral_pill(cx: &Context<Self>) -> gpui_kit::AnyElement {
+        h_flex()
+            .id("workspace-ephemeral-pill")
+            .flex_shrink_0()
+            .gap_1()
+            .items_center()
+            .px_1p5()
+            .py_0p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().warning.opacity(0.30))
+            .bg(cx.theme().warning.opacity(0.14))
+            .child(
+                Icon::new(LucideIcon::Sparkles)
+                    .xsmall()
+                    .text_color(cx.theme().warning_foreground),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().warning_foreground)
+                    .child("Scratch · in-memory"),
+            )
+            .into_any_element()
+    }
+
+    /// Compact workspace switcher Popover for the TitleBar: icon + truncated
+    /// active workspace name + `ChevronsUpDown`, listing all persisted and live
+    /// scratch workspaces, then the create/manage entries.
+    fn render_workspace_switcher(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let view = cx.entity();
+        let active_icon = workspace_kind_icon(self.active_workspace.kind);
+        let active_name = self.active_workspace.name.clone();
+        let active_id = self.active_workspace.id.clone();
+        let persisted = self.workspaces.clone();
+        let scratch = self.scratch_workspaces.clone();
+
+        let trigger = Button::new("workspace-switcher-btn")
+            .ghost()
+            .xsmall()
+            .flex_shrink_0()
+            .tooltip("Switch workspace")
+            .accessibility_label("Switch workspace")
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .min_w_0()
+                    .child(Icon::new(active_icon).xsmall().flex_shrink_0())
+                    .child(
+                        div()
+                            .max_w(px(140.0))
+                            .min_w_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(SharedString::from(active_name)),
+                    )
+                    .child(
+                        Icon::new(LucideIcon::ChevronsUpDown)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            );
+
+        Popover::new("workspace-switcher-popover")
+            .trigger(trigger)
+            .content(move |_, _, cx| {
+                let view = view.clone();
+                let pop = cx.entity();
+                let mut list = v_flex()
+                    .w_full()
+                    .max_h(px(280.0))
+                    .min_h_0()
+                    .gap_0p5()
+                    .overflow_y_scrollbar();
+                for ws in persisted.iter().chain(scratch.iter()) {
+                    let view = view.clone();
+                    let pop = pop.clone();
+                    let ws = ws.clone();
+                    let is_active = ws.id == active_id;
+                    list = list.child(
+                        Button::new(SharedString::from(format!("workspace-opt-{}", ws.id)))
+                            .when(is_active, |b| b.secondary())
+                            .when(!is_active, |b| b.ghost())
+                            .xsmall()
+                            .w_full()
+                            .selected(is_active)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                Icon::new(workspace_kind_icon(ws.kind))
+                                                    .xsmall()
+                                                    .flex_shrink_0()
+                                                    .text_color(if is_active {
+                                                        cx.theme().foreground
+                                                    } else {
+                                                        cx.theme().muted_foreground
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .when(is_active, |d| {
+                                                        d.font_weight(FontWeight::MEDIUM)
+                                                    })
+                                                    .truncate()
+                                                    .child(SharedString::from(ws.name.clone())),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(render_workspace_kind_badge(ws.kind, cx))
+                                            .child(
+                                                div()
+                                                    .w_4()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .when(is_active, |slot| {
+                                                        slot.child(
+                                                            Icon::new(LucideIcon::Check)
+                                                                .xsmall()
+                                                                .text_color(cx.theme().foreground),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .on_click(move |_, window, cx| {
+                                pop.update(cx, |state, cx| state.dismiss(window, cx));
+                                view.update(cx, |this, cx| {
+                                    this.switch_workspace(ws.clone(), window, cx);
+                                });
+                            }),
+                    );
+                }
+                let view_new = view.clone();
+                let pop_new = pop.clone();
+                let view_scratch = view.clone();
+                let pop_scratch = pop.clone();
+                let view_manage = view.clone();
+                let action_row = |icon: LucideIcon, label: &'static str, cx: &gpui_kit::App| {
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            Icon::new(icon)
+                                .xsmall()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().text_xs().truncate().child(label))
+                };
+                v_flex()
+                    .w(px(288.0))
+                    .p_1()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .pb_0p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Workspaces"),
+                    )
+                    .child(list)
+                    .child(div().h(px(1.0)).my_1().bg(cx.theme().border))
+                    .child(
+                        Button::new("workspace-new-btn")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .child(action_row(LucideIcon::Plus, "New workspace…", cx))
+                            .on_click(move |_, window, cx| {
+                                pop_new.update(cx, |state, cx| state.dismiss(window, cx));
+                                view_new.update(cx, |this, cx| {
+                                    this.open_create_workspace_dialog(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("workspace-new-scratch-btn")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .child(action_row(
+                                LucideIcon::Sparkles,
+                                "New scratch workspace",
+                                cx,
+                            ))
+                            .on_click(move |_, window, cx| {
+                                pop_scratch.update(cx, |state, cx| state.dismiss(window, cx));
+                                view_scratch.update(cx, |this, cx| {
+                                    this.create_scratch_workspace(window, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("workspace-manage-btn")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .child(action_row(LucideIcon::Settings2, "Manage workspaces…", cx))
+                            .on_click(move |_, window, cx| {
+                                pop.update(cx, |state, cx| state.dismiss(window, cx));
+                                view_manage.update(cx, |this, cx| {
+                                    this.open_manage_workspaces_dialog(window, cx);
+                                });
+                            }),
+                    )
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for WorkbenchView {
@@ -2971,6 +4383,15 @@ impl Render for WorkbenchView {
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_new_connection_sheet(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewWorkspace, window, cx| {
+                this.open_create_workspace_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewScratchWorkspace, window, cx| {
+                this.create_scratch_workspace(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ManageWorkspaces, window, cx| {
+                this.open_manage_workspaces_dialog(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ImportDbeaver, window, cx| {
                 this.open_dbeaver_import_dialog(window, cx);
@@ -3090,6 +4511,7 @@ impl Render for WorkbenchView {
                                         .text_color(cx.theme().foreground)
                                         .child("qdx"),
                                 )
+                                .child(self.render_workspace_switcher(cx))
                                 .child(
                                     TabBar::new("workspace-section")
                                         .segmented()
@@ -3368,11 +4790,20 @@ impl Render for WorkbenchView {
                         .unwrap_or_else(|| ("No environment".into(), "0 collections".into()));
                     StatusBar::new()
                         .left(
-                            div()
+                            h_flex()
                                 .min_w_0()
-                                .text_xs()
-                                .truncate()
-                                .child(SharedString::from(left_text)),
+                                .gap_2()
+                                .items_center()
+                                .when(self.active_workspace.kind.is_ephemeral(), |row| {
+                                    row.child(Self::render_ephemeral_pill(cx))
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .truncate()
+                                        .child(SharedString::from(left_text)),
+                                ),
                         )
                         .right(
                             div()
@@ -3389,6 +4820,9 @@ impl Render for WorkbenchView {
                             .min_w_0()
                             .gap_2()
                             .items_center()
+                            .when(self.active_workspace.kind.is_ephemeral(), |row| {
+                                row.child(Self::render_ephemeral_pill(cx))
+                            })
                             .when_some(active_profile.as_ref(), |row, prof| {
                                 let active_status = self
                                     .connection_statuses

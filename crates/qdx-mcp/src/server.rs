@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -7,10 +8,11 @@ use qdx_core::export::neutralize_spreadsheet_cell;
 use qdx_core::history::redact_sql_literals;
 use qdx_core::{
     ActivityLogStore, BrowseRequest, ConnectionManager, ConnectionProfile, CreateDraftRequest,
-    DataValue, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore,
-    MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS, MCP_SAMPLE_HARD_MAX_ROWS,
-    McpActivityEntry, ProfileStore, QdxError, QueryHistoryRecord, QueryResult, QueryRiskLevel,
-    SanitizedProfile, SavedQueryStore, SqlDialect, classify_query, ensure_sql_confined_to_database,
+    DataValue, DEFAULT_WORKSPACE_ID, DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy,
+    HistoryStore, MAX_SQL_INPUT_BYTES, MCP_DEFAULT_MAX_ROWS, MCP_HARD_MAX_ROWS,
+    MCP_SAMPLE_HARD_MAX_ROWS, McpActivityEntry, ProfileStore, QdxError, QueryHistoryRecord,
+    QueryResult, QueryRiskLevel, SanitizedProfile, SavedQueryStore, SqlDialect, WorkspaceKind,
+    WorkspacePaths, WorkspaceRegistry, classify_query, ensure_sql_confined_to_database,
     format_query as core_format_query, substitute_named_params_bounded,
 };
 use rmcp::{
@@ -29,6 +31,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::McpServerConfig;
 
+/// The workspace this server instance is confined to, resolved once at
+/// construction from where the profile store's manifest lives on disk. No MCP
+/// caller can influence it: no tool accepts a workspace parameter, and every
+/// api tool opens exactly this workspace's store.
+#[derive(Clone, Debug)]
+struct WorkspaceScope {
+    paths: WorkspacePaths,
+}
+
 /// MCP server exposing safe, read-only database introspection, query planning,
 /// in-memory exports, and human-reviewed `draft_query` creation over `rmcp`.
 #[derive(Clone)]
@@ -41,6 +52,7 @@ pub struct QdxMcpServer {
     activity: Arc<ActivityLogStore>,
     config: McpServerConfig,
     allowed: Option<HashSet<String>>,
+    workspace: WorkspaceScope,
     pub(crate) tool_router: ToolRouter<Self>,
 }
 
@@ -205,10 +217,15 @@ impl QdxMcpServer {
         config: McpServerConfig,
     ) -> Self {
         let dir = store.config_dir();
-        let drafts = Arc::new(DraftStore::with_dir(dir));
-        let saved_queries = Arc::new(SavedQueryStore::with_dir(dir));
-        let history = Arc::new(HistoryStore::with_dir(dir));
-        let activity = Arc::new(ActivityLogStore::with_dir(dir));
+        let paths = resolve_workspace_paths(dir, store.manifest_path());
+        // Private operational files stay in the workspace's state dir (never in
+        // a folder workspace's Git-tracked `.qdx/` directory), and the activity
+        // audit log lives in the root config dir.
+        let state_dir = paths.state_dir.as_deref().unwrap_or(dir);
+        let drafts = Arc::new(DraftStore::with_dir(state_dir));
+        let saved_queries = Arc::new(SavedQueryStore::with_dir(state_dir));
+        let history = Arc::new(HistoryStore::with_dir(state_dir));
+        let activity = Arc::new(ActivityLogStore::with_dir(&paths.root_config_dir));
         Self::with_stores(
             store,
             manager,
@@ -235,6 +252,9 @@ impl QdxMcpServer {
         } else {
             Some(config.connections.iter().cloned().collect())
         };
+        let workspace = WorkspaceScope {
+            paths: resolve_workspace_paths(store.config_dir(), store.manifest_path()),
+        };
         Self {
             store,
             manager,
@@ -244,6 +264,7 @@ impl QdxMcpServer {
             activity,
             config,
             allowed,
+            workspace,
             tool_router: Self::tool_router(),
         }
     }
@@ -298,6 +319,45 @@ impl QdxMcpServer {
             .collect())
     }
 
+    /// Opens THIS server's workspace api store: its own SQLite database and its
+    /// own vault view, resolved from the workspace fixed at construction. No
+    /// caller input reaches this, so an MCP client can never point the api
+    /// tools at another workspace's state.
+    fn open_workspace_api_store(&self) -> Result<qdx_api::store::ApiStore, McpError> {
+        // `self.store.secret_store()` is already scoped to this workspace when
+        // running against a non-default workspace, so open directly without
+        // wrapping it in a second `ScopedSecretStore`.
+        qdx_api::store::ApiStore::open_for_workspace_with_scoped_secrets(
+            &self.workspace.paths,
+            self.store.secret_store().clone(),
+        )
+        .map_err(|err| McpError::internal_error(err.to_string(), None))
+    }
+
+    /// Lists every registered workspace with non-secret metadata only: id,
+    /// name, kind and the active flag. Filesystem paths of folder workspaces,
+    /// remote host names, URLs and credentials are never included.
+    fn list_workspace_summaries(&self) -> Result<serde_json::Value, McpError> {
+        let registry = WorkspaceRegistry::with_dir(&self.workspace.paths.root_config_dir);
+        let active_id = registry.active_workspace().ok().map(|ws| ws.id);
+        let workspaces = registry.list().map_err(map_qdx_error)?;
+        let entries = workspaces
+            .iter()
+            .map(|ws| {
+                serde_json::json!({
+                    "id": ws.id,
+                    "name": ws.name,
+                    "kind": ws.kind.label(),
+                    "is_active": active_id.as_deref() == Some(ws.id.as_str()),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "current_workspace": self.workspace.paths.workspace_id,
+            "workspaces": entries,
+        }))
+    }
+
     #[tool(
         name = "list_connections",
         description = "List configured qdx database connection profiles (sanitized metadata only; never returns passwords, tokens, or raw URIs).",
@@ -307,6 +367,20 @@ impl QdxMcpServer {
         self.tracked("list_connections", None, || async {
             let sanitized = self.list_allowed_profiles()?;
             serde_json::to_string_pretty(&sanitized)
+                .map_err(|err| McpError::internal_error(err.to_string(), None))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "list_workspaces",
+        description = "List qdx workspaces with non-secret metadata only (id, name, kind, active flag). Never returns filesystem paths, remote host names or URLs, or credentials. Tool calls stay confined to the workspace this server was started for.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn list_workspaces(&self) -> Result<String, McpError> {
+        self.tracked("list_workspaces", None, || async {
+            let payload = self.list_workspace_summaries()?;
+            serde_json::to_string_pretty(&payload)
                 .map_err(|err| McpError::internal_error(err.to_string(), None))
         })
         .await
@@ -968,11 +1042,7 @@ impl QdxMcpServer {
     )]
     pub(crate) async fn list_api_collections(&self) -> Result<String, McpError> {
         self.tracked("list_api_collections", None, || async {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::list_api_collections_json(&api)
                 .map_err(|err| McpError::internal_error(err, None))?;
             serde_json::to_string_pretty(&value)
@@ -996,11 +1066,7 @@ impl QdxMcpServer {
     ) -> Result<String, McpError> {
         let target = params.request.clone();
         self.tracked("describe_api_request", Some(target), || async {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::describe_api_request_json(&api, &params.request)
                 .map_err(|err| McpError::invalid_params(err, None))?;
             serde_json::to_string_pretty(&value)
@@ -1020,11 +1086,7 @@ impl QdxMcpServer {
     )]
     pub(crate) async fn list_api_environments(&self) -> Result<String, McpError> {
         self.tracked("list_api_environments", None, || async {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::list_api_environments_json(&api)
                 .map_err(|err| McpError::internal_error(err, None))?;
             serde_json::to_string_pretty(&value)
@@ -1048,11 +1110,7 @@ impl QdxMcpServer {
     ) -> Result<String, McpError> {
         let target = params.title.clone();
         self.tracked("draft_api_request", Some(target), || async {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::draft_api_request_json(&api, params)
                 .map_err(|err| McpError::invalid_params(err, None))?;
             serde_json::to_string_pretty(&value)
@@ -1063,11 +1121,7 @@ impl QdxMcpServer {
 
     pub(crate) async fn read_resource_text(&self, uri: &str) -> Result<String, McpError> {
         if uri == "qdx://api/collections" {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::list_api_collections_json(&api)
                 .map_err(|err| McpError::internal_error(err, None))?;
             return serde_json::to_string_pretty(&value)
@@ -1075,11 +1129,7 @@ impl QdxMcpServer {
         }
 
         if uri == "qdx://api/drafts" {
-            let api = qdx_api::store::ApiStore::default_store(
-                self.store.config_dir(),
-                self.store.secret_store().clone(),
-            )
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+            let api = self.open_workspace_api_store()?;
             let value = crate::api_tools::list_api_drafts_json(&api)
                 .map_err(|err| McpError::internal_error(err, None))?;
             return serde_json::to_string_pretty(&value)
@@ -1136,6 +1186,76 @@ impl QdxMcpServer {
     pub(crate) async fn read_resource_tracked(&self, uri: &str) -> Result<String, McpError> {
         let target = Some(uri.to_string());
         self.tracked("read_resource", target, || self.read_resource_text(uri)).await
+    }
+}
+
+/// Resolves which workspace `store` belongs to, from where its manifest lives
+/// on disk (Unit 1 layouts):
+///
+/// - registered: `<root>/workspaces/<id>/connections.toml`
+/// - folder:     `<folder>/.qdx/connections.toml` (the registry lives in the root config dir)
+/// - default:    `<root>/connections.toml`
+///
+/// Every candidate layout is validated against the manifest path actually in
+/// use; anything unrecognized falls back to the default-workspace layout rooted
+/// at the store's own config directory, which is exactly the pre-workspace
+/// behavior (`api.db` next to `connections.toml`).
+pub(crate) fn resolve_workspace_paths(config_dir: &Path, manifest_path: &Path) -> WorkspacePaths {
+    if manifest_path.file_name().is_some_and(|name| name == "connections.toml") {
+        // Registered workspace: the store lives under `<root>/workspaces/<id>`.
+        if let (Some(id), Some(workspaces_dir)) = (config_dir.file_name(), config_dir.parent())
+            && workspaces_dir.file_name().is_some_and(|name| name == "workspaces")
+            && let Some(root) = workspaces_dir.parent()
+        {
+            let registry = WorkspaceRegistry::with_dir(root);
+            if let Ok(ws) = registry.get(&id.to_string_lossy())
+                && let Ok(paths) = registry.paths_for(&ws)
+                && paths.connections_path().as_deref() == Some(manifest_path)
+            {
+                return paths;
+            }
+        }
+        // Folder workspace: `.qdx` cannot name the registry root, so resolve
+        // through the default registry and match on the folder it belongs to.
+        if config_dir.file_name().is_some_and(|name| name == ".qdx")
+            && let Ok(registry) = WorkspaceRegistry::default_store()
+            && let Ok(workspaces) = registry.list()
+        {
+            for ws in workspaces.iter().filter(|ws| ws.kind == WorkspaceKind::Folder) {
+                let Some(folder) = ws.folder_path.as_ref() else {
+                    continue;
+                };
+                let same_folder = config_dir.parent() == Some(folder.as_path())
+                    || matches!(
+                        (
+                            folder.canonicalize().ok(),
+                            config_dir.parent().and_then(|parent| parent.canonicalize().ok()),
+                        ),
+                        (Some(a), Some(b)) if a == b
+                    );
+                if same_folder
+                    && let Ok(paths) = registry.paths_for(ws)
+                    && paths.connections_path().as_deref() == Some(manifest_path)
+                {
+                    return paths;
+                }
+            }
+        }
+    }
+    // Default workspace rooted at the store's config dir — also the fallback.
+    let registry = WorkspaceRegistry::with_dir(config_dir);
+    if let Ok(ws) = registry.get(DEFAULT_WORKSPACE_ID)
+        && let Ok(paths) = registry.paths_for(&ws)
+        && paths.connections_path().as_deref() == Some(manifest_path)
+    {
+        return paths;
+    }
+    WorkspacePaths {
+        workspace_id: DEFAULT_WORKSPACE_ID.to_string(),
+        kind: WorkspaceKind::Default,
+        root_config_dir: config_dir.to_path_buf(),
+        state_dir: Some(config_dir.to_path_buf()),
+        definitions_dir: Some(config_dir.to_path_buf()),
     }
 }
 
@@ -1252,6 +1372,7 @@ fn activity_entry_target_owner(entry: &McpActivityEntry) -> ActivityTargetOwner<
     if matches!(
         entry.tool.as_str(),
         "list_connections"
+            | "list_workspaces"
             | "format_query"
             | "list_saved_queries"
             | "list_query_history"
@@ -3838,5 +3959,212 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("not enabled"), "{err:?}");
+    }
+
+    /// `list_workspaces` reports non-secret metadata only, and the api tools
+    /// stay strictly inside the workspace the server was started for: data of
+    /// other workspaces (including the default one) never appears, and drafts
+    /// written through MCP land in the configured workspace's database only.
+    #[tokio::test]
+    async fn list_workspaces_is_metadata_only_and_api_tools_stay_in_the_workspace() {
+        use qdx_api::model::{ApiDraftStatus, Collection};
+        use qdx_api::store::ApiStore;
+        use qdx_core::{
+            CreateWorkspaceRequest, MemorySecretStore, SecretStore, WorkspaceKind,
+            WorkspaceRegistry, DEFAULT_WORKSPACE_ID,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let root: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let registry = WorkspaceRegistry::with_dir(dir.path());
+        let team = registry
+            .create(CreateWorkspaceRequest {
+                name: "Team".into(),
+                kind: WorkspaceKind::Local,
+                folder_path: None,
+                remote_host: None,
+            })
+            .unwrap();
+        let folder_root = dir.path().join("super-secret-project");
+        std::fs::create_dir_all(folder_root.join(".qdx")).unwrap();
+        registry
+            .create(CreateWorkspaceRequest {
+                name: "Proj".into(),
+                kind: WorkspaceKind::Folder,
+                folder_path: Some(folder_root.clone()),
+                remote_host: None,
+            })
+            .unwrap();
+        registry
+            .create(CreateWorkspaceRequest {
+                name: "Prod Remote".into(),
+                kind: WorkspaceKind::Remote,
+                folder_path: None,
+                remote_host: Some("bastion-prod".into()),
+            })
+            .unwrap();
+        registry.set_active(&team.id).unwrap();
+
+        // The server is bound to the TEAM workspace's profile store.
+        let store = Arc::new(registry.open_profile_store(&team, root.clone()).unwrap());
+        let manager = Arc::new(ConnectionManager::new(
+            store.clone(),
+            Arc::new(DriverRegistry::new()),
+        ));
+        let srv = QdxMcpServer::new(store, manager, McpServerConfig::default());
+
+        // -- list_workspaces: metadata only ----------------------------------
+        let raw = srv.list_workspaces().await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["current_workspace"], team.id);
+        let entries = parsed["workspaces"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        let find = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .expect("workspace entry")
+        };
+        assert_eq!(find("team")["name"], "Team");
+        assert_eq!(find("team")["kind"], "Local");
+        assert_eq!(find("team")["is_active"], true);
+        assert_eq!(find("default")["kind"], "Default");
+        assert_eq!(find("default")["is_active"], false);
+        assert_eq!(find("prod-remote")["kind"], "Remote");
+
+        // Non-secret metadata only: never a filesystem path, remote host name,
+        // URL, vault file or connection manifest. (User-chosen workspace names
+        // are listed; the remote host entry name is not.)
+        assert!(!raw.contains("folder_path"), "{raw}");
+        assert!(!raw.contains("remote_host"), "{raw}");
+        assert!(!raw.contains(&folder_root.display().to_string()), "{raw}");
+        assert!(!raw.contains("bastion-prod"), "{raw}");
+        assert!(!raw.contains("http"), "{raw}");
+        assert!(!raw.contains("remotes.yaml"), "{raw}");
+        assert!(!raw.contains("vault.enc"), "{raw}");
+        assert!(!raw.contains("connections.toml"), "{raw}");
+
+        // -- api tools cannot leave the configured workspace -----------------
+        let team_api = ApiStore::open_for_workspace(&registry.paths_for(&team).unwrap(), root.clone())
+            .unwrap();
+        let mut team_collection = Collection::default();
+        team_collection.name = "Team Collection".into();
+        team_api.upsert_collection(&team_collection).unwrap();
+
+        let default_ws = registry.get(DEFAULT_WORKSPACE_ID).unwrap();
+        let default_api =
+            ApiStore::open_for_workspace(&registry.paths_for(&default_ws).unwrap(), root).unwrap();
+        let mut private_collection = Collection::default();
+        private_collection.name = "Default Only Collection".into();
+        default_api.upsert_collection(&private_collection).unwrap();
+
+        let listed = srv.list_api_collections().await.unwrap();
+        assert!(listed.contains("Team Collection"), "{listed}");
+        assert!(!listed.contains("Default Only Collection"), "{listed}");
+
+        // Drafts created through MCP land in the TEAM workspace database only.
+        let draft = srv
+            .draft_api_request(Parameters(crate::api_tools::DraftApiRequestParams {
+                title: "Check status".into(),
+                rationale: "Verify the service is up.".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/health".into(),
+                protocol: None,
+                collection_id: None,
+                folder_id: None,
+                headers: None,
+                body_json: None,
+                pre_request_script: None,
+                post_response_script: None,
+            }))
+            .await
+            .unwrap();
+        assert!(draft.contains("pending"), "{draft}");
+        assert_eq!(
+            team_api
+                .list_drafts(Some(ApiDraftStatus::Pending))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            default_api
+                .list_drafts(Some(ApiDraftStatus::Pending))
+                .unwrap()
+                .len(),
+            0
+        );
+        let resource = srv.read_resource_text("qdx://api/drafts").await.unwrap();
+        assert!(resource.contains("Check status"));
+    }
+
+    #[tokio::test]
+    async fn folder_workspace_mcp_keeps_operational_files_out_of_repo() {
+        use qdx_api::model::{EnvVariable, Environment};
+        use qdx_core::{
+            CreateWorkspaceRequest, MemorySecretStore, SecretStore, WorkspaceKind,
+            WorkspaceRegistry,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let root: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let folder_root = dir.path().join("repo");
+        std::fs::create_dir_all(folder_root.join(".qdx")).unwrap();
+        let registry = WorkspaceRegistry::with_dir(dir.path());
+        let ws = registry
+            .create(CreateWorkspaceRequest {
+                name: "Repo".into(),
+                kind: WorkspaceKind::Folder,
+                folder_path: Some(folder_root.clone()),
+                remote_host: None,
+            })
+            .unwrap();
+        let paths = registry.paths_for(&ws).unwrap();
+        let scoped_store = Arc::new(registry.open_profile_store(&ws, root.clone()).unwrap());
+        let manager = Arc::new(ConnectionManager::new(
+            scoped_store.clone(),
+            Arc::new(DriverRegistry::new()),
+        ));
+        let mut srv = QdxMcpServer::new(scoped_store, manager, McpServerConfig::default());
+        // Bind the resolved folder paths explicitly (in production `resolve_workspace_paths`
+        // finds them via the default registry without touching process env in tests).
+        srv.workspace = WorkspaceScope { paths: paths.clone() };
+        let state_dir = paths.state_dir.as_deref().unwrap();
+        srv.drafts = Arc::new(DraftStore::with_dir(state_dir));
+        srv.saved_queries = Arc::new(SavedQueryStore::with_dir(state_dir));
+        srv.history = Arc::new(HistoryStore::with_dir(state_dir));
+        srv.activity = Arc::new(ActivityLogStore::with_dir(&paths.root_config_dir));
+
+        // Seed an environment with a secret in the folder workspace's API store.
+        let api = qdx_api::store::ApiStore::open_for_workspace(&paths, root.clone()).unwrap();
+        api.upsert_environment(&Environment {
+            id: "env-repo".into(),
+            name: "Repo Env".into(),
+            variables: vec![EnvVariable {
+                key: "TOKEN".into(),
+                value: "repo-secret".into(),
+                secret: true,
+                enabled: true,
+                ..EnvVariable::default()
+            }],
+            ..Environment::default()
+        })
+        .unwrap();
+
+        // Calling list_api_environments must succeed without double-wrapping ScopedSecretStore.
+        let envs_json = srv.list_api_environments().await.unwrap();
+        assert!(envs_json.contains("Repo Env"), "{envs_json}");
+        assert!(!envs_json.contains("repo-secret"), "{envs_json}");
+
+        // Operational files must NEVER be created inside `<repo>/.qdx/`.
+        for private_file in ["drafts.json", "history.json", "saved_queries.json", "mcp_activity.json"] {
+            assert!(
+                !folder_root.join(".qdx").join(private_file).exists(),
+                "{private_file} leaked into Git-tracked .qdx/"
+            );
+        }
+        // Activity log must live under the root config dir instead.
+        assert!(dir.path().join("mcp_activity.json").exists());
     }
 }

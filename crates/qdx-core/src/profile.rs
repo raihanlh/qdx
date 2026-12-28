@@ -14,6 +14,7 @@ use crate::error::{QdxError, Result};
 use crate::secret::{
     OsKeychainStore, SecretStore, SecretString, VaultSecretStore, write_private_file,
 };
+use crate::workspace::{TransferConflict, TransferMode};
 
 /// Supported database driver identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1640,26 +1641,7 @@ impl ProfileStore {
         let source = self.get_profile(source_name)?;
         let secret = self.resolve_secret(source_name)?;
         let manifest = self.load_manifest()?;
-
-        let mut prefix = source
-            .name
-            .chars()
-            .take(55)
-            .collect::<String>()
-            .trim_end_matches(['-', '_'])
-            .to_string();
-        if prefix.is_empty() {
-            prefix = "connection".to_string();
-        }
-
-        let mut copy_name = format!("{prefix}-copy");
-        let mut suffix = 2u32;
-        while manifest.profiles.contains_key(&copy_name)
-            || validate_profile_name(&copy_name).is_err()
-        {
-            copy_name = format!("{prefix}-copy-{suffix}");
-            suffix = suffix.saturating_add(1);
-        }
+        let copy_name = next_copy_profile_name(&source.name, &manifest.profiles)?;
 
         self.add_profile(AddProfileRequest {
             name: copy_name,
@@ -1779,6 +1761,205 @@ impl ProfileStore {
             toml::to_string_pretty(manifest).map_err(|err| QdxError::Config(err.to_string()))?;
         write_private_file(&self.manifest_path, encoded.as_bytes())
     }
+}
+
+/// Outcome of a [`transfer_profile`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileTransferReport {
+    pub source_name: String,
+    pub destination_name: String,
+    /// Number of secret entries written into the destination's vault.
+    pub secrets_migrated: usize,
+    pub skipped: bool,
+}
+
+/// Transfers one local connection profile (and its vaulted credential) from
+/// `src` to `dst`, minting a fresh `secret_key` in the destination's vault so
+/// no vault reference ever crosses workspace boundaries.
+///
+/// # Errors
+///
+/// Returns [`QdxError::Config`] for a same-store `Move`, a remote connection,
+/// or when no unique copy slug can be derived; [`QdxError::ProfileNotFound`]
+/// when `profile_name` does not exist in `src`; [`QdxError::Keychain`] when
+/// the source credential is missing; and storage/secret errors on failure (in
+/// which case the destination secret is rolled back and the source stays
+/// untouched).
+pub fn transfer_profile(
+    src: &ProfileStore,
+    dst: &ProfileStore,
+    profile_name: &str,
+    mode: TransferMode,
+    conflict: TransferConflict,
+) -> Result<ProfileTransferReport> {
+    let same_store = is_same_profile_store(src, dst);
+    if same_store && mode == TransferMode::Move {
+        return Err(QdxError::Config(
+            "cannot move to the same workspace; duplicate it instead".into(),
+        ));
+    }
+
+    let source = src.get_profile(profile_name)?;
+    if source.is_remote() {
+        return Err(QdxError::Config(format!(
+            "connection '{}' is a remote connection and cannot be transferred across workspaces",
+            source.name
+        )));
+    }
+    let secret = src.resolve_secret(profile_name)?;
+    let parsed = parse_connection_uri(source.driver, secret.expose())?;
+
+    let mut dst_manifest = dst.load_manifest()?;
+    let clash_exists = dst_manifest.profiles.contains_key(&source.name);
+
+    let final_name = if same_store {
+        next_copy_profile_name(&source.name, &dst_manifest.profiles)?
+    } else {
+        match conflict {
+            TransferConflict::Skip => {
+                if clash_exists {
+                    return Ok(ProfileTransferReport {
+                        source_name: source.name.clone(),
+                        destination_name: source.name,
+                        secrets_migrated: 0,
+                        skipped: true,
+                    });
+                }
+                source.name.clone()
+            }
+            TransferConflict::Rename => {
+                if clash_exists {
+                    next_copy_profile_name(&source.name, &dst_manifest.profiles)?
+                } else {
+                    source.name.clone()
+                }
+            }
+            TransferConflict::Replace => source.name.clone(),
+        }
+    };
+    validate_profile_name(&final_name)?;
+
+    let replaced_secret_key = if !same_store && conflict == TransferConflict::Replace {
+        dst_manifest
+            .profiles
+            .get(&final_name)
+            .map(|p| p.secret_key.clone())
+    } else {
+        None
+    };
+
+    let new_secret_key = format!("profile:{final_name}:{}", Uuid::new_v4());
+    let tls_mode = if source.driver.is_file_based() {
+        TlsMode::Disable
+    } else {
+        source.tls_mode
+    };
+    let secret_uri = apply_tls_mode_to_uri(source.driver, secret.expose(), tls_mode);
+
+    dst.secrets.set_secret(&new_secret_key, &secret_uri)?;
+
+    let now = Utc::now();
+    let profile = ConnectionProfile {
+        name: final_name.clone(),
+        driver: source.driver,
+        env: source.env,
+        readonly: source.readonly,
+        show_all_databases: source.show_all_databases,
+        host: parsed.host,
+        port: parsed.port,
+        database: parsed.database,
+        username: parsed.username,
+        tls_mode,
+        secret_key: new_secret_key.clone(),
+        remote: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    dst_manifest.profiles.insert(final_name.clone(), profile);
+    if let Err(err) = dst.save_manifest(&dst_manifest) {
+        let _ = dst.secrets.delete_secret(&new_secret_key);
+        return Err(err);
+    }
+
+    if let Some(old_key) = replaced_secret_key
+        && old_key != new_secret_key
+    {
+        let _ = dst.secrets.delete_secret(&old_key);
+    }
+
+    if mode == TransferMode::Move {
+        src.remove_profile(&source.name)?;
+    }
+
+    Ok(ProfileTransferReport {
+        source_name: source.name,
+        destination_name: final_name,
+        secrets_migrated: 1,
+        skipped: false,
+    })
+}
+
+/// `true` when `src` and `dst` refer to the same store instance or the same
+/// on-disk manifest file. Two distinct in-memory stores share a dummy path,
+/// so they are never treated as the same store.
+fn is_same_profile_store(src: &ProfileStore, dst: &ProfileStore) -> bool {
+    if std::ptr::eq(src, dst) {
+        return true;
+    }
+    if src.in_memory.is_some() || dst.in_memory.is_some() {
+        return false;
+    }
+    if src.manifest_path == dst.manifest_path {
+        return true;
+    }
+    match (
+        canonical_manifest_path(&src.manifest_path),
+        canonical_manifest_path(&dst.manifest_path),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn canonical_manifest_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    Some(parent.join(path.file_name()?))
+}
+
+/// Returns `"<prefix>-copy"`, `"<prefix>-copy-2"`, ... keeping the final slug
+/// within the 64-byte profile name limit and avoiding every key in `taken`.
+fn next_copy_profile_name(
+    base_name: &str,
+    taken: &BTreeMap<String, ConnectionProfile>,
+) -> Result<String> {
+    for n in 1..10_000u32 {
+        let suffix = if n == 1 {
+            "-copy".to_string()
+        } else {
+            format!("-copy-{n}")
+        };
+        let max_prefix = 64usize.saturating_sub(suffix.len());
+        let mut prefix = base_name
+            .chars()
+            .take(max_prefix)
+            .collect::<String>()
+            .trim_end_matches(['-', '_'])
+            .to_string();
+        if prefix.is_empty() {
+            prefix = "connection".to_string();
+        }
+        let candidate = format!("{prefix}{suffix}");
+        if !taken.contains_key(&candidate) && validate_profile_name(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(QdxError::Config(format!(
+        "could not derive a unique copy name for connection '{base_name}'"
+    )))
 }
 
 #[cfg(test)]
@@ -4226,5 +4407,242 @@ updated_at = "2026-01-01T00:00:00Z"
             .expose(),
             "postgres://h/app?sslmode=require"
         );
+    }
+
+    fn scoped_store_pair(
+        root: &Arc<MemorySecretStore>,
+    ) -> (TempDir, ProfileStore, ProfileStore) {
+        use crate::secret::ScopedSecretStore;
+        let dir = TempDir::new().unwrap();
+        let src_secrets: Arc<dyn SecretStore> =
+            Arc::new(ScopedSecretStore::new(root.clone(), "ws-alpha").unwrap());
+        let dst_secrets: Arc<dyn SecretStore> =
+            Arc::new(ScopedSecretStore::new(root.clone(), "ws-beta").unwrap());
+        let src = ProfileStore::with_path_and_secrets(
+            dir.path().join("alpha/connections.toml"),
+            src_secrets,
+        );
+        let dst = ProfileStore::with_path_and_secrets(
+            dir.path().join("beta/connections.toml"),
+            dst_secrets,
+        );
+        (dir, src, dst)
+    }
+
+    #[test]
+    fn transfer_profile_move_and_duplicate_isolate_scoped_secrets() {
+        let root = Arc::new(MemorySecretStore::new());
+        let (_dir, src, dst) = scoped_store_pair(&root);
+
+        let added = src
+            .add_profile(AddProfileRequest {
+                name: "prod-pg".into(),
+                driver: DriverKind::Postgres,
+                uri: SecretString::new("postgres://app:super-secret-pw@db.internal:5432/shop?sslmode=verify-full"),
+                env: EnvironmentTag::Prod,
+                readonly: Some(true),
+                show_all_databases: true,
+                tls_mode: Some(TlsMode::VerifyFull),
+                replace: false,
+            })
+            .unwrap();
+
+        // Duplicate keeps source intact and mints a fresh secret key in dst.
+        let dup = transfer_profile(
+            &src,
+            &dst,
+            "prod-pg",
+            TransferMode::Duplicate,
+            TransferConflict::Rename,
+        )
+        .unwrap();
+        assert!(!dup.skipped);
+        assert_eq!(dup.source_name, "prod-pg");
+        assert_eq!(dup.destination_name, "prod-pg");
+        assert_eq!(dup.secrets_migrated, 1);
+
+        let dst_profile = dst.get_profile("prod-pg").unwrap();
+        assert_ne!(dst_profile.secret_key, added.secret_key);
+        assert_eq!(dst_profile.env, EnvironmentTag::Prod);
+        assert!(dst_profile.readonly);
+        assert!(dst_profile.show_all_databases);
+        assert_eq!(dst_profile.tls_mode, TlsMode::VerifyFull);
+        assert_eq!(
+            dst.resolve_secret("prod-pg").unwrap().expose(),
+            "postgres://app:super-secret-pw@db.internal:5432/shop?sslmode=verify-full"
+        );
+        assert!(src.get_profile("prod-pg").is_ok());
+
+        let dst_toml = std::fs::read_to_string(dst.manifest_path()).unwrap();
+        assert!(!dst_toml.contains("super-secret-pw"));
+
+        // Move with Rename keeps both copies in dst and deletes source + secret.
+        let moved = transfer_profile(
+            &src,
+            &dst,
+            "prod-pg",
+            TransferMode::Move,
+            TransferConflict::Rename,
+        )
+        .unwrap();
+        assert!(!moved.skipped);
+        assert_eq!(moved.destination_name, "prod-pg-copy");
+        assert!(src.get_profile("prod-pg").is_err());
+        assert!(
+            root.get_secret(&format!("ws:ws-alpha:{}", added.secret_key))
+                .unwrap()
+                .is_none()
+        );
+        let moved_profile = dst.get_profile("prod-pg-copy").unwrap();
+        assert!(
+            root.get_secret(&format!("ws:ws-beta:{}", moved_profile.secret_key))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn transfer_profile_conflicts_skip_replace_and_same_store_rules() {
+        let root = Arc::new(MemorySecretStore::new());
+        let (_dir, src, dst) = scoped_store_pair(&root);
+
+        src.add_profile(AddProfileRequest {
+            name: "api-pg".into(),
+            driver: DriverKind::Postgres,
+            uri: SecretString::new("postgres://u:new-pw@new-host/db?sslmode=require"),
+            env: EnvironmentTag::Development,
+            readonly: Some(false),
+            show_all_databases: false,
+            tls_mode: Some(TlsMode::Require),
+            replace: false,
+        })
+        .unwrap();
+        let old_dst = dst
+            .add_profile(AddProfileRequest {
+                name: "api-pg".into(),
+                driver: DriverKind::Postgres,
+                uri: SecretString::new("postgres://u:old-pw@old-host/db?sslmode=require"),
+                env: EnvironmentTag::Local,
+                readonly: Some(true),
+                show_all_databases: false,
+                tls_mode: Some(TlsMode::Require),
+                replace: false,
+            })
+            .unwrap();
+
+        // Same-store move is refused; same-store duplicate disambiguates.
+        assert!(
+            transfer_profile(
+                &src,
+                &src,
+                "api-pg",
+                TransferMode::Move,
+                TransferConflict::Rename,
+            )
+            .is_err()
+        );
+        let self_dup = transfer_profile(
+            &src,
+            &src,
+            "api-pg",
+            TransferMode::Duplicate,
+            TransferConflict::Rename,
+        )
+        .unwrap();
+        assert_eq!(self_dup.destination_name, "api-pg-copy");
+
+        // Skip leaves both stores untouched.
+        let skipped = transfer_profile(
+            &src,
+            &dst,
+            "api-pg",
+            TransferMode::Move,
+            TransferConflict::Skip,
+        )
+        .unwrap();
+        assert!(skipped.skipped);
+        assert_eq!(skipped.secrets_migrated, 0);
+        assert!(src.get_profile("api-pg").is_ok());
+        assert_eq!(dst.get_profile("api-pg").unwrap().host, "old-host");
+
+        // Replace writes new secret first, deletes old dst secret key, and moves src away.
+        let replaced = transfer_profile(
+            &src,
+            &dst,
+            "api-pg",
+            TransferMode::Move,
+            TransferConflict::Replace,
+        )
+        .unwrap();
+        assert!(!replaced.skipped);
+        assert_eq!(replaced.destination_name, "api-pg");
+        assert!(src.get_profile("api-pg").is_err());
+        let dst_after = dst.get_profile("api-pg").unwrap();
+        assert_eq!(dst_after.host, "new-host");
+        assert_ne!(dst_after.secret_key, old_dst.secret_key);
+        assert!(
+            root.get_secret(&format!("ws:ws-beta:{}", old_dst.secret_key))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            dst.resolve_secret("api-pg")
+                .unwrap()
+                .expose()
+                .contains("new-pw")
+        );
+    }
+
+    #[test]
+    fn transfer_profile_rejects_remote_and_allows_distinct_in_memory_stores() {
+        let s1 = Arc::new(MemorySecretStore::new());
+        let s2 = Arc::new(MemorySecretStore::new());
+        let mem_src = ProfileStore::in_memory(s1.clone());
+        let mem_dst = ProfileStore::in_memory(s2.clone());
+
+        mem_src
+            .add_profile(AddProfileRequest {
+                name: "scratch-pg".into(),
+                driver: DriverKind::Postgres,
+                uri: SecretString::new("postgres://u:pw@localhost/app?sslmode=disable"),
+                env: EnvironmentTag::Local,
+                readonly: Some(false),
+                show_all_databases: false,
+                tls_mode: Some(TlsMode::Disable),
+                replace: false,
+            })
+            .unwrap();
+
+        // Two distinct in-memory stores share a dummy path; Move must succeed.
+        let moved = transfer_profile(
+            &mem_src,
+            &mem_dst,
+            "scratch-pg",
+            TransferMode::Move,
+            TransferConflict::Rename,
+        )
+        .unwrap();
+        assert_eq!(moved.destination_name, "scratch-pg");
+        assert!(mem_src.get_profile("scratch-pg").is_err());
+        assert!(mem_dst.get_profile("scratch-pg").is_ok());
+
+        // Remote profiles are refused.
+        let mut manifest = mem_dst.load_manifest().unwrap();
+        manifest.profiles.get_mut("scratch-pg").unwrap().remote = Some(RemoteOrigin {
+            remote_name: "prod".into(),
+            connection_name: "scratch-pg".into(),
+            base_url: "https://remote.example".into(),
+        });
+        mem_dst.save_manifest(&manifest).unwrap();
+        let err = transfer_profile(
+            &mem_dst,
+            &mem_src,
+            "scratch-pg",
+            TransferMode::Duplicate,
+            TransferConflict::Rename,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("remote connection"));
+        assert!(mem_src.get_profile("scratch-pg").is_err());
     }
 }

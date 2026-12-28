@@ -1,5 +1,6 @@
 pub mod api;
 pub mod format;
+pub mod workspaces;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,13 +11,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use qdx_api::store::ApiStore;
 use qdx_core::{
     AddProfileRequest, AddRemoteHostRequest, ApiKeyStore, BrowseRequest, ConnectionManager,
     ConnectionProfile, CreateApiKeyRequest, DEFAULT_MCP_PORT, DEFAULT_REMOTE_API_PORT, DraftStatus,
     DraftStore, DriverKind, EnvironmentTag, ExecutionPolicy, HistoryStore, ProfileStore, QdxError,
     QueryDraft, QueryRiskLevel, RemoteHostStore, Result, SanitizedProfile, SecretString, TlsMode,
-    UpdateApiKeyRequest, classify_query, discover_dbeaver_workspace, hash_api_key,
-    import_dbeaver_candidates, substitute_named_params,
+    UpdateApiKeyRequest, WorkspaceRegistry, classify_query, discover_dbeaver_workspace,
+    hash_api_key, import_dbeaver_candidates, substitute_named_params,
 };
 
 use crate::format::{
@@ -34,6 +36,9 @@ use crate::format::{
     about = "Fast, safe universal database connector (PostgreSQL, MongoDB & Redis)"
 )]
 pub struct Cli {
+    /// Run against a specific workspace (id or name) instead of the active one.
+    #[arg(long, global = true)]
+    pub workspace: Option<String>,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -72,6 +77,8 @@ pub enum Commands {
     },
     /// HTTP/API collections, Postman import, scripting, collection runner, load testing & mock server.
     Api(api::ApiArgs),
+    /// Manage workspaces and move/duplicate API collections or environments between them.
+    Workspaces(workspaces::WorkspacesArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -512,12 +519,26 @@ pub async fn run_cli(
     store: &Arc<ProfileStore>,
     manager: &Arc<ConnectionManager>,
 ) -> Result<()> {
+    run_cli_with_workspace(command, store, manager, None).await
+}
+
+/// Runs a CLI command against the workspace resolved by the caller (the
+/// invocation's `--workspace` override or the active workspace). Workspace-aware
+/// commands (`qdx api`, `qdx workspaces`) open their stores through that
+/// workspace's own paths and scoped secrets.
+pub async fn run_cli_with_workspace(
+    command: Commands,
+    store: &Arc<ProfileStore>,
+    manager: &Arc<ConnectionManager>,
+    workspace: Option<&workspaces::WorkspaceContext>,
+) -> Result<()> {
     let mut stdout = io::stdout().lock();
     let interactive = io::stdin().is_terminal();
-    run_cli_with_io(
+    run_cli_with_workspace_io(
         command,
         store,
         manager,
+        workspace,
         &mut io::stdin().lock(),
         &mut stdout,
         interactive,
@@ -525,10 +546,32 @@ pub async fn run_cli(
     .await
 }
 
+/// [`run_cli_with_workspace`] with injected I/O streams (for tests).
 pub async fn run_cli_with_io<R: Read, W: Write>(
     command: Commands,
     store: &Arc<ProfileStore>,
     manager: &Arc<ConnectionManager>,
+    stdin: &mut R,
+    stdout: &mut W,
+    interactive: bool,
+) -> Result<()> {
+    run_cli_with_workspace_io(
+        command,
+        store,
+        manager,
+        None,
+        stdin,
+        stdout,
+        interactive,
+    )
+    .await
+}
+
+pub async fn run_cli_with_workspace_io<R: Read, W: Write>(
+    command: Commands,
+    store: &Arc<ProfileStore>,
+    manager: &Arc<ConnectionManager>,
+    workspace: Option<&workspaces::WorkspaceContext>,
     stdin: &mut R,
     stdout: &mut W,
     interactive: bool,
@@ -1089,7 +1132,29 @@ pub async fn run_cli_with_io<R: Read, W: Write>(
                 }
             }
         }
-        Commands::Api(args) => api::run_api_cli(args, store, manager, stdout).await,
+        Commands::Workspaces(args) => {
+            // The registry is borrowed from the workspace context when one was
+            // resolved, or opened from the default store otherwise.
+            let fallback;
+            let (registry, root_secrets): (&WorkspaceRegistry, _) = match workspace {
+                Some(ctx) => (ctx.registry.as_ref(), ctx.root_secrets.clone()),
+                None => {
+                    fallback = WorkspaceRegistry::default_store()?;
+                    (&fallback, workspaces::default_root_secret_store()?)
+                }
+            };
+            workspaces::run_workspaces_cli_with(registry, root_secrets, args, stdout)
+        }
+        Commands::Api(args) => {
+            // With a workspace in play the API store is that workspace's own
+            // database and vault view; without one, the legacy root layout.
+            let api = match workspace {
+                Some(ctx) => ctx.open_api_store().map_err(api::map_api_err)?,
+                None => ApiStore::default_store(store.config_dir(), store.secret_store().clone())
+                    .map_err(api::map_api_err)?,
+            };
+            api::run_api_cli_with_store(args, &api, Some(manager), stdout).await
+        }
     }
 }
 
