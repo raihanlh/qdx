@@ -179,6 +179,9 @@ pub struct ApiRequestPaneView {
     auth_user_input: Entity<InputState>,
     kv_key_input: Entity<InputState>,
     kv_val_input: Entity<InputState>,
+    kv_edit_input: Entity<InputState>,
+    /// Active inline key/value cell edit: `(is_params, row_ix, is_key)`.
+    editing_kv: Option<(bool, usize, bool)>,
     ws_msg_input: Entity<InputState>,
     db_profile_input: Entity<InputState>,
     db_query_input: Entity<InputState>,
@@ -240,6 +243,7 @@ impl ApiRequestPaneView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Username or header name"));
         let kv_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("Key"));
         let kv_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        let kv_edit_input = cx.new(|cx| InputState::new(window, cx));
         let ws_msg_input = cx.new(|cx| InputState::new(window, cx).placeholder("Message payload…"));
         let db_profile_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("qdx profile name"));
@@ -372,6 +376,26 @@ impl ApiRequestPaneView {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &kv_edit_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if this.suppress_sync {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        this.apply_kv_edit(&val, cx);
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.commit_kv_edit(cx);
+                    }
+                    _ => {}
+                }
+            },
+        ));
+
         Self {
             tabs: Vec::new(),
             active_ix: 0,
@@ -400,6 +424,8 @@ impl ApiRequestPaneView {
             auth_user_input,
             kv_key_input,
             kv_val_input,
+            kv_edit_input,
+            editing_kv: None,
             ws_msg_input,
             db_profile_input,
             db_query_input,
@@ -1257,6 +1283,9 @@ impl ApiRequestPaneView {
         self.vars = vars;
 
         let next_id = self.tabs.get(self.active_ix).map(|t| t.id);
+        if prev_id != next_id {
+            self.editing_kv = None;
+        }
         let next_resp_sig = self
             .tabs
             .get(self.active_ix)
@@ -1417,6 +1446,89 @@ impl ApiRequestPaneView {
         }
     }
 
+    fn start_edit_kv(
+        &mut self,
+        is_params: bool,
+        ix: usize,
+        is_key: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing_kv == Some((is_params, ix, is_key)) {
+            return;
+        }
+        if self.editing_kv.is_some() {
+            self.commit_kv_edit(cx);
+        }
+        let current = self.tabs.get(self.active_ix).and_then(|tab| {
+            let rows = if is_params {
+                &tab.request.params
+            } else {
+                &tab.request.headers
+            };
+            rows.get(ix)
+                .map(|row| if is_key { row.key.clone() } else { row.value.clone() })
+        });
+        let Some(text) = current else {
+            return;
+        };
+        self.editing_kv = Some((is_params, ix, is_key));
+        self.suppress_sync = true;
+        self.kv_edit_input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+        self.suppress_sync = false;
+        cx.notify();
+    }
+
+    fn apply_kv_edit(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let Some((is_params, ix, is_key)) = self.editing_kv else {
+            return;
+        };
+        if is_key && raw.trim().is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_ix) {
+            let target = if is_params {
+                &mut tab.request.params
+            } else {
+                &mut tab.request.headers
+            };
+            if let Some(row) = target.get_mut(ix) {
+                let changed = if is_key {
+                    let trimmed = raw.trim().to_string();
+                    if row.key != trimmed {
+                        row.key = trimmed;
+                        true
+                    } else {
+                        false
+                    }
+                } else if row.value != raw {
+                    row.value = raw.to_string();
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    tab.dirty = true;
+                    cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn commit_kv_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing_kv.is_none() {
+            return;
+        }
+        let val = self.kv_edit_input.read(cx).value().to_string();
+        self.apply_kv_edit(&val, cx);
+        self.editing_kv = None;
+        cx.notify();
+    }
+
     fn render_kv_editor(
         &mut self,
         is_params: bool,
@@ -1432,6 +1544,9 @@ impl ApiRequestPaneView {
                 let key = r.key.clone();
                 let val = r.value.clone();
                 let enabled = r.enabled;
+                let editing_key = self.editing_kv == Some((is_params, ix, true));
+                let editing_val = self.editing_kv == Some((is_params, ix, false));
+                let prefix = if is_params { "p" } else { "h" };
                 h_flex()
                     .w_full()
                     .min_w_0()
@@ -1441,73 +1556,106 @@ impl ApiRequestPaneView {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Checkbox::new(SharedString::from(format!(
-                            "api-kv-{}-{ix}",
-                            if is_params { "p" } else { "h" }
-                        )))
-                        .flex_shrink_0()
-                        .checked(enabled)
-                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                            if let Some(tab) = this.tabs.get_mut(this.active_ix) {
-                                let target = if is_params {
-                                    &mut tab.request.params
-                                } else {
-                                    &mut tab.request.headers
-                                };
-                                if let Some(row) = target.get_mut(ix) {
-                                    row.enabled = *checked;
+                        Checkbox::new(SharedString::from(format!("api-kv-{prefix}-{ix}")))
+                            .flex_shrink_0()
+                            .checked(enabled)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if let Some(tab) = this.tabs.get_mut(this.active_ix) {
+                                    let target = if is_params {
+                                        &mut tab.request.params
+                                    } else {
+                                        &mut tab.request.headers
+                                    };
+                                    if let Some(row) = target.get_mut(ix) {
+                                        row.enabled = *checked;
+                                    }
+                                    tab.dirty = true;
+                                    cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
+                                    cx.notify();
                                 }
-                                tab.dirty = true;
-                                cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
-                                cx.notify();
-                            }
-                        })),
+                            })),
                     )
-                    .child(
+                    .child(if editing_key {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .child(Input::new(&self.kv_edit_input).xsmall())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("api-kv-key-{prefix}-{ix}")))
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .rounded(cx.theme().radius)
+                            .cursor_text()
+                            .hover(|s| s.bg(cx.theme().list_hover.opacity(0.6)))
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
                             .truncate()
-                            .child(render_var_text(key, &self.vars, cx)),
-                    )
-                    .child(
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_edit_kv(is_params, ix, true, window, cx);
+                                }),
+                            )
+                            .child(render_var_text(key, &self.vars, cx))
+                            .into_any_element()
+                    })
+                    .child(if editing_val {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .child(Input::new(&self.kv_edit_input).xsmall())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("api-kv-val-{prefix}-{ix}")))
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .rounded(cx.theme().radius)
+                            .cursor_text()
+                            .hover(|s| s.bg(cx.theme().list_hover.opacity(0.6)))
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .truncate()
-                            .child(render_var_text(val, &self.vars, cx)),
-                    )
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_edit_kv(is_params, ix, false, window, cx);
+                                }),
+                            )
+                            .child(render_var_text(val, &self.vars, cx))
+                            .into_any_element()
+                    })
                     .child(
-                        Button::new(SharedString::from(format!(
-                            "api-kv-del-{}-{ix}",
-                            if is_params { "p" } else { "h" }
-                        )))
-                        .ghost()
-                        .xsmall()
-                        .flex_shrink_0()
-                        .icon(Icon::new(LucideIcon::X).xsmall())
-                        .tooltip("Remove row")
-                        .accessibility_label("Remove row")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(tab) = this.tabs.get_mut(this.active_ix) {
-                                let target = if is_params {
-                                    &mut tab.request.params
-                                } else {
-                                    &mut tab.request.headers
-                                };
-                                if ix < target.len() {
-                                    target.remove(ix);
+                        Button::new(SharedString::from(format!("api-kv-del-{prefix}-{ix}")))
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .icon(Icon::new(LucideIcon::X).xsmall())
+                            .tooltip("Remove row")
+                            .accessibility_label("Remove row")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if matches!(this.editing_kv, Some((ep, _, _)) if ep == is_params) {
+                                    this.editing_kv = None;
                                 }
-                                tab.dirty = true;
-                                cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
-                                cx.notify();
-                            }
-                        })),
+                                if let Some(tab) = this.tabs.get_mut(this.active_ix) {
+                                    let target = if is_params {
+                                        &mut tab.request.params
+                                    } else {
+                                        &mut tab.request.headers
+                                    };
+                                    if ix < target.len() {
+                                        target.remove(ix);
+                                    }
+                                    tab.dirty = true;
+                                    cx.emit(ApiRequestPaneEvent::RequestChanged(tab.request.clone()));
+                                    cx.notify();
+                                }
+                            })),
                     )
             }))
             .child(

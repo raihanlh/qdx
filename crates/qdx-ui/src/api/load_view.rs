@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -42,6 +43,11 @@ const HISTORY_LIMIT: usize = 50;
 
 /// Number of redacted error samples shown inline.
 const MAX_ERROR_SAMPLES: usize = 6;
+
+/// Duration of the eased interpolation between live 1s chart ticks.
+const ANIM_DURATION_MS: u64 = 520;
+/// Frame interval (~60 fps) while interpolating between live ticks.
+const ANIM_FRAME_MS: u64 = 16;
 
 /// One `(x label, y value)` datum for the chart primitives.
 #[derive(Debug, Clone)]
@@ -132,10 +138,23 @@ pub struct LoadTestView {
 
     // Run state.
     running: bool,
+    planned_points: Option<usize>,
     cancel: Option<Arc<AtomicBool>>,
     live: Option<LoadTickSnapshot>,
     live_timeline: Vec<LoadTickSnapshot>,
     last_record: Option<LoadRunRecord>,
+
+    // Smooth tick-to-tick interpolation state.
+    anim_gen: u64,
+    anim_progress: f64,
+    anim_from_kpis: Kpis,
+    anim_from_last_rps: f64,
+    anim_from_last_p95: f64,
+    anim_from_rps_max: f64,
+    anim_to_rps_max: f64,
+    anim_from_p95_max: f64,
+    anim_to_p95_max: f64,
+    anim_from_status: BTreeMap<u16, f64>,
 
     // History & comparison.
     history: Vec<LoadRunRecord>,
@@ -194,10 +213,21 @@ impl LoadTestView {
             thresholds_input,
             use_scripts: false,
             running: false,
+            planned_points: None,
             cancel: None,
             live: None,
             live_timeline: Vec::new(),
             last_record: None,
+            anim_gen: 0,
+            anim_progress: 1.0,
+            anim_from_kpis: Kpis::default(),
+            anim_from_last_rps: 0.0,
+            anim_from_last_p95: 0.0,
+            anim_from_rps_max: 1.0,
+            anim_to_rps_max: 1.0,
+            anim_from_p95_max: 1.0,
+            anim_to_p95_max: 1.0,
+            anim_from_status: BTreeMap::new(),
             history: Vec::new(),
             compare_a: None,
             compare_b: None,
@@ -423,12 +453,23 @@ impl LoadTestView {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
         self.running = true;
+        self.planned_points = Some(planned_points_for_mode(&config.mode));
         self.live = None;
         self.live_timeline.clear();
         self.last_record = None;
         self.error = None;
         self.compare_a = None;
         self.compare_b = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        self.anim_progress = 1.0;
+        self.anim_from_kpis = Kpis::default();
+        self.anim_from_last_rps = 0.0;
+        self.anim_from_last_p95 = 0.0;
+        self.anim_from_rps_max = 1.0;
+        self.anim_to_rps_max = 1.0;
+        self.anim_from_p95_max = 1.0;
+        self.anim_to_p95_max = 1.0;
+        self.anim_from_status.clear();
         cx.notify();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<LoadTickSnapshot>(64);
@@ -450,21 +491,87 @@ impl LoadTestView {
         });
 
         cx.spawn(async move |this, cx| {
-            // Stream one-second ticks into the live KPI strip and charts.
+            // Stream one-second ticks into the live KPI strip and charts with
+            // smooth ~60fps eased transitions between ticks.
             while let Some(tick) = rx.recv().await {
-                let ok = this.update(cx, |view, cx| {
+                let anim_gen = this.update(cx, |view, cx| {
+                    let is_first = view.live_timeline.is_empty();
+                    let from_kpis = view.kpis();
+                    let from_last_rps = view.displayed_last_rps();
+                    let from_last_p95 = view.displayed_last_p95();
+                    let from_rps_max = view.displayed_rps_max();
+                    let from_p95_max = view.displayed_p95_max();
+                    let from_status = view.displayed_status_map();
+
+                    let next_rps = tick.current_rps;
+                    let next_p95 = tick.p95_ms;
                     view.live = Some(tick.clone());
                     view.live_timeline.push(tick);
+
+                    let raw_rps_max = view
+                        .live_timeline
+                        .iter()
+                        .map(|t| t.current_rps)
+                        .fold(0.0_f64, f64::max);
+                    let raw_p95_max = view
+                        .live_timeline
+                        .iter()
+                        .map(|t| t.p95_ms)
+                        .fold(0.0_f64, f64::max);
+                    let to_rps_max = scaled_axis_max(raw_rps_max);
+                    let to_p95_max = scaled_axis_max(raw_p95_max);
+
+                    view.anim_from_kpis = from_kpis;
+                    view.anim_from_last_rps = if is_first { next_rps } else { from_last_rps };
+                    view.anim_from_last_p95 = if is_first { next_p95 } else { from_last_p95 };
+                    view.anim_from_rps_max = if is_first { to_rps_max } else { from_rps_max };
+                    view.anim_to_rps_max = to_rps_max;
+                    view.anim_from_p95_max = if is_first { to_p95_max } else { from_p95_max };
+                    view.anim_to_p95_max = to_p95_max;
+                    view.anim_from_status = from_status;
+                    view.anim_progress = if is_first { 1.0 } else { 0.0 };
+                    view.anim_gen = view.anim_gen.wrapping_add(1);
+                    let anim_id = view.anim_gen;
                     cx.notify();
+                    if is_first { None } else { Some(anim_id) }
                 });
-                if ok.is_err() {
+                let Ok(maybe_anim_id) = anim_gen else {
                     break;
+                };
+                if let Some(anim_id) = maybe_anim_id {
+                    let anim_this = this.clone();
+                    cx.spawn(async move |cx| {
+                        let started = Instant::now();
+                        let total = Duration::from_millis(ANIM_DURATION_MS);
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(ANIM_FRAME_MS))
+                                .await;
+                            let progress =
+                                (started.elapsed().as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0);
+                            let keep_going = anim_this.update(cx, |view, cx| {
+                                if !view.running || view.anim_gen != anim_id {
+                                    return false;
+                                }
+                                view.anim_progress = progress;
+                                cx.notify();
+                                progress < 1.0
+                            });
+                            if !matches!(keep_going, Ok(true)) {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                 }
             }
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.running = false;
+                view.planned_points = None;
                 view.cancel = None;
+                view.anim_gen = view.anim_gen.wrapping_add(1);
+                view.anim_progress = 1.0;
                 match result {
                     Ok(record) => {
                         view.live_timeline = record.timeline.clone();
@@ -494,11 +601,81 @@ impl LoadTestView {
 
     // -- derived data --------------------------------------------------------
 
+    fn eased_progress(&self) -> f64 {
+        if !self.running || self.anim_progress >= 1.0 {
+            1.0
+        } else {
+            ease_out_cubic(self.anim_progress.clamp(0.0, 1.0))
+        }
+    }
+
+    fn chart_point_count(&self) -> Option<usize> {
+        if !self.running {
+            return None;
+        }
+        self.planned_points
+            .map(|planned| planned.max(self.live_timeline.len()))
+    }
+
+    fn displayed_last_rps(&self) -> f64 {
+        let Some(last) = self.live_timeline.last() else {
+            return 0.0;
+        };
+        lerp(self.anim_from_last_rps, last.current_rps, self.eased_progress())
+    }
+
+    fn displayed_last_p95(&self) -> f64 {
+        let Some(last) = self.live_timeline.last() else {
+            return 0.0;
+        };
+        lerp(self.anim_from_last_p95, last.p95_ms, self.eased_progress())
+    }
+
+    fn displayed_rps_max(&self) -> f64 {
+        if self.running {
+            lerp(self.anim_from_rps_max, self.anim_to_rps_max, self.eased_progress()).max(1.0)
+        } else {
+            let max = self
+                .live_timeline
+                .iter()
+                .map(|t| t.current_rps)
+                .fold(0.0_f64, f64::max);
+            scaled_axis_max(max)
+        }
+    }
+
+    fn displayed_p95_max(&self) -> f64 {
+        if self.running {
+            lerp(self.anim_from_p95_max, self.anim_to_p95_max, self.eased_progress()).max(1.0)
+        } else {
+            let max = self
+                .live_timeline
+                .iter()
+                .map(|t| t.p95_ms)
+                .fold(0.0_f64, f64::max);
+            scaled_axis_max(max)
+        }
+    }
+
+    fn displayed_status_map(&self) -> BTreeMap<u16, f64> {
+        let Some(counts) = self.status_counts() else {
+            return BTreeMap::new();
+        };
+        let t = self.eased_progress();
+        counts
+            .iter()
+            .map(|(code, count)| {
+                let from = self.anim_from_status.get(code).copied().unwrap_or(0.0);
+                (*code, lerp(from, *count as f64, t).max(0.0))
+            })
+            .collect()
+    }
+
     fn kpis(&self) -> Kpis {
         if self.running
             && let Some(tick) = &self.live
         {
-            return Kpis {
+            let target = Kpis {
                 total: tick.total_requests,
                 error_pct: error_pct(tick.error_count, tick.total_requests),
                 avg_rps: tick.avg_rps,
@@ -506,6 +683,20 @@ impl LoadTestView {
                 p90: tick.p90_ms,
                 p95: tick.p95_ms,
                 p99: tick.p99_ms,
+            };
+            let t = self.eased_progress();
+            if t >= 1.0 {
+                return target;
+            }
+            let from = self.anim_from_kpis;
+            return Kpis {
+                total: lerp(from.total as f64, target.total as f64, t).round().max(0.0) as u64,
+                error_pct: lerp(from.error_pct, target.error_pct, t),
+                avg_rps: lerp(from.avg_rps, target.avg_rps, t),
+                p50: lerp(from.p50, target.p50, t),
+                p90: lerp(from.p90, target.p90, t),
+                p95: lerp(from.p95, target.p95, t),
+                p99: lerp(from.p99, target.p99, t),
             };
         }
         if let Some(record) = &self.last_record {
@@ -555,26 +746,50 @@ impl LoadTestView {
     }
 
     fn rps_points(&self) -> Vec<ChartPoint> {
-        self.timeline()
+        let mut points: Vec<ChartPoint> = self
+            .timeline()
             .iter()
             .map(|tick| ChartPoint {
                 label: format!("{}s", tick.elapsed_secs as u64),
                 value: tick.current_rps,
             })
-            .collect()
+            .collect();
+        if self.running
+            && let Some(last) = points.last_mut()
+        {
+            last.value = self.displayed_last_rps();
+        }
+        points
     }
 
     fn p95_points(&self) -> Vec<ChartPoint> {
-        self.timeline()
+        let mut points: Vec<ChartPoint> = self
+            .timeline()
             .iter()
             .map(|tick| ChartPoint {
                 label: format!("{}s", tick.elapsed_secs as u64),
                 value: tick.p95_ms,
             })
-            .collect()
+            .collect();
+        if self.running
+            && let Some(last) = points.last_mut()
+        {
+            last.value = self.displayed_last_p95();
+        }
+        points
     }
 
     fn status_points(&self) -> Vec<ChartPoint> {
+        if self.running {
+            return self
+                .displayed_status_map()
+                .into_iter()
+                .map(|(code, count)| ChartPoint {
+                    label: code.to_string(),
+                    value: count,
+                })
+                .collect();
+        }
         self.status_counts()
             .map(|counts| {
                 counts
@@ -956,19 +1171,23 @@ impl Render for LoadTestView {
                                                     .child(section_label("RPS", cx))
                                                     .child(chart_frame(if has_timeline {
                                                         let area_fill = cx.theme().chart_2.opacity(0.18);
+                                                        let mut chart = AreaChart::new(self.rps_points())
+                                                            .x(|d| d.label.clone())
+                                                            .y(|d| d.value)
+                                                            .stroke(cx.theme().chart_2)
+                                                            .fill(area_fill)
+                                                            .natural()
+                                                            .y_domain(0.0, self.displayed_rps_max())
+                                                            .x_axis(true)
+                                                            .y_axis(true)
+                                                            .grid(true)
+                                                            .interactive(true);
+                                                        if let Some(pc) = self.chart_point_count() {
+                                                            chart = chart.point_count(pc);
+                                                        }
                                                         div()
                                                             .size_full()
-                                                            .child(
-                                                                AreaChart::new(self.rps_points())
-                                                                    .x(|d| d.label.clone())
-                                                                    .y(|d| d.value)
-                                                                    .stroke(cx.theme().chart_2)
-                                                                    .fill(area_fill)
-                                                                    .x_axis(true)
-                                                                    .y_axis(true)
-                                                                    .grid(true)
-                                                                    .interactive(true),
-                                                            )
+                                                            .child(chart)
                                                             .into_any_element()
                                                     } else {
                                                         render_empty_state(
@@ -985,18 +1204,22 @@ impl Render for LoadTestView {
                                                     .gap_1()
                                                     .child(section_label("Latency p95 (ms)", cx))
                                                     .child(chart_frame(if has_timeline {
+                                                        let mut chart = LineChart::new(self.p95_points())
+                                                            .x(|d| d.label.clone())
+                                                            .y(|d| d.value)
+                                                            .stroke(cx.theme().chart_1)
+                                                            .natural()
+                                                            .y_domain(0.0, self.displayed_p95_max())
+                                                            .x_axis(true)
+                                                            .y_axis(true)
+                                                            .grid(true)
+                                                            .interactive(true);
+                                                        if let Some(pc) = self.chart_point_count() {
+                                                            chart = chart.point_count(pc);
+                                                        }
                                                         div()
                                                             .size_full()
-                                                            .child(
-                                                                LineChart::new(self.p95_points())
-                                                                    .x(|d| d.label.clone())
-                                                                    .y(|d| d.value)
-                                                                    .stroke(cx.theme().chart_1)
-                                                                    .x_axis(true)
-                                                                    .y_axis(true)
-                                                                    .grid(true)
-                                                                    .interactive(true),
-                                                            )
+                                                            .child(chart)
                                                             .into_any_element()
                                                     } else {
                                                         render_empty_state(
@@ -1679,4 +1902,42 @@ fn fmt_metric(value: f64) -> String {
     } else {
         format!("{value:.1}")
     }
+}
+
+fn ease_out_cubic(t: f64) -> f64 {
+    let inv = 1.0 - t;
+    1.0 - inv * inv * inv
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn scaled_axis_max(max: f64) -> f64 {
+    if max.is_finite() && max > 0.0 {
+        max * 1.15
+    } else {
+        1.0
+    }
+}
+
+fn planned_points_for_mode(mode: &LoadTestMode) -> usize {
+    let secs: u64 = match mode {
+        LoadTestMode::FixedVus { duration_secs, .. } => *duration_secs,
+        LoadTestMode::StagedRamp { stages } => stages.iter().map(|s| s.duration_secs).sum(),
+        LoadTestMode::TargetRps {
+            duration_secs,
+            stages,
+            ..
+        } => {
+            if stages.is_empty() {
+                *duration_secs
+            } else {
+                stages.iter().map(|s| s.duration_secs).sum()
+            }
+        }
+    };
+    usize::try_from(secs.saturating_add(1))
+        .unwrap_or(300)
+        .clamp(2, 300)
 }
