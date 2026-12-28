@@ -1594,7 +1594,12 @@ impl ApiRequestPaneView {
                                     this.start_edit_kv(is_params, ix, true, window, cx);
                                 }),
                             )
-                            .child(render_var_text(key, &self.vars, cx))
+                            .child(render_var_text(
+                                key,
+                                &format!("kv-{prefix}-{ix}-k"),
+                                &self.vars,
+                                cx,
+                            ))
                             .into_any_element()
                     })
                     .child(if editing_val {
@@ -1622,7 +1627,12 @@ impl ApiRequestPaneView {
                                     this.start_edit_kv(is_params, ix, false, window, cx);
                                 }),
                             )
-                            .child(render_var_text(val, &self.vars, cx))
+                            .child(render_var_text(
+                                val,
+                                &format!("kv-{prefix}-{ix}-v"),
+                                &self.vars,
+                                cx,
+                            ))
                             .into_any_element()
                     })
                     .child(
@@ -2363,6 +2373,7 @@ fn body_syntax_lang(spec: &BodySpec) -> &'static str {
 
 fn render_var_text(
     text: String,
+    id_prefix: &str,
     vars: &VariableContext,
     cx: &Context<ApiRequestPaneView>,
 ) -> AnyElement {
@@ -2388,15 +2399,37 @@ fn render_var_text(
             cx.theme().danger
         };
         let key_click = key.clone();
+        let key_hover = key.clone();
         row = row.child(
             div()
-                .id(SharedString::from(format!("api-var-chip-{idx}-{key}")))
+                .id(SharedString::from(format!("api-var-chip-{id_prefix}-{idx}-{key}")))
                 .px_1()
                 .rounded(cx.theme().radius)
                 .bg(color.opacity(0.16))
                 .text_color(color)
                 .font_weight(FontWeight::MEDIUM)
                 .flex_shrink_0()
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                    if let Some(p) = this.var_popover.as_mut() {
+                        if p.key == key_hover {
+                            p.dismiss_seq = p.dismiss_seq.wrapping_add(1);
+                            return;
+                        }
+                        if p.dirty || p.env_picker_open {
+                            return;
+                        }
+                    }
+                    let bounds = Bounds::new(
+                        point(ev.position.x, ev.position.y - px(8.0)),
+                        gpui_kit::size(px(16.0), px(18.0)),
+                    );
+                    this.open_var_popover(key_hover.clone(), bounds, window, cx);
+                }))
+                .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                    if !*hovered {
+                        this.schedule_var_popover_dismiss(window, cx);
+                    }
+                }))
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -2649,17 +2682,30 @@ impl Render for ApiRequestPaneView {
                             btn.dropdown_menu(move |mut menu, _, _| {
                                 for method in &methods {
                                     let is_selected = *method == current_method;
+                                    let label_method = method.clone();
                                     let selected_method = method.clone();
                                     let view = view.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(method.as_str())
-                                            .checked(is_selected)
-                                            .on_click(move |_, _, cx| {
-                                                let m = selected_method.clone();
-                                                view.update(cx, |pane, cx| {
-                                                    pane.set_method(m, cx);
-                                                });
-                                            }),
+                                        PopupMenuItem::element(move |_, cx| {
+                                            let color = crate::api::method_color(
+                                                &label_method,
+                                                ProtocolKind::Http,
+                                                cx,
+                                            );
+                                            div()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_xs()
+                                                .text_color(color)
+                                                .child(label_method.as_str().to_string())
+                                        })
+                                        .checked(is_selected)
+                                        .on_click(move |_, _, cx| {
+                                            let m = selected_method.clone();
+                                            view.update(cx, |pane, cx| {
+                                                pane.set_method(m, cx);
+                                            });
+                                        }),
                                     );
                                 }
                                 menu
@@ -2797,7 +2843,7 @@ impl Render for ApiRequestPaneView {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .truncate()
-                        .child(render_var_text(full, &self.vars, cx)),
+                        .child(render_var_text(full, "url-preview", &self.vars, cx)),
                 )
             })
             .child(
